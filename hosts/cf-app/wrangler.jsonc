@@ -5,6 +5,14 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "ai": {
+    "binding": "AI"
+  },
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS"

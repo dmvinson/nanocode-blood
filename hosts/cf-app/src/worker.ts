@@ -32,6 +32,9 @@ import {
 } from "../../cloudflare/Sql.ts";
 import { blake3Hex } from "./blake3.ts";
 import { renderPlaygroundHtml } from "./ui.ts";
+import { createRemotePlanAccount, handlePlansRoute } from "./plans-store.ts";
+import { runRealChatStream, type AiBindingLike } from "./real-chat.ts";
+import type { WorkerLoaderLike } from "../../cloudflare/LoaderCells.ts";
 
 export const KEYFRAME_EVERY = 128;
 export const ENGINE_VERSION = "nanocode-blood 0.1.0 (blood 0.0.26 · 0 imports · 0 unsafe)";
@@ -67,6 +70,8 @@ export interface DurableObjectNamespaceLike {
 export interface CfAppEnv {
   NANOCODE_DO: DurableObjectNamespaceLike;
   ASSETS?: { fetch(request: Request): Promise<Response> };
+  AI?: AiBindingLike;
+  LOADER?: WorkerLoaderLike;
   ANTHROPIC_API_KEY?: string;
   OPENAI_API_KEY?: string;
   GEMINI_API_KEY?: string;
@@ -1353,6 +1358,46 @@ export class NanocodeAgentDO {
       return this.handleStream(sessionId, body);
     }
 
+    if (path === "/plans" || path.startsWith("/plans/") || path === "/_plans_rpc") {
+      const visitorId = request.headers.get("x-nanocode-visitor") || sessionId;
+      const resp = await handlePlansRoute(request, this.sql, visitorId);
+      if (resp) return resp;
+    }
+
+    if (request.method === "POST" && path === "/chat") {
+      const { wasm } = await this.ensureWasm();
+      const body = (await request.json().catch(() => ({}))) as {
+        prompt?: string;
+        model?: string;
+        provider?: "workers-ai" | "codex" | "claude" | "antigravity";
+        history?: Array<{ role: "user" | "assistant"; content: string }>;
+      };
+      const visitorId = request.headers.get("x-nanocode-visitor") || sessionId;
+      let activeEpoch = this.warmEpoch;
+      if (activeEpoch === null) {
+        const lease = begin(this.sql, { holder: "do:chat:" + sessionId, turnId: "chat-" + Date.now(), ttlMs: 600_000 });
+        activeEpoch = lease.status === "leased" ? lease.epoch : 1;
+        this.warmEpoch = activeEpoch;
+        this.warmHolder = "do:chat:" + sessionId;
+      }
+      return runRealChatStream({
+        sessionId,
+        req: {
+          prompt: String(body.prompt ?? ""),
+          model: String(body.model ?? "@cf/deepseek-ai/deepseek-v4.1-flash-1017"),
+          provider: body.provider ?? "workers-ai",
+          visitorId,
+          history: body.history,
+        },
+        wasm,
+        sql: this.sql,
+        epoch: activeEpoch,
+        ai: this.env.AI,
+        loader: this.env.LOADER,
+        planAccount: createRemotePlanAccount(this.env.NANOCODE_DO, visitorId),
+      });
+    }
+
     if (request.method === "POST" && path === "/codemode") {
       const body = (await request.json().catch(() => ({}))) as { prompt?: string; model?: string };
       return this.handleCodeMode(sessionId, body);
@@ -1637,7 +1682,22 @@ export default {
       return Response.json(simulateAuthAndPool(body));
     }
 
-    const sessionMatch = path.match(/^\/api\/session\/([^/]+)\/(turn|stream|codemode|crash-recover|spill-test|bench)$/);
+    if (path === "/plans" || path.startsWith("/plans/")) {
+      const visitorId = request.headers.get("x-nanocode-visitor") || "default-visitor";
+      const stub = getDoStub(env, "plans:" + visitorId);
+      const fwdUrl = new URL(request.url);
+      const hasBody = request.method !== "GET" && request.method !== "HEAD";
+      const bodyBuf = hasBody ? await request.arrayBuffer() : undefined;
+      return stub.fetch(
+        new Request(fwdUrl.toString(), {
+          method: request.method,
+          headers: request.headers,
+          body: bodyBuf,
+        }),
+      );
+    }
+
+    const sessionMatch = path.match(/^\/api\/session\/([^/]+)\/(chat|turn|stream|codemode|crash-recover|spill-test|bench)$/);
     if (request.method === "POST" && sessionMatch) {
       const sessionId = decodeURIComponent(sessionMatch[1]!);
       const action = sessionMatch[2]!;

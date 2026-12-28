@@ -915,32 +915,89 @@ export async function runCodeModeCell(options: RunCodeModeCellOptions): Promise<
   const bridge = options.bridge ?? createCellBridge(options);
 
   if (options.loader) {
-    const source = buildCellWorkerSource(options.code, bridge.toolDefinitions());
-    const handle = options.loader.get(cellId, () => ({
-      compatibilityDate: options.compatibilityDate ?? "2026-01-01",
-      mainModule: "cell.js",
-      modules: { "cell.js": source },
-      env: {
-        BRIDGE: {
-          fetch: (req: Request) => bridge.handleRequest(req),
-        },
-      },
-      globalOutbound: null,
-    }));
+    const toolDefsJson = JSON.stringify(bridge.toolDefinitions());
+    const cellModule =
+      "export default async function(tools, ALL_TOOLS, bash, copy, fetch, image, load, store, notify, text, yield_control, exit, console) {\n" +
+      options.code +
+      "\n}\n";
+    const entryModule = [
+      'import { WorkerEntrypoint } from "cloudflare:workers";',
+      'import cell from "./cell.js";',
+      'const EXIT = Symbol("exit");',
+      'export default class CellWorker extends WorkerEntrypoint {',
+      '  async run(rpc, defsJson) {',
+      '    const ALL_TOOLS = JSON.parse(defsJson);',
+      '    const call = async (method, args) => {',
+      '      const raw = await rpc.call(method, JSON.stringify(args));',
+      '      const res = JSON.parse(raw);',
+      '      if (!res.ok) throw new Error(res.error || ("bridge call failed: " + method));',
+      '      return res.value;',
+      '    };',
+      '    const tools = new Proxy({}, {',
+      '      get(_t, prop) {',
+      '        if (typeof prop !== "string") return undefined;',
+      '        return (arg) => call("tool", [prop, arg]);',
+      '      },',
+      '    });',
+      '    const bash = (cmd, opts) => call("bash", [cmd, opts]);',
+      '    const copy = (from, to) => call("copy", [from, to]);',
+      '    const bridgeFetch = (url, init) => call("fetch", [url, init]);',
+      '    const image = (src, detail) => call("image", [src, detail]);',
+      '    const load = (key) => call("load", [key]);',
+      '    const store = (key, val) => call("store", [key, val]);',
+      '    const notify = (val) => call("notify", [val]);',
+      '    const text = (val) => call("text", [val]);',
+      '    const yield_control = (val) => call("yield_control", [val]);',
+      '    const exit = () => { throw EXIT; };',
+      '    const cellConsole = {',
+      '      log: (...a) => text(a.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" ")),',
+      '      error: (...a) => text("ERR: " + a.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" ")),',
+      '    };',
+      '    try {',
+      '      const returnValue = await cell(tools, ALL_TOOLS, bash, copy, bridgeFetch, image, load, store, notify, text, yield_control, exit, cellConsole);',
+      '      return JSON.stringify({ ok: true, returnValue });',
+      '    } catch (err) {',
+      '      if (err === EXIT) return JSON.stringify({ ok: true });',
+      '      return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });',
+      '    }',
+      '  }',
+      '}',
+    ].join("\n");
 
     try {
-      const resp = await handle.getEntrypoint().fetch(
-        new Request("https://cell.internal/run", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cellId, timeoutMs: options.timeoutMs ?? 30_000 }),
-        }),
-      );
-      const payload = (await resp.json()) as {
-        ok?: boolean;
-        returnValue?: unknown;
-        error?: string;
+      const cfModName = "cloudflare:workers";
+      const cfWorkers = (await import(/* @vite-ignore */ cfModName)) as {
+        RpcTarget: new () => object;
       };
+      class RpcCellBridge extends cfWorkers.RpcTarget {
+        async call(method: string, argsJson: string): Promise<string> {
+          try {
+            const args = JSON.parse(argsJson) as unknown[];
+            const value = await bridge.dispatch(method, args);
+            return JSON.stringify({ ok: true, value });
+          } catch (err) {
+            return JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+
+      const handle = options.loader.get(cellId, () => ({
+        compatibilityDate: options.compatibilityDate ?? "2026-10-16",
+        mainModule: "entry.js",
+        modules: {
+          "entry.js": entryModule,
+          "cell.js": cellModule,
+        },
+        globalOutbound: null,
+      }));
+      const ep = handle.getEntrypoint() as unknown as {
+        run(rpc: object, defsJson: string): Promise<string>;
+      };
+      const raw = await ep.run(new RpcCellBridge(), toolDefsJson);
+      const payload = JSON.parse(raw) as { ok?: boolean; returnValue?: unknown; error?: string };
       return {
         ok: !!payload.ok,
         cellId,

@@ -1,11 +1,26 @@
 import type { Transport } from "nanocode-ts/client";
 
-export interface BloodTransportOptions {
-  getModel: () => string;
+export type ProviderId = "workers-ai" | "codex" | "claude" | "antigravity";
+
+export interface RealTransportOptions {
+  visitorId: string;
+  getModel: () => { id: string; provider: ProviderId };
   getSessionId: () => string;
+  getHistory: () => Array<{ role: "user" | "assistant"; content: string }>;
+  onAuthRequired: (provider: "codex" | "claude" | "antigravity") => void;
 }
 
-export function createBloodTransport(opts: BloodTransportOptions): Transport.Transport {
+export function getOrCreateVisitorId(): string {
+  const key = "nanocode-blood.visitor";
+  let id = localStorage.getItem(key);
+  if (!id) {
+    id = "v_" + crypto.randomUUID().replace(/-/g, "");
+    localStorage.setItem(key, id);
+  }
+  return id;
+}
+
+export function createRealTransport(opts: RealTransportOptions): Transport.Transport {
   let controller: AbortController | null = null;
 
   return {
@@ -16,19 +31,25 @@ export function createBloodTransport(opts: BloodTransportOptions): Transport.Tra
 
     async send({ prompt, push, signal }) {
       const sid = opts.getSessionId();
-      const model = opts.getModel();
+      const { id: model, provider } = opts.getModel();
       const ac = new AbortController();
       controller = ac;
       const onAbort = () => ac.abort(signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
 
-      const tClient0 = performance.now();
-
       try {
-        const res = await fetch("/api/session/" + encodeURIComponent(sid) + "/codemode", {
+        const res = await fetch("/api/session/" + encodeURIComponent(sid) + "/chat", {
           method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ prompt, model }),
+          headers: {
+            "content-type": "application/json",
+            "x-nanocode-visitor": opts.visitorId,
+          },
+          body: JSON.stringify({
+            prompt,
+            model,
+            provider,
+            history: opts.getHistory(),
+          }),
           signal: ac.signal,
         });
 
@@ -59,7 +80,9 @@ export function createBloodTransport(opts: BloodTransportOptions): Transport.Tra
             if (!dataStr) continue;
             const payload = JSON.parse(dataStr);
 
-            if (eventType === "reasoning") {
+            if (eventType === "auth_required") {
+              opts.onAuthRequired(payload.provider);
+            } else if (eventType === "reasoning") {
               push({ type: "reasoning", item: payload.item || "r0", delta: payload.delta });
             } else if (eventType === "tool_start") {
               push({
@@ -75,29 +98,18 @@ export function createBloodTransport(opts: BloodTransportOptions): Transport.Tra
                 name: payload.name,
                 status: payload.is_error ? "failed" : "completed",
                 result: payload.result,
-                duration_ns: payload.duration_ns ?? Math.round((performance.now() - tClient0) * 1e6),
+                duration_ns: payload.duration_ns ?? 1_000_000,
               });
             } else if (eventType === "text") {
               push({ type: "text", item: payload.item || "answer", delta: payload.delta });
             } else if (eventType === "turn") {
               sawTurn = true;
-              const rttMs = Math.round((performance.now() - tClient0) * 10) / 10;
-              if (payload.footer) {
-                const tick = String.fromCharCode(96);
-                push({
-                  type: "text",
-                  item: "answer",
-                  delta: "\n\n" + tick + payload.footer.replace("{rtt}", rttMs + " ms") + tick,
-                });
-              }
               push({ type: "turn", status: payload.status || "completed" });
             }
           }
         }
 
-        if (!sawTurn) {
-          push({ type: "turn", status: "completed" });
-        }
+        if (!sawTurn) push({ type: "turn", status: "completed" });
       } finally {
         signal.removeEventListener("abort", onAbort);
         if (controller === ac) controller = null;
