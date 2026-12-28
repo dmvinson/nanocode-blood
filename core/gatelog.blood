@@ -1,0 +1,629 @@
+namespace nanocode
+
+// True Minimum-Write-Set GateLog:
+// - Strict TurnGate state machine (Open -> Pending -> Gated -> Executing -> Pending -> Replied -> Closed, plus Reconciling)
+// - AtRiskPolicy (token & round thresholds)
+// - Fenced Head (epoch, last, root, deferred_base)
+// - Deterministic 16-byte BLAKE3 recovery keys for External tool calls
+// - FastCDC content-defined chunking + BLAKE3 content addressing
+// - Zstd / Deflate gate compression + Zstd raw-dict delta encoding (keyframes every 128)
+// - 2 MiB SQLite spill splitting & reassembly
+// - SeenWindow turn-bounded dedup (excluding Harness inputs)
+
+pub const DEFAULT_AT_RISK_TOKENS: u64 = 25_000
+pub const DEFAULT_AT_RISK_ROUNDS: u64 = 4
+pub const DEFAULT_SEEN_WINDOW_TURNS: u64 = 64
+
+pub const INLINE_MAX: u64 = 1_024
+pub const WHOLE_MAX: u64 = 16_384
+pub const CHUNK_MIN: u64 = 4_096
+pub const CHUNK_AVG: u64 = 16_384
+pub const CHUNK_MAX: u64 = 65_536
+pub const KEYFRAME_EVERY: u64 = 128
+pub const SQL_VALUE_LIMIT: u64 = 2_097_152
+
+pub const CODEC_PLAIN: u8 = 0u8
+pub const CODEC_ZSTD: u8 = 1u8
+pub const CODEC_DEFLATE: u8 = 2u8
+pub const CODEC_DELTA_ZSTD: u8 = 3u8
+
+pub const UNKNOWN_OUTCOME: str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it."
+
+// --- TurnGate state machine ---
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum TurnGate {
+    Open,
+    Pending,
+    Gated,
+    Executing,
+    Reconciling,
+    Replied,
+    Closed,
+}
+
+pub fn TurnGate.can_transition(from: TurnGate, to: TurnGate) -> bool {
+    match from {
+        .Open => to == TurnGate.Pending,
+        .Pending => to == TurnGate.Pending || to == TurnGate.Gated || to == TurnGate.Replied,
+        .Gated => to == TurnGate.Executing,
+        .Executing => to == TurnGate.Pending,
+        .Reconciling => to == TurnGate.Pending || to == TurnGate.Replied,
+        .Replied => to == TurnGate.Closed,
+        .Closed => false,
+    }
+}
+
+// --- AtRiskPolicy ---
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub struct AtRiskPolicy {
+    pub max_tokens: u64,
+    pub max_rounds: u64,
+    pub enabled: bool,
+}
+
+pub fn AtRiskPolicy.standard() -> AtRiskPolicy {
+    AtRiskPolicy {
+        max_tokens: DEFAULT_AT_RISK_TOKENS,
+        max_rounds: DEFAULT_AT_RISK_ROUNDS,
+        enabled: true,
+    }
+}
+
+pub fn AtRiskPolicy.disabled() -> AtRiskPolicy {
+    AtRiskPolicy {
+        max_tokens: 0,
+        max_rounds: 0,
+        enabled: false,
+    }
+}
+
+pub fn AtRiskPolicy.exceeded(p: AtRiskPolicy, tokens: u64, rounds: u64) -> bool {
+    if !p.enabled { return false }
+    if p.max_tokens == 0 {
+        return tokens > 0
+    }
+    let round_hit = p.max_rounds > 0 && rounds >= p.max_rounds
+    tokens > p.max_tokens || round_hit
+}
+
+pub fn at_risk_exceeded(p: AtRiskPolicy, tokens: u64, rounds: u64) -> bool {
+    p.exceeded(tokens, rounds)
+}
+
+// --- Head & Epoch Fencing ---
+
+@derive(Copy, Eq, std.Default, std.Json, bind.Pack)
+pub struct Head {
+    pub epoch: u64,
+    pub last: u64,
+    pub root: u64,
+    pub deferred_base: u64,
+}
+
+pub fn Head.initial() -> Head {
+    Head {
+        epoch: 1,
+        last: 0,
+        root: 0,
+        deferred_base: 0,
+    }
+}
+
+pub fn Head.next(h: Head) -> u64 {
+    h.last + 1
+}
+
+pub fn Head.first(h: Head) -> u64 {
+    if h.root == 0 { 1 } else { h.root }
+}
+
+pub fn Head.after(h: Head, kind: GateKind, seq: u64) -> Head {
+    Head {
+        epoch: h.epoch,
+        last: seq,
+        root: if kind == GateKind.Compaction { seq } else { h.root },
+        deferred_base: 0,
+    }
+}
+
+pub fn Head.after_log(h: Head, kind: GateKind, seq: u64) -> Head {
+    if kind == GateKind.Compaction {
+        Head {
+            epoch: h.epoch,
+            last: seq,
+            root: h.root,
+            deferred_base: seq,
+        }
+    } else {
+        Head {
+            epoch: h.epoch,
+            last: seq,
+            root: if h.deferred_base > 0 { h.deferred_base } else { h.root },
+            deferred_base: 0,
+        }
+    }
+}
+
+pub fn check_fence(current: Head, proposed_epoch: u64) -> bool {
+    proposed_epoch > 0 && proposed_epoch >= current.epoch
+}
+
+// --- Recovery & Unresolved Calls ---
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct UnresolvedCall {
+    pub seq: u64,
+    pub call_id: str,
+    pub block: u64,
+    pub tool_name: str,
+    pub input_json: str,
+    pub key_hex: str,
+}
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum RecoveryOutcome {
+    Recovered,
+    NotDispatched,
+    Unknown,
+}
+
+pub fn parse_recovery_outcome(s: str) -> RecoveryOutcome {
+    if s == "recovered" { RecoveryOutcome.Recovered }
+    else if s == "not_dispatched" { RecoveryOutcome.NotDispatched }
+    else { RecoveryOutcome.Unknown }
+}
+
+priv fn write_u64_le(mut buf: [u8], offset: u64, val: u64) {
+    buf[offset] = (val & 0xff).to_u8()
+    buf[offset + 1] = ((val >> 8) & 0xff).to_u8()
+    buf[offset + 2] = ((val >> 16) & 0xff).to_u8()
+    buf[offset + 3] = ((val >> 24) & 0xff).to_u8()
+    buf[offset + 4] = ((val >> 32) & 0xff).to_u8()
+    buf[offset + 5] = ((val >> 40) & 0xff).to_u8()
+    buf[offset + 6] = ((val >> 48) & 0xff).to_u8()
+    buf[offset + 7] = ((val >> 56) & 0xff).to_u8()
+}
+
+priv fn read_u64_le(data: [u8], offset: u64) -> u64 {
+    data[offset].to_u64()
+        | (data[offset + 1].to_u64() << 8)
+        | (data[offset + 2].to_u64() << 16)
+        | (data[offset + 3].to_u64() << 24)
+        | (data[offset + 4].to_u64() << 32)
+        | (data[offset + 5].to_u64() << 40)
+        | (data[offset + 6].to_u64() << 48)
+        | (data[offset + 7].to_u64() << 56)
+}
+
+pub fn session_key(session_id: str) -> u64 {
+    let digest = std.hash.blake3(std.bytes.of_str(session_id).view_of())
+    read_u64_le(digest[0..8], 0)
+}
+
+/// Deterministic 16-byte BLAKE3 recovery key matching gatelog/src/gate.rs::key.
+pub fn recovery_key(
+    sess_key: u64,
+    epoch: u64,
+    turn: u64,
+    seq: u64,
+    call: u64,
+    block: u64,
+) -> [u8; 16] {
+    let buf: [u8; 48] = [0u8; 48]
+    write_u64_le(mut buf, 0, sess_key)
+    write_u64_le(mut buf, 8, epoch)
+    write_u64_le(mut buf, 16, turn)
+    write_u64_le(mut buf, 24, seq)
+    write_u64_le(mut buf, 32, call)
+    write_u64_le(mut buf, 40, block)
+    let digest = std.hash.blake3(buf)
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        key[i] = digest[i]
+    }
+    key
+}
+
+pub fn recovery_key_hex(
+    sess_key: u64,
+    epoch: u64,
+    turn: u64,
+    seq: u64,
+    call: u64,
+    block: u64,
+) -> str {
+    let k = recovery_key(sess_key, epoch, turn, seq, call, block)
+    std.enc.hex_str(k)
+}
+
+pub fn blake3_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+// --- FastCDC Content-Defined Chunking (matching gatelog/src/content.rs) ---
+
+priv const BASE_VERSION: u64 = 1
+priv const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15
+priv const SPLITMIX_MIX1: u64 = 0xBF58_476D_1CE4_E5B9
+priv const SPLITMIX_MIX2: u64 = 0x94D0_49BB_1331_11EB
+priv const MASK_SMALL: u64 = 0xFFFF_0000_0000_0000
+priv const MASK_LARGE: u64 = 0xFFF0_0000_0000_0000
+
+@overflow(wrap)
+priv fn gear_table() -> [u64; 256] {
+    let table: [u64; 256] = [0u64; 256]
+    let state: u64 = BASE_VERSION
+    for idx in 0..256 {
+        state = state + SPLITMIX_GAMMA
+        let mixed: u64 = state
+        mixed = (mixed ^ (mixed >> 30)) * SPLITMIX_MIX1
+        mixed = (mixed ^ (mixed >> 27)) * SPLITMIX_MIX2
+        table[idx] = mixed ^ (mixed >> 31)
+    }
+    table
+}
+
+@overflow(wrap)
+pub fn fastcdc_cut(bytes: [u8]) -> u64 {
+    if bytes.len() <= CHUNK_MIN {
+        return bytes.len()
+    }
+    let table = gear_table()
+    let max_len: u64 = if bytes.len() < CHUNK_MAX { bytes.len() } else { CHUNK_MAX }
+    let normal: u64 = if bytes.len() < CHUNK_AVG { bytes.len() } else { CHUNK_AVG }
+    let h: u64 = 0
+    for i in CHUNK_MIN..normal {
+        h = (h << 1) + table[bytes[i].to_u64()]
+        if (h & MASK_SMALL) == 0 {
+            return i + 1
+        }
+    }
+    for i in normal..max_len {
+        h = (h << 1) + table[bytes[i].to_u64()]
+        if (h & MASK_LARGE) == 0 {
+            return i + 1
+        }
+    }
+    max_len
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct ChunkRef {
+    pub hash_hex: str,
+    pub len: u64,
+}
+
+@derive(Eq, bind.Pack)
+pub struct ChunkRow {
+    pub hash_hex: str,
+    pub body: Vec<u8>,
+}
+
+@derive(Eq, bind.Pack)
+pub enum PlacedContent {
+    Inline(Vec<u8>),
+    Chunks { total: u64, chunks: Vec<ChunkRef> },
+    Same { seq: u64, entry: u64 },
+}
+
+pub fn chunk_payload(bytes: [u8]) -> Vec<ChunkRow> {
+    let rows: Vec<ChunkRow> = Vec.new<ChunkRow>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let rest = bytes[at..bytes.len()]
+        let cut = fastcdc_cut(rest)
+        let slice = bytes[at..(at + cut)]
+        let body: Vec<u8> = Vec.with_capacity<u8>(cut)
+        for i in 0..slice.len() {
+            body.push(slice[i])
+        }
+        rows.push(ChunkRow {
+            hash_hex: blake3_bytes_hex(slice),
+            body: move body,
+        })
+        at += cut
+    }
+    rows
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct ContentAt {
+    pub seq: u64,
+    pub entry: u64,
+}
+
+@derive(Eq, bind.Pack)
+pub struct ContentIndex {
+    pub whole: Map<str, ContentAt>,
+    pub chunks: Set<str>,
+}
+
+pub fn ContentIndex.new() -> ContentIndex {
+    ContentIndex {
+        whole: Map.new<str, ContentAt>(),
+        chunks: Set.new<str>(),
+    }
+}
+
+priv fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+pub fn ContentIndex.place(
+    mut idx: ContentIndex,
+    bytes: [u8],
+    seq: u64,
+    entry: u64,
+) -> (PlacedContent, Vec<ChunkRow>) {
+    if bytes.len() < INLINE_MAX {
+        return (PlacedContent.Inline(copy_slice_to_vec(bytes)), Vec.new<ChunkRow>())
+    }
+    if bytes.len() < WHOLE_MAX {
+        let digest = blake3_bytes_hex(bytes)
+        if idx.whole.lookup(digest) is .Some(first) {
+            return (PlacedContent.Same { seq: first.seq, entry: first.entry }, Vec.new<ChunkRow>())
+        }
+        if idx.whole.len() < 2048 {
+            idx.whole.insert(digest, ContentAt { seq, entry })
+        }
+        return (PlacedContent.Inline(copy_slice_to_vec(bytes)), Vec.new<ChunkRow>())
+    }
+    let all_chunks = chunk_payload(bytes)
+    let refs: Vec<ChunkRef> = Vec.new<ChunkRef>()
+    let new_rows: Vec<ChunkRow> = Vec.new<ChunkRow>()
+    for i in 0..all_chunks.len() {
+        let c = all_chunks[i]
+        refs.push(ChunkRef { hash_hex: c.hash_hex.clone(), len: c.body.len() })
+        if idx.chunks.insert(c.hash_hex.clone()) {
+            new_rows.push(c.clone())
+        }
+    }
+    (PlacedContent.Chunks { total: bytes.len(), chunks: move refs }, move new_rows)
+}
+
+// --- Gate Compression & Keyframed Zstd Delta ---
+
+pub fn is_keyframe(seq: u64) -> bool {
+    seq % KEYFRAME_EVERY == 1
+}
+
+pub fn keyframe_floor(seq: u64) -> u64 {
+    if seq == 0 { 0 } else { seq - (seq - 1) % KEYFRAME_EVERY }
+}
+
+priv fn wrap_plain(plain: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(plain.len() + 1)
+    out.push(CODEC_PLAIN)
+    for i in 0..plain.len() {
+        out.push(plain[i])
+    }
+    out
+}
+
+pub fn compress_gate(plain: [u8]) -> Vec<u8> {
+    if plain.len() < 64 {
+        return wrap_plain(plain)
+    }
+    let enc = std.compress.zstd.Encoder.new()
+    let zbuf: Vec<u8> = Vec.with_capacity<u8>(plain.len() + 16)
+    zbuf.push(CODEC_ZSTD)
+    enc.push(plain, mut zbuf)
+    let ok = try {
+        enc.finish(mut zbuf)?
+        true
+    } catch {
+        std.compress.zstd.EncodeError.ContentSizeMismatch => false,
+    }
+    if ok && zbuf.len() < plain.len() + 1 {
+        move zbuf
+    } else {
+        wrap_plain(plain)
+    }
+}
+
+pub fn decompress_gate(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if data.is_empty() { return Option.None }
+    let tag = data[0]
+    let body = data[1..data.len()]
+    let limit = if max_out == 0 { 67_108_864 } else { max_out }
+    if tag == CODEC_PLAIN {
+        if body.len() > limit { return Option.None }
+        Option.Some(copy_slice_to_vec(body))
+    } else if tag == CODEC_ZSTD {
+        try {
+            Option.Some(std.compress.zstd.decompress(body, limit)?)
+        } catch {
+            std.compress.zstd.Error.BadMagic
+                | std.compress.zstd.Error.Corrupt
+                | std.compress.zstd.Error.OutputTooLarge
+                | std.compress.zstd.Error.UnsupportedDict
+                | std.compress.zstd.Error.DictMismatch
+                | std.compress.zstd.Error.WindowTooLarge
+                | std.compress.zstd.Error.ChecksumMismatch
+                | std.compress.zstd.Error.Truncated => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+/// Delta-compress a gate payload against its predecessor using a Zstd raw content dictionary.
+/// Keyframes (seq % 128 == 1) and empty predecessors fall back to standalone compress_gate.
+/// Format for CODEC_DELTA_ZSTD: [tag: 1][xxh64(plain): 8][zstd_dict_frame...]
+pub fn compress_delta(plain: [u8], prev_plain: [u8], seq: u64) -> Vec<u8> {
+    let whole = compress_gate(plain)
+    if is_keyframe(seq) || prev_plain.is_empty() || plain.len() < 64 {
+        return move whole
+    }
+    let dict = std.compress.zstd.Dict.raw_content(prev_plain)
+    let opts = std.compress.zstd.EncodeOptions.standard()
+    let enc = std.compress.zstd.Encoder.with_dict(opts, dict)
+    let dbuf: Vec<u8> = Vec.with_capacity<u8>(plain.len() + 24)
+    dbuf.push(CODEC_DELTA_ZSTD)
+    let chk = std.hash.xxh64(plain, seq)
+    let chk_bytes: [u8; 8] = [0u8; 8]
+    write_u64_le(mut chk_bytes, 0, chk)
+    for i in 0..8 {
+        dbuf.push(chk_bytes[i])
+    }
+    enc.push(plain, mut dbuf)
+    let ok = try {
+        enc.finish(mut dbuf)?
+        true
+    } catch {
+        std.compress.zstd.EncodeError.ContentSizeMismatch => false,
+    }
+    if ok && dbuf.len() < whole.len() {
+        move dbuf
+    } else {
+        move whole
+    }
+}
+
+pub fn decompress_delta(data: [u8], prev_plain: [u8], seq: u64, max_out: u64) -> Option<Vec<u8>> {
+    if data.is_empty() { return Option.None }
+    if data[0] != CODEC_DELTA_ZSTD {
+        return decompress_gate(data, max_out)
+    }
+    if data.len() < 9 { return Option.None }
+    let stored_chk = read_u64_le(data, 1)
+    let frame = data[9..data.len()]
+    let limit = if max_out == 0 { 67_108_864 } else { max_out }
+    let dict = std.compress.zstd.Dict.raw_content(prev_plain)
+    let plain_opt: Option<Vec<u8>> = try {
+        Option.Some(std.compress.zstd.decompress_with_dict(frame, dict, limit)?)
+    } catch {
+        std.compress.zstd.Error.BadMagic
+            | std.compress.zstd.Error.Corrupt
+            | std.compress.zstd.Error.OutputTooLarge
+            | std.compress.zstd.Error.UnsupportedDict
+            | std.compress.zstd.Error.DictMismatch
+            | std.compress.zstd.Error.WindowTooLarge
+            | std.compress.zstd.Error.ChecksumMismatch
+            | std.compress.zstd.Error.Truncated => Option.None,
+    }
+    let .Some(plain) = move plain_opt else { return Option.None }
+    let computed = std.hash.xxh64(plain.view_of(), seq)
+    if computed != stored_chk {
+        return Option.None
+    }
+    Option.Some(move plain)
+}
+
+// --- 2 MiB SQLite Spill Splitting & Reassembly ---
+
+pub fn split_spill(bytes: [u8], limit: u64) -> Vec<Vec<u8>> {
+    let lim = if limit == 0 { SQL_VALUE_LIMIT } else { limit }
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if bytes.is_empty() {
+        return move parts
+    }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = if at + lim > bytes.len() { bytes.len() } else { at + lim }
+        parts.push(copy_slice_to_vec(bytes[at..end]))
+        at = end
+    }
+    move parts
+}
+
+pub fn reassemble_spill(parts: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        total += parts[i].len()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..parts.len() {
+        let p = parts[i]
+        for j in 0..p.len() {
+            out.push(p[j])
+        }
+    }
+    move out
+}
+
+// --- SeenWindow Compaction Dedup (excludes Harness inputs) ---
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum InputClass {
+    Prompt,
+    Steer,
+    Edit,
+    Harness,
+    AgentMessage,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct SeenEntry {
+    pub turn: u64,
+    pub id: str,
+}
+
+@derive(Eq, bind.Pack)
+pub struct SeenWindow {
+    pub window_turns: u64,
+    pub entries: Vec<SeenEntry>,
+}
+
+pub fn SeenWindow.new(window_turns: u64) -> SeenWindow {
+    SeenWindow {
+        window_turns,
+        entries: Vec.new<SeenEntry>(),
+    }
+}
+
+pub fn SeenWindow.contains(w: SeenWindow, id: str) -> bool {
+    for i in 0..w.entries.len() {
+        if w.entries[i].id == id {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Records an input id for dedup. Harness inputs are never deduplicated or stored.
+/// Returns true if accepted as new, false if duplicate.
+pub fn SeenWindow.record(mut w: SeenWindow, class: InputClass, turn: u64, id: str) -> bool {
+    if class == InputClass.Harness || id.is_empty() {
+        return true
+    }
+    if w.contains(id) {
+        return false
+    }
+    w.entries.push(SeenEntry { turn, id: id.clone() })
+    true
+}
+
+/// Retains only entries within window_turns of now_turn (matching runtime/gates/src/compact.rs).
+pub fn SeenWindow.prune(mut w: SeenWindow, now_turn: u64) {
+    if w.window_turns == 0 {
+        w.entries.clear()
+        return
+    }
+    let kept: Vec<SeenEntry> = Vec.new<SeenEntry>()
+    let dedup: Set<str> = Set.new<str>()
+    let i: u64 = w.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = w.entries[i]
+        let age: u64 = if now_turn >= e.turn { now_turn - e.turn } else { 0 }
+        if age < w.window_turns && dedup.insert(e.id.clone()) {
+            kept.push(e.clone())
+        }
+    }
+    // Restore chronological order
+    let ordered: Vec<SeenEntry> = Vec.with_capacity<SeenEntry>(kept.len())
+    let k: u64 = kept.len()
+    while k > 0 {
+        k -= 1
+        ordered.push(kept[k].clone())
+    }
+    w.entries = move ordered
+}

@@ -1,0 +1,78 @@
+namespace nanocode.resume
+
+// Minimal Split-WASM module (nanocode_resume.wasm) for fast status / cold-resume inspection
+// without linking provider wire codecs, SSE parsers, Board, or WorkspaceFs.
+
+priv fn copy_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = src.len()
+    if out.len() < src.len() { return -1 }
+    for i in 0..src.len() { out[i] = src[i] }
+    0
+}
+
+priv fn phase_name(p: nanocode.Phase) -> str {
+    match p {
+        .Idle => "Idle",
+        .AwaitingCompaction => "AwaitingCompaction",
+        .AwaitingModel => "AwaitingModel",
+        .AwaitingRetryWait => "AwaitingRetryWait",
+        .AwaitingTools => "AwaitingTools",
+        .Yielded => "Yielded",
+    }
+}
+
+priv fn turn_gate_name(g: nanocode.TurnGate) -> str {
+    match g {
+        .Open => "Open",
+        .Pending => "Pending",
+        .Gated => "Gated",
+        .Executing => "Executing",
+        .Reconciling => "Reconciling",
+        .Replied => "Replied",
+        .Closed => "Closed",
+    }
+}
+
+@derive(std.Json)
+pub struct ResumeSummary {
+    pub phase: str,
+    pub turn_gate: str,
+    pub epoch: u64,
+    pub last_seq: u64,
+    pub root_seq: u64,
+    pub turn_id: u64,
+    pub last_reply: str,
+    pub total_cost_usd: f64,
+    pub total_gates_written: u64,
+    pub unresolved_count: u64,
+}
+
+@export("nc_resume_inspect")
+pub fn nc_resume_inspect(state_in: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let .Some(eng) = nanocode.Engine.restore(state_in) else { return -4 }
+    let summary = ResumeSummary {
+        phase: phase_name(eng.phase),
+        turn_gate: turn_gate_name(eng.turn_gate),
+        epoch: eng.head.epoch,
+        last_seq: eng.head.last,
+        root_seq: eng.head.root,
+        turn_id: eng.turn_id,
+        last_reply: eng.last_reply.clone(),
+        total_cost_usd: eng.total_cost_usd,
+        total_gates_written: eng.total_gates_written,
+        unresolved_count: eng.unresolved.len(),
+    }
+    let bytes = std.bytes.of_str(std.json.encode(summary))
+    copy_out(bytes.view_of(), mut out, mut needed)
+}
+
+@export("nc_resume_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4E43_5253 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let _ = nc_resume_inspect(empty, mut out, mut needed)
+    }
+    0x4E43_5253
+}

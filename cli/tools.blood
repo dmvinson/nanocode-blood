@@ -1,0 +1,135 @@
+namespace nanocode.cli
+
+// Native workspace tools with MWS EffectClass annotations:
+// - Read, threads_search, threads_read => EffectClass.None (ungated!)
+// - Write, Edit, Bash => EffectClass.External (always gated before dispatch!)
+
+pub fn builtin_tool_defs() -> Vec<nanocode.ToolDef> {
+    [
+        nanocode.ToolDef {
+            name: "Read",
+            description: "Read a UTF-8 file from disk.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\"]}",
+            effect: nanocode.EffectClass.None,
+        },
+        nanocode.ToolDef {
+            name: "Write",
+            description: "Write a UTF-8 file to disk.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"]}",
+            effect: nanocode.EffectClass.External,
+        },
+        nanocode.ToolDef {
+            name: "Edit",
+            description: "Replace old_string with new_string in a file.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"]}",
+            effect: nanocode.EffectClass.External,
+        },
+        nanocode.ToolDef {
+            name: "Bash",
+            description: "Execute a shell command via /bin/sh -c.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+            effect: nanocode.EffectClass.External,
+        },
+        nanocode.ToolDef {
+            name: "threads_search",
+            description: "FTS5 full-text search over this thread's durable MWS GateLog.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+            effect: nanocode.EffectClass.None,
+        },
+        nanocode.ToolDef {
+            name: "threads_read",
+            description: "Read a byte window from a single GateLog record by seq (reassembling mws_spill).",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"seq\"]}",
+            effect: nanocode.EffectClass.None,
+        },
+    ]
+}
+
+priv fn field_str(json: str, key: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    try { std.json.Cursor.new(bytes.view_of()).str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn field_u64(json: str, key: str) -> u64 {
+    let bytes = std.bytes.of_str(json)
+    try { std.json.Cursor.new(bytes.view_of()).u64_or(key, 0)? } catch { std.json.Bad { .. } => 0 }
+}
+
+pub fn run_native_tool(
+    name: str,
+    input_json: str,
+    mut store: GateStore,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+    if name == "Read" {
+        let p = field_str(input_json, "file_path")
+        if p.is_empty() { return ("missing file_path", true) }
+        try {
+            (std.sys.Fs.read_text(p)?, false)
+        } catch {
+            std.sys.IoError { .. } => ("io error reading $p", true),
+            std.Malformed { .. } => ("invalid utf-8 in $p", true),
+        }
+    } else if name == "Write" {
+        let p = field_str(input_json, "file_path")
+        let content = field_str(input_json, "content")
+        if p.is_empty() { return ("missing file_path", true) }
+        try {
+            std.sys.write_text(p, content)?
+            let n = content.len()
+            ("wrote $n bytes to $p", false)
+        } catch {
+            std.sys.IoError { .. } => ("io error writing $p", true),
+        }
+    } else if name == "Edit" {
+        let p = field_str(input_json, "file_path")
+        let old_s = field_str(input_json, "old_string")
+        let new_s = field_str(input_json, "new_string")
+        if p.is_empty() || old_s.is_empty() { return ("missing file_path or old_string", true) }
+        try {
+            let cur = std.sys.Fs.read_text(p)?
+            if !cur.contains(old_s) { return ("old_string not found in $p", true) }
+            let updated = cur.replace(old_s, new_s)
+            std.sys.write_text(p, updated)?
+            ("edited $p", false)
+        } catch {
+            std.sys.IoError { .. } => ("io error editing $p", true),
+            std.Malformed { .. } => ("invalid utf-8 in $p", true),
+        }
+    } else if name == "Bash" {
+        let cmd_s = field_str(input_json, "command")
+        if cmd_s.is_empty() { return ("missing command", true) }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push("-c")
+        cmd.args.push(cmd_s)
+        try {
+            let out = std.sys.Process.run(cmd)?
+            (out.stdout, false)
+        } catch {
+            std.sys.Nonzero { output, .. } => {
+                let s1 = output.stdout
+                let s2 = output.stderr
+                ("$s1$s2", true)
+            },
+            std.sys.IoError { .. } => ("failed to spawn /bin/sh", true),
+        }
+    } else if name == "threads_search" {
+        let q = field_str(input_json, "query")
+        let lim = field_u64(input_json, "limit")
+        try {
+            (store.search(q, lim)?, false)
+        } catch {
+            err => ("sqlite search error: $err", true),
+        }
+    } else if name == "threads_read" {
+        let seq = field_u64(input_json, "seq")
+        let off = field_u64(input_json, "offset")
+        let lim = field_u64(input_json, "limit")
+        try {
+            (store.read_gate(seq, off, lim)?, false)
+        } catch {
+            err => ("sqlite read error: $err", true),
+        }
+    } else {
+        ("unknown tool: $name", true)
+    }
+}

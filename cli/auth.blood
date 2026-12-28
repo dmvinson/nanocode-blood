@@ -1,0 +1,642 @@
+namespace nanocode.cli
+
+// Full credential discovery & provider auth resolution matching nanocode:
+// - Env vars: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_FEDERATION_RULE_ID,
+//   ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID, OPENAI_API_KEY,
+//   GEMINI_API_KEY, GEMINI_VERTEX_PROJECT, GEMINI_WIF_AUDIENCE,
+//   PYRAMID_ID_TOKEN_REQUEST_URL, PYRAMID_ID_TOKEN_REQUEST_TOKEN,
+//   NANOCODE_GATEWAY_URL, NANOCODE_GATEWAY_TOKEN
+// - Local credential files:
+//   ~/.nanocode/auth.json
+//   ~/.claude/.credentials.json
+//   ~/.codex/auth.json
+//   ~/.config/gcloud/application_default_credentials.json
+// - Redacts ALL secrets in status/check output (NEVER prints raw keys or tokens!).
+
+@derive(Copy, Eq)
+pub enum AuthKind {
+    None,
+    ApiKey,
+    ClaudeOAuth,
+    AnthropicFederation,
+    CodexChatGptOAuth,
+    GeminiVertexAdc,
+    GeminiWif,
+    Gateway,
+}
+
+pub fn auth_kind_name(k: AuthKind) -> str {
+    match k {
+        .None => "none",
+        .ApiKey => "api_key",
+        .ClaudeOAuth => "claude_oauth",
+        .AnthropicFederation => "anthropic_federation",
+        .CodexChatGptOAuth => "codex_chatgpt_oauth",
+        .GeminiVertexAdc => "gemini_vertex_adc",
+        .GeminiWif => "gemini_wif",
+        .Gateway => "gateway",
+    }
+}
+
+pub struct ResolvedAuth {
+    pub provider: nanocode.Provider,
+    pub provider_name: str,
+    pub kind: AuthKind,
+    pub source: str,
+    pub base_url: str,
+    pub headers: Vec<nanocode.Header>,
+    pub configured: bool,
+    pub redacted_secret: str,
+    pub detail: str,
+}
+
+/// Never reveals raw key/token characters; only reports configured state and byte length.
+pub fn redact_secret(secret: str) -> str {
+    if secret.is_empty() {
+        "(unset)"
+    } else {
+        let n = secret.len()
+        "[redacted len=$n]"
+    }
+}
+
+priv fn env_nonempty(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim().clone()
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return Option.None }
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn json_str(json: str, key: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    try { std.json.Cursor.new(bytes.view_of()).str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn json_nested_str(json: str, parent: str, key: str) -> str {
+    let needle = "\"$parent\""
+    if !json.contains(needle) { return "" }
+    let bytes = std.bytes.of_str(json)
+    let nbytes = std.bytes.of_str(needle)
+    let pos: u64 = 0
+    let found = false
+    if bytes.len() >= nbytes.len() {
+        for i in 0..(bytes.len() - nbytes.len() + 1) {
+            let ok = true
+            for j in 0..nbytes.len() {
+                if bytes[i + j] != nbytes[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                pos = i + nbytes.len()
+                found = true
+                break
+            }
+        }
+    }
+    if !found { return "" }
+    while pos < bytes.len() && bytes[pos] != 123u8 {
+        pos += 1
+    }
+    if pos >= bytes.len() { return "" }
+    let sub = json[pos..json.len()]
+    json_str(sub, key)
+}
+
+priv fn make_header(name: str, value: str) -> nanocode.Header {
+    nanocode.Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn provider_label(p: nanocode.Provider) -> str {
+    match p {
+        .Anthropic => "anthropic",
+        .OpenAiResponses => "openai-responses",
+        .OpenAiChat => "openai-chat",
+        .Gemini => "gemini",
+    }
+}
+
+priv fn default_url_for(p: nanocode.Provider) -> str {
+    match p {
+        .Anthropic => "https://api.anthropic.com",
+        .OpenAiResponses | .OpenAiChat => "https://api.openai.com/v1",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta",
+    }
+}
+
+pub fn resolve_anthropic_auth(base_url_override: str) -> ResolvedAuth needs { std.sys.Env, std.sys.Fs } {
+    let url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else {
+        let env_u = env_nonempty("ANTHROPIC_BASE_URL")
+        if !env_u.is_empty() { env_u } else { default_url_for(nanocode.Provider.Anthropic) }
+    }
+
+    let gw_url = env_nonempty("NANOCODE_GATEWAY_URL")
+    let gw_tok = env_nonempty("NANOCODE_GATEWAY_TOKEN")
+    if !gw_url.is_empty() && !gw_tok.is_empty() && base_url_override.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Anthropic,
+            provider_name: "anthropic",
+            kind: AuthKind.Gateway,
+            source: "env:NANOCODE_GATEWAY_URL+NANOCODE_GATEWAY_TOKEN",
+            base_url: gw_url,
+            headers: [make_header("authorization", "Bearer $gw_tok")],
+            configured: true,
+            redacted_secret: redact_secret(gw_tok),
+            detail: "gateway proxy",
+        }
+    }
+
+    let api_key = env_nonempty("ANTHROPIC_API_KEY")
+    if !api_key.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Anthropic,
+            provider_name: "anthropic",
+            kind: AuthKind.ApiKey,
+            source: "env:ANTHROPIC_API_KEY",
+            base_url: url,
+            headers: [make_header("x-api-key", api_key.clone())],
+            configured: true,
+            redacted_secret: redact_secret(api_key),
+            detail: "x-api-key",
+        }
+    }
+
+    let fed_rule = env_nonempty("ANTHROPIC_FEDERATION_RULE_ID")
+    let fed_org = env_nonempty("ANTHROPIC_ORGANIZATION_ID")
+    let fed_sa = env_nonempty("ANTHROPIC_SERVICE_ACCOUNT_ID")
+    let auth_tok = env_nonempty("ANTHROPIC_AUTH_TOKEN")
+    let oidc_url = env_nonempty("PYRAMID_ID_TOKEN_REQUEST_URL")
+    let oidc_tok = env_nonempty("PYRAMID_ID_TOKEN_REQUEST_TOKEN")
+    if !fed_rule.is_empty() && (!fed_org.is_empty() || !oidc_url.is_empty() || !auth_tok.is_empty()) {
+        let hdrs: Vec<nanocode.Header> = Vec.new<nanocode.Header>()
+        hdrs.push(make_header("anthropic-federation-rule-id", fed_rule.clone()))
+        if !fed_org.is_empty() {
+            hdrs.push(make_header("anthropic-organization-id", fed_org.clone()))
+        }
+        if !fed_sa.is_empty() {
+            hdrs.push(make_header("anthropic-service-account-id", fed_sa.clone()))
+        }
+        if !auth_tok.is_empty() {
+            hdrs.push(make_header("authorization", "Bearer $auth_tok"))
+        }
+        let has_oidc = !oidc_url.is_empty() && !oidc_tok.is_empty()
+        let src = if has_oidc {
+            "env:ANTHROPIC_FEDERATION_RULE_ID+PYRAMID_ID_TOKEN"
+        } else {
+            "env:ANTHROPIC_FEDERATION_RULE_ID"
+        }
+        let secret_ref = if !auth_tok.is_empty() { auth_tok } else { fed_rule }
+        return ResolvedAuth {
+            provider: nanocode.Provider.Anthropic,
+            provider_name: "anthropic",
+            kind: AuthKind.AnthropicFederation,
+            source: src,
+            base_url: url,
+            headers: move hdrs,
+            configured: true,
+            redacted_secret: redact_secret(secret_ref),
+            detail: if has_oidc { "oidc-federation" } else { "federation-headers" },
+        }
+    }
+
+    if !auth_tok.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Anthropic,
+            provider_name: "anthropic",
+            kind: AuthKind.ClaudeOAuth,
+            source: "env:ANTHROPIC_AUTH_TOKEN",
+            base_url: url,
+            headers: [
+                make_header("authorization", "Bearer $auth_tok"),
+                make_header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14"),
+            ],
+            configured: true,
+            redacted_secret: redact_secret(auth_tok),
+            detail: "oauth+anthropic-beta",
+        }
+    }
+
+    let home = home_dir()
+    if !home.is_empty() {
+        if read_optional_file("$home/.nanocode/auth.json") is .Some(raw) {
+            let k = json_nested_str(raw, "anthropic", "api_key")
+            let k2 = if k.is_empty() { json_str(raw, "anthropic_api_key") } else { k }
+            if !k2.is_empty() {
+                return ResolvedAuth {
+                    provider: nanocode.Provider.Anthropic,
+                    provider_name: "anthropic",
+                    kind: AuthKind.ApiKey,
+                    source: "file:~/.nanocode/auth.json",
+                    base_url: url,
+                    headers: [make_header("x-api-key", k2.clone())],
+                    configured: true,
+                    redacted_secret: redact_secret(k2),
+                    detail: "nanocode auth.json",
+                }
+            }
+            let tok = json_nested_str(raw, "anthropic", "access_token")
+            if !tok.is_empty() {
+                return ResolvedAuth {
+                    provider: nanocode.Provider.Anthropic,
+                    provider_name: "anthropic",
+                    kind: AuthKind.ClaudeOAuth,
+                    source: "file:~/.nanocode/auth.json",
+                    base_url: url,
+                    headers: [
+                        make_header("authorization", "Bearer $tok"),
+                        make_header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219"),
+                    ],
+                    configured: true,
+                    redacted_secret: redact_secret(tok),
+                    detail: "nanocode oauth",
+                }
+            }
+        }
+        if read_optional_file("$home/.claude/.credentials.json") is .Some(raw) {
+            let tok = json_nested_str(raw, "claudeAiOauth", "accessToken")
+            let tok2 = if tok.is_empty() { json_str(raw, "accessToken") } else { tok }
+            if !tok2.is_empty() {
+                return ResolvedAuth {
+                    provider: nanocode.Provider.Anthropic,
+                    provider_name: "anthropic",
+                    kind: AuthKind.ClaudeOAuth,
+                    source: "file:~/.claude/.credentials.json",
+                    base_url: url,
+                    headers: [
+                        make_header("authorization", "Bearer $tok2"),
+                        make_header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14"),
+                    ],
+                    configured: true,
+                    redacted_secret: redact_secret(tok2),
+                    detail: "claude-code oauth",
+                }
+            }
+        }
+    }
+
+    ResolvedAuth {
+        provider: nanocode.Provider.Anthropic,
+        provider_name: "anthropic",
+        kind: AuthKind.None,
+        source: "none",
+        base_url: url,
+        headers: Vec.new<nanocode.Header>(),
+        configured: false,
+        redacted_secret: "(unset)",
+        detail: "set ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or ~/.claude/.credentials.json",
+    }
+}
+
+pub fn resolve_openai_auth(provider: nanocode.Provider, base_url_override: str) -> ResolvedAuth needs { std.sys.Env, std.sys.Fs } {
+    let url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else {
+        let env_u = env_nonempty("OPENAI_BASE_URL")
+        if !env_u.is_empty() { env_u } else { default_url_for(provider) }
+    }
+    let pname = provider_label(provider)
+
+    let gw_url = env_nonempty("NANOCODE_GATEWAY_URL")
+    let gw_tok = env_nonempty("NANOCODE_GATEWAY_TOKEN")
+    if !gw_url.is_empty() && !gw_tok.is_empty() && base_url_override.is_empty() {
+        return ResolvedAuth {
+            provider,
+            provider_name: pname,
+            kind: AuthKind.Gateway,
+            source: "env:NANOCODE_GATEWAY_URL+NANOCODE_GATEWAY_TOKEN",
+            base_url: gw_url,
+            headers: [make_header("authorization", "Bearer $gw_tok")],
+            configured: true,
+            redacted_secret: redact_secret(gw_tok),
+            detail: "gateway proxy",
+        }
+    }
+
+    let api_key = env_nonempty("OPENAI_API_KEY")
+    if !api_key.is_empty() {
+        return ResolvedAuth {
+            provider,
+            provider_name: pname,
+            kind: AuthKind.ApiKey,
+            source: "env:OPENAI_API_KEY",
+            base_url: url,
+            headers: [make_header("authorization", "Bearer $api_key")],
+            configured: true,
+            redacted_secret: redact_secret(api_key),
+            detail: "bearer api_key",
+        }
+    }
+
+    let home = home_dir()
+    if !home.is_empty() {
+        if read_optional_file("$home/.nanocode/auth.json") is .Some(raw) {
+            let k = json_nested_str(raw, "openai", "api_key")
+            let k2 = if k.is_empty() { json_str(raw, "openai_api_key") } else { k }
+            if !k2.is_empty() {
+                return ResolvedAuth {
+                    provider,
+                    provider_name: pname,
+                    kind: AuthKind.ApiKey,
+                    source: "file:~/.nanocode/auth.json",
+                    base_url: url,
+                    headers: [make_header("authorization", "Bearer $k2")],
+                    configured: true,
+                    redacted_secret: redact_secret(k2),
+                    detail: "nanocode auth.json",
+                }
+            }
+        }
+        if read_optional_file("$home/.codex/auth.json") is .Some(raw) {
+            let k = json_str(raw, "OPENAI_API_KEY")
+            if !k.is_empty() {
+                return ResolvedAuth {
+                    provider,
+                    provider_name: pname,
+                    kind: AuthKind.ApiKey,
+                    source: "file:~/.codex/auth.json",
+                    base_url: url,
+                    headers: [make_header("authorization", "Bearer $k")],
+                    configured: true,
+                    redacted_secret: redact_secret(k),
+                    detail: "codex api_key",
+                }
+            }
+            let access = json_nested_str(raw, "tokens", "access_token")
+            let access2 = if access.is_empty() { json_str(raw, "access_token") } else { access }
+            let acct = json_nested_str(raw, "tokens", "account_id")
+            let acct2 = if acct.is_empty() { json_str(raw, "account_id") } else { acct }
+            if !access2.is_empty() {
+                let hdrs: Vec<nanocode.Header> = [make_header("authorization", "Bearer $access2")]
+                if !acct2.is_empty() {
+                    hdrs.push(make_header("ChatGPT-Account-Id", acct2))
+                }
+                let codex_url = if base_url_override.is_empty() {
+                    "https://chatgpt.com/backend-api/codex"
+                } else {
+                    base_url_override.clone()
+                }
+                return ResolvedAuth {
+                    provider,
+                    provider_name: pname,
+                    kind: AuthKind.CodexChatGptOAuth,
+                    source: "file:~/.codex/auth.json",
+                    base_url: codex_url,
+                    headers: move hdrs,
+                    configured: true,
+                    redacted_secret: redact_secret(access2),
+                    detail: "chatgpt-oauth+account-id",
+                }
+            }
+        }
+    }
+
+    ResolvedAuth {
+        provider,
+        provider_name: pname,
+        kind: AuthKind.None,
+        source: "none",
+        base_url: url,
+        headers: Vec.new<nanocode.Header>(),
+        configured: false,
+        redacted_secret: "(unset)",
+        detail: "set OPENAI_API_KEY or ~/.codex/auth.json",
+    }
+}
+
+pub fn resolve_gemini_auth(base_url_override: str) -> ResolvedAuth needs { std.sys.Env, std.sys.Fs } {
+    let url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else {
+        let env_u = env_nonempty("GEMINI_BASE_URL")
+        if !env_u.is_empty() { env_u } else { default_url_for(nanocode.Provider.Gemini) }
+    }
+
+    let api_key = env_nonempty("GEMINI_API_KEY")
+    if !api_key.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Gemini,
+            provider_name: "gemini",
+            kind: AuthKind.ApiKey,
+            source: "env:GEMINI_API_KEY",
+            base_url: url,
+            headers: [make_header("x-goog-api-key", api_key.clone())],
+            configured: true,
+            redacted_secret: redact_secret(api_key),
+            detail: "x-goog-api-key",
+        }
+    }
+
+    let vertex_proj = env_nonempty("GEMINI_VERTEX_PROJECT")
+    let wif_aud = env_nonempty("GEMINI_WIF_AUDIENCE")
+    let oidc_url = env_nonempty("PYRAMID_ID_TOKEN_REQUEST_URL")
+    let oidc_tok = env_nonempty("PYRAMID_ID_TOKEN_REQUEST_TOKEN")
+    let vertex_url = if !base_url_override.is_empty() {
+        base_url_override.clone()
+    } else if !vertex_proj.is_empty() {
+        "https://aiplatform.googleapis.com/v1/projects/$vertex_proj/locations/global/publishers/google"
+    } else {
+        url.clone()
+    }
+
+    if !vertex_proj.is_empty() && !wif_aud.is_empty() && !oidc_url.is_empty() && !oidc_tok.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Gemini,
+            provider_name: "gemini",
+            kind: AuthKind.GeminiWif,
+            source: "env:GEMINI_VERTEX_PROJECT+GEMINI_WIF_AUDIENCE+PYRAMID_ID_TOKEN",
+            base_url: vertex_url,
+            headers: [make_header("x-goog-user-project", vertex_proj)],
+            configured: true,
+            redacted_secret: redact_secret(oidc_tok),
+            detail: "vertex-wif-oidc",
+        }
+    }
+
+    let home = home_dir()
+    if !home.is_empty() {
+        if read_optional_file("$home/.nanocode/auth.json") is .Some(raw) {
+            let k = json_nested_str(raw, "gemini", "api_key")
+            let k2 = if k.is_empty() { json_str(raw, "gemini_api_key") } else { k }
+            if !k2.is_empty() {
+                return ResolvedAuth {
+                    provider: nanocode.Provider.Gemini,
+                    provider_name: "gemini",
+                    kind: AuthKind.ApiKey,
+                    source: "file:~/.nanocode/auth.json",
+                    base_url: url,
+                    headers: [make_header("x-goog-api-key", k2.clone())],
+                    configured: true,
+                    redacted_secret: redact_secret(k2),
+                    detail: "nanocode auth.json",
+                }
+            }
+        }
+        if read_optional_file("$home/.config/gcloud/application_default_credentials.json") is .Some(raw) {
+            let cred_type = json_str(raw, "type")
+            let quota_proj = json_str(raw, "quota_project_id")
+            let client_id = json_str(raw, "client_id")
+            if !cred_type.is_empty() || !client_id.is_empty() {
+                let hdrs: Vec<nanocode.Header> = Vec.new<nanocode.Header>()
+                let proj = if !vertex_proj.is_empty() { vertex_proj } else { quota_proj }
+                if !proj.is_empty() {
+                    hdrs.push(make_header("x-goog-user-project", proj))
+                }
+                return ResolvedAuth {
+                    provider: nanocode.Provider.Gemini,
+                    provider_name: "gemini",
+                    kind: AuthKind.GeminiVertexAdc,
+                    source: "file:~/.config/gcloud/application_default_credentials.json",
+                    base_url: vertex_url,
+                    headers: move hdrs,
+                    configured: true,
+                    redacted_secret: "[redacted adc:$cred_type]",
+                    detail: "gcloud-adc",
+                }
+            }
+        }
+    }
+
+    if !vertex_proj.is_empty() {
+        return ResolvedAuth {
+            provider: nanocode.Provider.Gemini,
+            provider_name: "gemini",
+            kind: AuthKind.GeminiVertexAdc,
+            source: "env:GEMINI_VERTEX_PROJECT",
+            base_url: vertex_url,
+            headers: [make_header("x-goog-user-project", vertex_proj)],
+            configured: true,
+            redacted_secret: "[redacted vertex-project]",
+            detail: "vertex-env",
+        }
+    }
+
+    ResolvedAuth {
+        provider: nanocode.Provider.Gemini,
+        provider_name: "gemini",
+        kind: AuthKind.None,
+        source: "none",
+        base_url: url,
+        headers: Vec.new<nanocode.Header>(),
+        configured: false,
+        redacted_secret: "(unset)",
+        detail: "set GEMINI_API_KEY, GEMINI_VERTEX_PROJECT, or gcloud ADC",
+    }
+}
+
+pub fn resolve_auth(provider: nanocode.Provider, base_url_override: str) -> ResolvedAuth needs { std.sys.Env, std.sys.Fs } {
+    match provider {
+        .Anthropic => resolve_anthropic_auth(base_url_override),
+        .OpenAiResponses | .OpenAiChat => resolve_openai_auth(provider, base_url_override),
+        .Gemini => resolve_gemini_auth(base_url_override),
+    }
+}
+
+pub fn run_auth_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.len() > 1 { args[1] } else { "status" }
+    let provider_s: str = ""
+    let model_s: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--provider" && i + 1 < args.len() {
+            provider_s = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--model" && i + 1 < args.len() {
+            model_s = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let entries: Vec<ResolvedAuth> = if !provider_s.is_empty() {
+        let p = nanocode.resolve_wire_provider(provider_s, model_s)
+        [resolve_auth(p, "")]
+    } else {
+        [
+            resolve_anthropic_auth(""),
+            resolve_openai_auth(nanocode.Provider.OpenAiResponses, ""),
+            resolve_gemini_auth(""),
+        ]
+    }
+
+    if sub == "status" {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("provider\tconfigured\tkind\tsource\tsecret\tbase_url\n").view_of())
+        for j in 0..entries.len() {
+            let e = entries[j]
+            let cfg_s = if e.configured { "yes" } else { "no" }
+            let k_s = auth_kind_name(e.kind)
+            let p_s = e.provider_name
+            let src_s = e.source
+            let sec_s = e.redacted_secret
+            let url_s = if e.kind == AuthKind.GeminiWif || e.kind == AuthKind.GeminiVertexAdc {
+                if e.base_url.contains("aiplatform.googleapis.com/v1/projects/") {
+                    "https://aiplatform.googleapis.com/v1/projects/<redacted>/locations/global/publishers/google"
+                } else {
+                    e.base_url
+                }
+            } else {
+                e.base_url
+            }
+            let line = "$p_s\t$cfg_s\t$k_s\t$src_s\t$sec_s\t$url_s\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+        }
+        return 0u8
+    }
+
+    if sub == "check" {
+        let any_ok = false
+        let all_ok = true
+        for j in 0..entries.len() {
+            let e = entries[j]
+            let p_s = e.provider_name
+            let k_s = auth_kind_name(e.kind)
+            let src_s = e.source
+            let sec_s = e.redacted_secret
+            if e.configured {
+                any_ok = true
+                let line = "OK   $p_s ($k_s via $src_s, $sec_s)\n"
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+            } else {
+                all_ok = false
+                let det = e.detail
+                let line = "MISS $p_s ($det)\n"
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+            }
+        }
+        let ok = if !provider_s.is_empty() { all_ok } else { any_ok }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    std.sys.Stdio.eprintln("Usage: nanocode auth <status|check> [--provider P] [--model M]")
+    1u8
+}
+
+test "auth redaction never exposes raw secrets and nested json parser extracts tokens" {
+    let secret = "sk-ant-api03-super-secret-value-12345"
+    let red = redact_secret(secret)
+    assert !red.contains("sk-ant")
+    assert !red.contains("super-secret")
+    assert !red.contains("12345")
+    assert red.contains("redacted")
+    assert redact_secret("") == "(unset)"
+
+    let claude_json = "{\"claudeAiOauth\":{\"accessToken\":\"tok-claude-xyz\",\"refreshToken\":\"ref-1\"}}"
+    assert json_nested_str(claude_json, "claudeAiOauth", "accessToken") == "tok-claude-xyz"
+
+    let codex_json = "{\"tokens\":{\"access_token\":\"tok-codex-99\",\"account_id\":\"acct-42\"}}"
+    assert json_nested_str(codex_json, "tokens", "access_token") == "tok-codex-99"
+    assert json_nested_str(codex_json, "tokens", "account_id") == "acct-42"
+}

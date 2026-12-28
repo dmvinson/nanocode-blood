@@ -1,0 +1,571 @@
+{
+  "timestamp": "2026-12-28T22:29:15.616Z",
+  "options": {
+    "wasmWorker": false,
+    "quick": true,
+    "json": false,
+    "rounds": 5,
+    "durabilityRounds": 3,
+    "wasmRounds": 3,
+    "turns": 50
+  },
+  "environment": {
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 5,
+    "node_version": "v24.22.3",
+    "bun_version": "1.4.4",
+    "clang_version": "Ubuntu clang version 22.1.8 (++20260714015917+ca7933e47d3a-1~exp1~20260714135927.17)"
+  },
+  "references": {
+    "zeptos": {
+      "source": "reference_baseline",
+      "source_detail": "/tmp/ref/zeptos/bench/budgets.zon",
+      "zeptos_bytes": 16699600,
+      "wasm_bytes": 722024,
+      "workspace_wasm_bytes": 311147,
+      "tree_wasm_bytes": 143128,
+      "hand_wasm_bytes": 69316,
+      "hand_server_wasm_bytes": 202229,
+      "inbox_wasm_bytes": 33969,
+      "remote_wasm_bytes": 49195,
+      "mcp_wasm_bytes": 67270,
+      "claude_code_wasm_bytes": 92400,
+      "voice_wasm_bytes": 86000,
+      "zeptos_startup_rss_kb": 3040,
+      "zeptos_turn_rss_kb": 5688,
+      "zeptos_long_turn_rss_kb": 9444,
+      "zeptos_hand_warm_turn_ms": 30,
+      "zeptos_resume_turn_ms": 50,
+      "zeptos_resume_turn_rss_kb": 6980,
+      "zeptos_anthropic_bytes": 15952720,
+      "zeptos_openai_bytes": 16191696,
+      "wasm_anthropic_bytes": 446769,
+      "wasm_openai_bytes": 522371,
+      "zeptos_chat_bytes": 2495824,
+      "wasm_chat_bytes": 249100,
+      "parsed_live_from_disk": true,
+      "core_extra_wasms_bytes": 523591,
+      "all_extra_wasms_bytes": 1054654,
+      "total_wasm_suite_bytes": 1776678
+    },
+    "nanocode_rust": {
+      "source": "reference_baseline",
+      "source_detail": "published nanocode Rust release binary baseline",
+      "native_bytes": 92798976,
+      "native_mb_label": "88.5 MB"
+    }
+  },
+  "artifacts": {
+    "nanocode": {
+      "exists": true,
+      "path": "dist/nanocode",
+      "kind": "native_cli",
+      "raw_bytes": 7615048,
+      "gzip_bytes": 3772871,
+      "gzip_ratio": 0.495,
+      "measured_live": true
+    },
+    "nanocode-z": {
+      "exists": true,
+      "path": "dist/nanocode-z",
+      "kind": "native_cli_size_opt",
+      "raw_bytes": 4315224,
+      "gzip_bytes": 2263680,
+      "gzip_ratio": 0.525,
+      "measured_live": true
+    },
+    "nanocode.wasm": {
+      "exists": true,
+      "path": "dist/nanocode.wasm",
+      "kind": "core_wasm",
+      "raw_bytes": 446282,
+      "gzip_bytes": 173874,
+      "gzip_ratio": 0.39,
+      "measured_live": true
+    },
+    "nanocode_resume.wasm": {
+      "exists": true,
+      "path": "dist/nanocode_resume.wasm",
+      "kind": "split_resume_wasm",
+      "raw_bytes": 109747,
+      "gzip_bytes": 45300,
+      "gzip_ratio": 0.413,
+      "measured_live": true
+    },
+    "libnanocode.a": {
+      "exists": true,
+      "path": "dist/libnanocode.a",
+      "kind": "c_static_lib",
+      "raw_bytes": 3425076,
+      "gzip_bytes": 1172089,
+      "gzip_ratio": 0.342,
+      "measured_live": true
+    }
+  },
+  "cold_startup": {
+    "nanocode --help": {
+      "command": "dist/nanocode --help",
+      "measured_live": true,
+      "method": "vfork+execv+wait4(rusage.ru_maxrss)",
+      "exit_codes_all_zero": true,
+      "wall_ms": {
+        "n": 5,
+        "min": 3.714,
+        "median": 4.807,
+        "mean": 4.927,
+        "p95": 5.846,
+        "max": 5.846
+      },
+      "user_ms": {
+        "n": 5,
+        "min": 0,
+        "median": 1.86,
+        "mean": 1.632,
+        "p95": 2.393,
+        "max": 2.393
+      },
+      "sys_ms": {
+        "n": 5,
+        "min": 0,
+        "median": 0,
+        "mean": 0.264,
+        "p95": 1.32,
+        "max": 1.32
+      },
+      "max_rss_kb": {
+        "n": 5,
+        "min": 3012,
+        "median": 3072,
+        "mean": 3063.2,
+        "p95": 3104,
+        "max": 3104
+      }
+    },
+    "nanocode-z --help": {
+      "command": "dist/nanocode-z --help",
+      "measured_live": true,
+      "method": "vfork+execv+wait4(rusage.ru_maxrss)",
+      "exit_codes_all_zero": true,
+      "wall_ms": {
+        "n": 5,
+        "min": 3.557,
+        "median": 4.388,
+        "mean": 4.69,
+        "p95": 6.606,
+        "max": 6.606
+      },
+      "user_ms": {
+        "n": 5,
+        "min": 1.109,
+        "median": 1.794,
+        "mean": 1.921,
+        "p95": 2.809,
+        "max": 2.809
+      },
+      "sys_ms": {
+        "n": 5,
+        "min": 0,
+        "median": 0,
+        "mean": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "max_rss_kb": {
+        "n": 5,
+        "min": 2756,
+        "median": 2868,
+        "mean": 2830.4,
+        "p95": 2896,
+        "max": 2896
+      }
+    },
+    "/bin/true (kernel floor)": {
+      "command": "/bin/true",
+      "measured_live": true,
+      "method": "vfork+execv+wait4(rusage.ru_maxrss)",
+      "exit_codes_all_zero": true,
+      "wall_ms": {
+        "n": 5,
+        "min": 3.523,
+        "median": 4.502,
+        "mean": 5.059,
+        "p95": 7.785,
+        "max": 7.785
+      },
+      "user_ms": {
+        "n": 5,
+        "min": 0,
+        "median": 1.475,
+        "mean": 0.895,
+        "p95": 1.501,
+        "max": 1.501
+      },
+      "sys_ms": {
+        "n": 5,
+        "min": 0,
+        "median": 0,
+        "mean": 1.58,
+        "p95": 5.891,
+        "max": 5.891
+      },
+      "max_rss_kb": {
+        "n": 5,
+        "min": 1164,
+        "median": 1200,
+        "mean": 1233.6,
+        "p95": 1324,
+        "max": 1324
+      }
+    }
+  },
+  "durability": {
+    "available": true,
+    "detection_style": "flag_modes",
+    "note": "Interleaved A/B/C rounds across all detected --mode backends.",
+    "turns": 50,
+    "rounds": 3,
+    "modes": {
+      "memory": {
+        "command": "dist/nanocode bench --mode memory --turns 50",
+        "measured_live": true,
+        "turns": 50,
+        "exit_codes_all_zero": true,
+        "process_wall_ms": {
+          "n": 3,
+          "min": 10.174,
+          "median": 10.397,
+          "mean": 10.356,
+          "p95": 10.498,
+          "max": 10.498
+        },
+        "reported_elapsed_ms": {
+          "n": 3,
+          "min": 2,
+          "median": 3,
+          "mean": 2.667,
+          "p95": 3,
+          "max": 3
+        },
+        "max_rss_kb": {
+          "n": 3,
+          "min": 5120,
+          "median": 5296,
+          "mean": 5277.333,
+          "p95": 5416,
+          "max": 5416
+        },
+        "disk_bytes": {
+          "n": 3,
+          "min": 0,
+          "median": 0,
+          "mean": 0,
+          "p95": 0,
+          "max": 0
+        },
+        "sample_parsed": {
+          "turns": 50,
+          "total": 100,
+          "readonly_gates": 50,
+          "external_gates": 100,
+          "total_gates": 150,
+          "elapsed_ms": 3,
+          "us_per_turn": 38.35,
+          "checkpoint_bytes": 82056,
+          "cost_usd": 0.2174999999999995
+        },
+        "sample_stdout": "bench[memory]: turns=50 (total=100) readonly_gates=50 external_gates=100 total_gates=150 elapsed_ms=3 us_per_turn=38.35 checkpoint_bytes=82056 cost_usd=0.2174999999999995"
+      },
+      "glog": {
+        "command": "dist/nanocode bench --mode glog --turns 50 --db <tmp>",
+        "measured_live": true,
+        "turns": 50,
+        "exit_codes_all_zero": true,
+        "process_wall_ms": {
+          "n": 3,
+          "min": 7.598,
+          "median": 10.55,
+          "mean": 9.681,
+          "p95": 10.896,
+          "max": 10.896
+        },
+        "reported_elapsed_ms": {
+          "n": 3,
+          "min": 2,
+          "median": 4,
+          "mean": 3.333,
+          "p95": 4,
+          "max": 4
+        },
+        "max_rss_kb": {
+          "n": 3,
+          "min": 5628,
+          "median": 5728,
+          "mean": 5734.667,
+          "p95": 5848,
+          "max": 5848
+        },
+        "disk_bytes": {
+          "n": 3,
+          "min": 135199,
+          "median": 135199,
+          "mean": 135199,
+          "p95": 135199,
+          "max": 135199
+        },
+        "sample_parsed": {
+          "turns": 50,
+          "total": 100,
+          "readonly_gates": 50,
+          "external_gates": 100,
+          "total_gates": 150,
+          "elapsed_ms": 4,
+          "us_per_turn": 42.59,
+          "cold_resume_ms": 0.354,
+          "checkpoint_bytes": 82408,
+          "cost_usd": 0.2174999999999995
+        },
+        "sample_stdout": "bench[glog]: turns=50 (total=100) readonly_gates=50 external_gates=100 total_gates=150 elapsed_ms=4 us_per_turn=42.59 cold_resume_ms=0.354 checkpoint_bytes=82408 cost_usd=0.2174999999999995"
+      },
+      "sqlite": {
+        "command": "dist/nanocode bench --mode sqlite --turns 50 --db <tmp>",
+        "measured_live": true,
+        "turns": 50,
+        "exit_codes_all_zero": true,
+        "process_wall_ms": {
+          "n": 3,
+          "min": 29.76,
+          "median": 32.124,
+          "mean": 32.04,
+          "p95": 34.235,
+          "max": 34.235
+        },
+        "reported_elapsed_ms": {
+          "n": 3,
+          "min": 9,
+          "median": 9,
+          "mean": 9,
+          "p95": 9,
+          "max": 9
+        },
+        "max_rss_kb": {
+          "n": 3,
+          "min": 10168,
+          "median": 10196,
+          "mean": 10212,
+          "p95": 10272,
+          "max": 10272
+        },
+        "disk_bytes": {
+          "n": 3,
+          "min": 176128,
+          "median": 176128,
+          "mean": 176128,
+          "p95": 176128,
+          "max": 176128
+        },
+        "sample_parsed": {
+          "turns": 50,
+          "readonly_gates": 50,
+          "external_gates": 100,
+          "total_gates": 150,
+          "engine_gates": 150,
+          "elapsed_ms": 9,
+          "us_per_turn": 93.1,
+          "cold_resume_ms": 1.665,
+          "checkpoint_bytes": 81704,
+          "cost_usd": 0.2174999999999995
+        },
+        "sample_stdout": "bench: turns=50 readonly_gates=50 (1/turn) external_gates=100 (2/turn) total_gates=150 engine_gates=150 elapsed_ms=9 us_per_turn=93.1 cold_resume_ms=1.665 checkpoint_bytes=81704 cost_usd=0.2174999999999995"
+      }
+    },
+    "overhead_vs_memory": {
+      "glog": {
+        "wall_delta_ms": 0.153,
+        "wall_ratio": 1.015,
+        "wall_overhead_pct": 1.47,
+        "engine_delta_ms": 1,
+        "engine_ratio": 1.333,
+        "engine_overhead_pct": 33.33
+      },
+      "sqlite": {
+        "wall_delta_ms": 21.727,
+        "wall_ratio": 3.09,
+        "wall_overhead_pct": 208.97,
+        "engine_delta_ms": 6,
+        "engine_ratio": 3,
+        "engine_overhead_pct": 200
+      }
+    }
+  },
+  "wasm_runtimes": {
+    "node": {
+      "runtime": "node v24.22.3",
+      "command": "node bench/compare.mjs --wasm-worker --turns 50",
+      "measured_live": true,
+      "turns": 50,
+      "rounds": 3,
+      "main_imports": 0,
+      "resume_imports": 0,
+      "gates_written": 50,
+      "gates_per_turn": 1,
+      "checkpoint_bytes": 23002,
+      "cold_compile_instantiate_ms": {
+        "n": 3,
+        "min": 1.871,
+        "median": 2.4,
+        "mean": 2.33,
+        "p95": 2.718,
+        "max": 2.718
+      },
+      "resume_compile_instantiate_ms": {
+        "n": 3,
+        "min": 0.304,
+        "median": 0.333,
+        "mean": 0.329,
+        "p95": 0.35,
+        "max": 0.35
+      },
+      "nc_open_us": {
+        "n": 3,
+        "min": 1183.43,
+        "median": 1199.71,
+        "mean": 1243.057,
+        "p95": 1346.03,
+        "max": 1346.03
+      },
+      "mws_loop_total_ms": {
+        "n": 3,
+        "min": 24.91,
+        "median": 27.184,
+        "mean": 29.749,
+        "p95": 37.152,
+        "max": 37.152
+      },
+      "mws_per_turn_us": {
+        "n": 3,
+        "min": 498.2,
+        "median": 543.67,
+        "mean": 594.97,
+        "p95": 743.04,
+        "max": 743.04
+      },
+      "split_resume_cold_us": {
+        "n": 3,
+        "min": 2676.84,
+        "median": 2742.56,
+        "mean": 2746.42,
+        "p95": 2819.86,
+        "max": 2819.86
+      },
+      "split_resume_warm_us": {
+        "n": 3,
+        "min": 99.12,
+        "median": 107.56,
+        "mean": 114.24,
+        "p95": 136.04,
+        "max": 136.04
+      },
+      "main_linear_memory_kb": {
+        "n": 3,
+        "min": 1408,
+        "median": 1408,
+        "mean": 1408,
+        "p95": 1408,
+        "max": 1408
+      },
+      "resume_linear_memory_kb": {
+        "n": 3,
+        "min": 1280,
+        "median": 1280,
+        "mean": 1280,
+        "p95": 1280,
+        "max": 1280
+      }
+    },
+    "bun": {
+      "runtime": "bun 1.4.4",
+      "command": "bun bench/compare.mjs --wasm-worker --turns 50",
+      "measured_live": true,
+      "turns": 50,
+      "rounds": 3,
+      "main_imports": 0,
+      "resume_imports": 0,
+      "gates_written": 50,
+      "gates_per_turn": 1,
+      "checkpoint_bytes": 23002,
+      "cold_compile_instantiate_ms": {
+        "n": 3,
+        "min": 5.921,
+        "median": 8.5,
+        "mean": 8.901,
+        "p95": 12.282,
+        "max": 12.282
+      },
+      "resume_compile_instantiate_ms": {
+        "n": 3,
+        "min": 0.804,
+        "median": 1.447,
+        "mean": 4.474,
+        "p95": 11.171,
+        "max": 11.171
+      },
+      "nc_open_us": {
+        "n": 3,
+        "min": 968.69,
+        "median": 1057.21,
+        "mean": 1128.88,
+        "p95": 1360.74,
+        "max": 1360.74
+      },
+      "mws_loop_total_ms": {
+        "n": 3,
+        "min": 24.423,
+        "median": 24.951,
+        "mean": 24.834,
+        "p95": 25.129,
+        "max": 25.129
+      },
+      "mws_per_turn_us": {
+        "n": 3,
+        "min": 488.46,
+        "median": 499.01,
+        "mean": 496.683,
+        "p95": 502.58,
+        "max": 502.58
+      },
+      "split_resume_cold_us": {
+        "n": 3,
+        "min": 732.46,
+        "median": 927.87,
+        "mean": 921.77,
+        "p95": 1104.98,
+        "max": 1104.98
+      },
+      "split_resume_warm_us": {
+        "n": 3,
+        "min": 116.89,
+        "median": 122.02,
+        "mean": 139.757,
+        "p95": 180.36,
+        "max": 180.36
+      },
+      "main_linear_memory_kb": {
+        "n": 3,
+        "min": 1408,
+        "median": 1408,
+        "mean": 1408,
+        "p95": 1408,
+        "max": 1408
+      },
+      "resume_linear_memory_kb": {
+        "n": 3,
+        "min": 1280,
+        "median": 1280,
+        "mean": 1280,
+        "p95": 1280,
+        "max": 1280
+      }
+    }
+  }
+}

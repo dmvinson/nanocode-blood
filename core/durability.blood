@@ -1,0 +1,247 @@
+namespace nanocode
+
+pub const CHARS_PER_TOKEN: u64 = 4
+pub const DEFAULT_READ_WINDOW: u64 = 8192
+
+pub fn estimate_tokens(s: str) -> u64 {
+    (s.len() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+}
+
+pub fn estimate_messages_tokens(msgs: [Message], summary: str) -> u64 {
+    let total: u64 = estimate_tokens(summary)
+    for i in 0..msgs.len() {
+        total += estimate_tokens(msgs[i].text) + estimate_tokens(msgs[i].thinking) + 8
+        for j in 0..msgs[i].tool_calls.len() {
+            total += estimate_tokens(msgs[i].tool_calls[j].name) + estimate_tokens(msgs[i].tool_calls[j].input_json) + 6
+        }
+    }
+    total
+}
+
+/// Estimates USD cost for a model call from token usage (rates per million tokens).
+pub fn estimate_cost_usd(model: str, usage: Usage) -> f64 {
+    let (in_pm, out_pm, cw_pm, cr_pm) = model_rates_per_m(model)
+    let in_cost = usage.input_tokens.to_f64() * in_pm / 1_000_000.0
+    let out_cost = usage.output_tokens.to_f64() * out_pm / 1_000_000.0
+    let cw_cost = usage.cache_write_tokens.to_f64() * cw_pm / 1_000_000.0
+    let cr_cost = usage.cache_read_tokens.to_f64() * cr_pm / 1_000_000.0
+    in_cost + out_cost + cw_cost + cr_cost
+}
+
+priv fn model_rates_per_m(model: str) -> (f64, f64, f64, f64) {
+    // (input, output, cache_write, cache_read) USD per 1M tokens
+    if model.contains("opus-5-6") || model.contains("opus-5-5") {
+        (4.0, 20.0, 5.0, 0.20)
+    } else if model.contains("opus-4-6") || model.contains("opus") {
+        (5.0, 25.0, 6.25, 0.50)
+    } else if model.contains("sonnet-5-6") || model.contains("sonnet-5-5") {
+        (2.0, 10.0, 2.50, 0.10)
+    } else if model.contains("sonnet") {
+        (3.0, 15.0, 3.75, 0.30)
+    } else if model.contains("haiku-5-5") {
+        (0.10, 0.50, 0.125, 0.01)
+    } else if model.contains("haiku") {
+        (1.0, 5.0, 1.25, 0.10)
+    } else if model.contains("fable-5-2") || model.contains("mythos-5-2") {
+        (8.0, 40.0, 10.0, 0.20)
+    } else if model.contains("fable") || model.contains("mythos") {
+        (10.0, 50.0, 12.50, 0.25)
+    } else if model.contains("gpt-6") || model.contains("gpt-5") {
+        (2.50, 10.0, 2.50, 0.25)
+    } else if model.contains("gpt-4o-mini") {
+        (0.15, 0.60, 0.15, 0.075)
+    } else if model.contains("gpt-4o") {
+        (2.50, 10.0, 2.50, 1.25)
+    } else if model.contains("o3") || model.contains("o4") {
+        (2.0, 8.0, 2.0, 0.50)
+    } else if model.contains("gemini-4") || model.contains("gemini-2.5-pro") || model.contains("gemini-3") {
+        (1.25, 10.0, 1.25, 0.3125)
+    } else if model.contains("gemini") {
+        (0.15, 0.60, 0.15, 0.0375)
+    } else {
+        (3.0, 15.0, 3.75, 0.30)
+    }
+}
+
+/// UTF-8 safe head/tail clipping with event-log seq pointer so omitted bytes stay retrievable.
+pub fn clip_head_tail(text: str, token_limit: u64, seq: u64) -> str {
+    if token_limit == 0 { return text.clone() }
+    let max_bytes: u64 = token_limit * CHARS_PER_TOKEN
+    if text.len() <= max_bytes { return text.clone() }
+    let half: u64 = max_bytes / 2
+    let head_end: u64 = text.floor_char_boundary(half)
+    let raw_tail: u64 = text.len() - (max_bytes - half)
+    let tail_start: u64 = ceil_char_boundary(text, raw_tail)
+    if head_end >= tail_start { return text.clone() }
+    let omitted_bytes: u64 = tail_start - head_end
+    let omitted_tokens: u64 = (omitted_bytes + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    let head: str = text[0..head_end].clone()
+    let tail: str = text[tail_start..text.len()].clone()
+    let total_len: u64 = text.len()
+    "$head\n\n[... $omitted_tokens tokens omitted ...]\n\n$tail\n\n[truncated: omitted $omitted_tokens tokens (bytes $head_end..$tail_start of $total_len) at seq=$seq; use threads_read(seq=$seq, offset=$head_end, limit=$DEFAULT_READ_WINDOW)]"
+}
+
+priv fn ceil_char_boundary(s: str, pos: u64) -> u64 {
+    let p: u64 = if pos > s.len() { s.len() } else { pos }
+    while p < s.len() && !s.is_char_boundary(p) {
+        p += 1
+    }
+    p
+}
+
+/// Decide whether history exceeds compact_at_percent of the context window.
+pub fn needs_compaction(cfg: EngineConfig, msgs: [Message], summary: str) -> bool {
+    if cfg.context_window_tokens == 0 || cfg.compact_at_percent == 0 { return false }
+    if msgs.len() < 4 { return false }
+    let used = estimate_messages_tokens(msgs, summary)
+    let trigger = (cfg.context_window_tokens * cfg.compact_at_percent) / 100
+    used >= trigger
+}
+
+/// Split older messages off until remaining history fits within compact_to_percent.
+/// Returns (cut_count, prompt_to_summarize).
+pub fn plan_compaction(cfg: EngineConfig, msgs: [Message], existing_summary: str) -> (u64, str) {
+    let target = (cfg.context_window_tokens * cfg.compact_to_percent) / 100
+    let keep_tokens: u64 = 0
+    let cut: u64 = msgs.len()
+    let idx: u64 = msgs.len()
+    while idx > 0 {
+        idx -= 1
+        let m_tok = estimate_tokens(msgs[idx].text) + 16
+        if keep_tokens + m_tok > target && idx + 2 < msgs.len() {
+            cut = idx + 1
+            break
+        }
+        keep_tokens += m_tok
+        cut = idx
+    }
+    // Never cut inside a tool_call/tool_result group; advance cut past trailing Tool messages.
+    while cut < msgs.len() && msgs[cut].role == Role.Tool {
+        cut += 1
+    }
+    if cut == 0 || cut >= msgs.len() {
+        return (0, "")
+    }
+    let transcript: str = if existing_summary.is_empty() {
+        "Summarize the conversation so far concisely, preserving key facts, files, decisions, and open work:\n"
+    } else {
+        "Update the existing summary with the new turns below, preserving key facts, files, decisions, and open work.\nExisting summary:\n$existing_summary\n\nNew turns:\n"
+    }
+    for i in 0..cut {
+        let m = msgs[i]
+        let tname = m.tool_name
+        let tag = match m.role {
+            .System => "system",
+            .User => "user",
+            .Assistant => "assistant",
+            .Tool => "tool($tname)",
+        }
+        let body = clip_head_tail(m.text, 500, m.seq)
+        transcript.push("[$tag]: $body\n")
+    }
+    (cut, transcript)
+}
+
+@derive(Eq, std.Json)
+pub struct GatePayload {
+    @std.Json(default: true) pub text: str,
+    @std.Json(default: true) pub tool_calls: Vec<ToolCall>,
+    @std.Json(default: true) pub unresolved: Vec<UnresolvedCall>,
+    @std.Json(default: true) pub settled_call_ids: Vec<str>,
+    @std.Json(default: true) pub call_id: str,
+    @std.Json(default: true) pub tool_name: str,
+    @std.Json(default: true) pub is_error: bool,
+    @std.Json(default: true) pub cut_count: u64,
+    @std.Json(default: true) pub agent_id: u64,
+    @std.Json(default: true) pub role: str,
+    @std.Json(default: true) pub cost_usd: f64,
+    @std.Json(default: true) pub usage: Usage,
+    @std.Json(default: true) pub recovery: str,
+}
+
+pub fn empty_gate_payload() -> GatePayload {
+    GatePayload {
+        text: "",
+        tool_calls: Vec.new<ToolCall>(),
+        unresolved: Vec.new<UnresolvedCall>(),
+        settled_call_ids: Vec.new<str>(),
+        call_id: "",
+        tool_name: "",
+        is_error: false,
+        cut_count: 0,
+        agent_id: 0,
+        role: "",
+        cost_usd: 0.0,
+        usage: Usage.zero(),
+        recovery: "",
+    }
+}
+
+/// Pure fold over MWS GateRecords to find gated External tool calls that never settled.
+/// Cardinal Nanocode invariant: never silently replay uncertain dispatched External tools.
+pub fn open_uncertain_tools(records: [GateRecord]) -> Vec<ToolCall> {
+    let start: u64 = 0
+    for i in 0..records.len() {
+        if records[i].kind == GateKind.Compaction {
+            start = i
+        }
+    }
+    let open: Vec<ToolCall> = Vec.new<ToolCall>()
+    let settled: Set<str> = Set.new<str>()
+    for i in start..records.len() {
+        let r = records[i]
+        if r.kind == GateKind.Reply || r.kind == GateKind.Compaction {
+            open.clear()
+            settled = Set.new<str>()
+            continue
+        }
+        let p_opt: Option<GatePayload> = try {
+            Option.Some(std.json.decode<GatePayload>(r.payload_json)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        let .Some(p) = move p_opt else { continue }
+        for j in 0..p.settled_call_ids.len() {
+            let _ = settled.insert(p.settled_call_ids[j].clone())
+        }
+        if r.kind == GateKind.Effect {
+            if !p.unresolved.is_empty() {
+                for j in 0..p.unresolved.len() {
+                    let u = p.unresolved[j]
+                    open.push(ToolCall {
+                        id: u.call_id.clone(),
+                        name: u.tool_name.clone(),
+                        input_json: u.input_json.clone(),
+                    })
+                }
+            } else {
+                for j in 0..p.tool_calls.len() {
+                    open.push(p.tool_calls[j].clone())
+                }
+            }
+        }
+    }
+    let remaining: Vec<ToolCall> = Vec.new<ToolCall>()
+    for i in 0..open.len() {
+        if !settled.contains(open[i].id) {
+            remaining.push(open[i].clone())
+        }
+    }
+    move remaining
+}
+
+pub fn pack_bytes<T: bind.Pack>(v: T) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(v, mut out)
+    out
+}
+
+pub fn unpack_bytes<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    try {
+        let r: bind.Reader = bind.reader(bytes)?
+        let val: T = bind.Pack.unpack(bytes, mut r)?
+        Option.Some(move val)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}

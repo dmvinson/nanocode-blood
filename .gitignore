@@ -1,0 +1,14 @@
+.blood/
+dist/
+node_modules/
+videos/
+*.db
+*.db-wal
+*.db-shm
+*.glog
+.wrangler/
+bench/measure
+hosts/cf-app/node_modules/
+hosts/cf-app/public/chatgpt.js
+hosts/cf-app/wasm/*.wasm
+hosts/cf-app/package-lock.json

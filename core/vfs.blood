@@ -1,0 +1,352 @@
+namespace nanocode
+
+// Pure sans-IO BLAKE3 content-addressed virtual filesystem with external CAS offload.
+
+pub const DEFAULT_INLINE_THRESHOLD: u64 = 16_384
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct VfsFile {
+    pub path: str,
+    pub digest_hex: str,
+    pub size_bytes: u64,
+    pub inlined: bool,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct VfsCommand {
+    pub kind: str,
+    @std.Json(default: true) pub path: str,
+    @std.Json(default: true) pub content: str,
+    @std.Json(default: true) pub old_text: str,
+    @std.Json(default: true) pub new_text: str,
+    @std.Json(default: true) pub prefix: str,
+    @std.Json(default: true) pub pattern: str,
+}
+
+pub fn VfsCommand.make(kind: str) -> VfsCommand {
+    VfsCommand { kind: kind.clone(), path: "", content: "", old_text: "", new_text: "", prefix: "", pattern: "" }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct VfsReply {
+    pub ok: bool,
+    pub error: str,
+    pub path: str,
+    pub content: str,
+    pub digest_hex: str,
+    pub size_bytes: u64,
+    pub need_cas_put: bool,
+    pub need_cas_get: bool,
+    pub paths: Vec<str>,
+    pub matches: Vec<str>,
+    pub files: Vec<VfsFile>,
+}
+
+priv fn vfs_reply(ok: bool, msg: str) -> VfsReply {
+    VfsReply {
+        ok, error: msg.clone(), path: "", content: "", digest_hex: "", size_bytes: 0,
+        need_cas_put: false, need_cas_get: false,
+        paths: Vec.new<str>(), matches: Vec.new<str>(), files: Vec.new<VfsFile>(),
+    }
+}
+
+priv fn vfs_err(msg: str) -> VfsReply { vfs_reply(false, msg) }
+priv fn vfs_ok() -> VfsReply { vfs_reply(true, "") }
+
+@derive(Eq, bind.Pack)
+pub struct WorkspaceFs {
+    pub inline_threshold: u64,
+    pub max_total_bytes: u64,
+    pub total_bytes: u64,
+    pub files: Map<str, VfsFile>,
+    pub inline_blobs: Map<str, str>,
+}
+
+pub fn WorkspaceFs.new(inline_threshold: u64, max_total_bytes: u64) -> WorkspaceFs {
+    let threshold = if inline_threshold == 0 { DEFAULT_INLINE_THRESHOLD } else { inline_threshold }
+    WorkspaceFs {
+        inline_threshold: threshold, max_total_bytes, total_bytes: 0,
+        files: Map.new<str, VfsFile>(), inline_blobs: Map.new<str, str>(),
+    }
+}
+
+pub fn WorkspaceFs.snapshot(fs: WorkspaceFs) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(fs, mut out)
+    out
+}
+
+pub fn WorkspaceFs.restore(bytes: [u8]) -> Option<WorkspaceFs> {
+    try {
+        let r: bind.Reader = bind.reader(bytes)?
+        let val: WorkspaceFs = bind.Pack.unpack(bytes, mut r)?
+        Option.Some(move val)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn normalize_vfs_path(raw: str) -> Option<str> {
+    if raw.is_empty() { return Option.None }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 { return Option.None }
+    }
+    let clean = raw.replace("\\", "/")
+    let parts = clean.split("/")
+    let kept: Vec<str> = Vec.new<str>()
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { return Option.None }
+        kept.push(seg.clone())
+    }
+    if kept.is_empty() { return Option.None }
+    Option.Some(std.text.join(kept, "/"))
+}
+
+priv fn normalize_prefix(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let clean = raw.replace("\\", "/")
+    let trailing = clean.ends_with("/")
+    let .Some(norm) = normalize_vfs_path(clean) else { return "" }
+    if trailing { "$norm/" } else { norm }
+}
+
+priv fn blake3_hex(content: str) -> str { std.enc.hex_32(std.hash.blake3(content)) }
+
+priv fn is_digest_in_use(files: Map<str, VfsFile>, digest_hex: str) -> bool {
+    let vals = files.values_view()
+    for i in 0..vals.len() {
+        if vals[i].inlined && vals[i].digest_hex == digest_hex { return true }
+    }
+    false
+}
+
+priv fn gc_inline_blob(mut fs: WorkspaceFs, digest_hex: str) {
+    if !digest_hex.is_empty() && !is_digest_in_use(fs.files, digest_hex) {
+        let _ = fs.inline_blobs.remove(digest_hex)
+    }
+}
+
+pub fn WorkspaceFs.write_text(mut fs: WorkspaceFs, path: str, content: str) -> VfsReply {
+    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let new_size: u64 = content.len()
+    let prev_size: u64 = 0
+    let prev_digest: str = ""
+    if fs.files.get_view(norm) is .Some(prev) {
+        prev_size = prev.size_bytes
+        if prev.inlined { prev_digest = prev.digest_hex.clone() }
+    }
+    let next_total: u64 = (fs.total_bytes - prev_size) + new_size
+    if fs.max_total_bytes > 0 && next_total > fs.max_total_bytes {
+        return vfs_err("max_total_bytes exceeded")
+    }
+    let digest_hex = blake3_hex(content)
+    let offload = new_size > fs.inline_threshold
+    let file = VfsFile { path: norm.clone(), digest_hex: digest_hex.clone(), size_bytes: new_size, inlined: !offload }
+    fs.files.insert(norm.clone(), move file)
+    fs.total_bytes = next_total
+    if !offload && !fs.inline_blobs.contains(digest_hex) {
+        fs.inline_blobs.insert(digest_hex.clone(), content.clone())
+    }
+    if prev_digest != digest_hex { gc_inline_blob(mut fs, prev_digest) }
+    let rep = vfs_ok()
+    rep.path = move norm
+    rep.digest_hex = move digest_hex
+    rep.size_bytes = new_size
+    rep.need_cas_put = offload
+    rep
+}
+
+pub fn WorkspaceFs.read_text(fs: WorkspaceFs, path: str) -> VfsReply {
+    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(fv) = fs.files.get_view(norm) else { return vfs_err("file not found: $norm") }
+    let rep = vfs_ok()
+    rep.path = move norm
+    rep.digest_hex = fv.digest_hex.clone()
+    rep.size_bytes = fv.size_bytes
+    if !fv.inlined {
+        rep.need_cas_get = true
+        return rep
+    }
+    let .Some(blob) = fs.inline_blobs.get_cloned(rep.digest_hex) else {
+        rep.need_cas_get = true
+        return rep
+    }
+    rep.content = move blob
+    rep
+}
+
+pub fn WorkspaceFs.edit_text(mut fs: WorkspaceFs, path: str, old_text: str, new_text: str) -> VfsReply {
+    if old_text.is_empty() { return vfs_err("old_text must not be empty") }
+    let cur = fs.read_text(path)
+    if !cur.ok { return cur }
+    if cur.need_cas_get {
+        let rep = vfs_err("file offloaded to CAS")
+        rep.path = cur.path
+        rep.digest_hex = cur.digest_hex
+        rep.size_bytes = cur.size_bytes
+        rep.need_cas_get = true
+        return rep
+    }
+    let pos_opt: Option<u64> = try {
+        Option.Some(cur.content.find(old_text)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let .Some(pos) = pos_opt else { return vfs_err("old_text not found") }
+    let head = cur.content[0..pos].clone()
+    let tail = cur.content[pos + old_text.len()..cur.content.len()].clone()
+    fs.write_text(cur.path, "$head$new_text$tail")
+}
+
+pub fn WorkspaceFs.remove(mut fs: WorkspaceFs, path: str) -> VfsReply {
+    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(removed) = fs.files.remove(norm) else { return vfs_err("file not found: $norm") }
+    fs.total_bytes -= removed.size_bytes
+    if removed.inlined { gc_inline_blob(mut fs, removed.digest_hex) }
+    let rep = vfs_ok()
+    rep.path = move norm
+    rep.digest_hex = removed.digest_hex
+    rep.size_bytes = removed.size_bytes
+    rep
+}
+
+pub fn WorkspaceFs.list(fs: WorkspaceFs, prefix: str) -> Vec<str> {
+    let norm_prefix = normalize_prefix(prefix)
+    let keys = fs.files.keys_view()
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        if norm_prefix.is_empty() || p.starts_with(norm_prefix) { out.push(p.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn WorkspaceFs.grep(fs: WorkspaceFs, pattern: str, prefix: str) -> Vec<str> {
+    let matches: Vec<str> = Vec.new<str>()
+    if pattern.is_empty() { return matches }
+    let paths = fs.list(prefix)
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let .Some(fv) = fs.files.get_view(p) else { continue }
+        if !fv.inlined { continue }
+        let .Some(blob) = fs.inline_blobs.get_view(fv.digest_hex) else { continue }
+        let lines = blob.lines()
+        for ln in 0..lines.len() {
+            let line_text = lines[ln]
+            if line_text.contains(pattern) {
+                let line_no: u64 = ln + 1
+                matches.push("$p:$line_no:$line_text")
+            }
+        }
+    }
+    matches
+}
+
+pub fn WorkspaceFs.stat(fs: WorkspaceFs, path: str) -> VfsReply {
+    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(fv) = fs.files.get_view(norm) else { return vfs_err("file not found: $norm") }
+    let rep = vfs_ok()
+    rep.path = move norm
+    rep.digest_hex = fv.digest_hex.clone()
+    rep.size_bytes = fv.size_bytes
+    rep.need_cas_get = !fv.inlined
+    rep
+}
+
+pub fn WorkspaceFs.manifest(fs: WorkspaceFs) -> Vec<VfsFile> {
+    let paths = fs.list("")
+    let out: Vec<VfsFile> = Vec.new<VfsFile>()
+    for i in 0..paths.len() {
+        if fs.files.get_cloned(paths[i]) is .Some(fv) { out.push(move fv) }
+    }
+    out
+}
+
+pub fn WorkspaceFs.apply(mut fs: WorkspaceFs, cmd: VfsCommand) -> VfsReply {
+    if cmd.kind == "write" { fs.write_text(cmd.path, cmd.content) }
+    else if cmd.kind == "read" { fs.read_text(cmd.path) }
+    else if cmd.kind == "edit" { fs.edit_text(cmd.path, cmd.old_text, cmd.new_text) }
+    else if cmd.kind == "remove" { fs.remove(cmd.path) }
+    else if cmd.kind == "list" {
+        let rep = vfs_ok()
+        rep.paths = fs.list(cmd.prefix)
+        rep
+    } else if cmd.kind == "grep" {
+        let rep = vfs_ok()
+        rep.matches = fs.grep(cmd.pattern, cmd.prefix)
+        rep
+    } else if cmd.kind == "stat" { fs.stat(cmd.path) }
+    else if cmd.kind == "manifest" {
+        let rep = vfs_ok()
+        rep.files = fs.manifest()
+        rep.size_bytes = fs.total_bytes
+        rep
+    } else {
+        let kind = cmd.kind
+        vfs_err("unknown vfs command: $kind")
+    }
+}
+
+test "vfs BLAKE3 dedup, path normalization, traversal rejection, edit, and grep" {
+    let fs = WorkspaceFs.new(16_384, 1_000_000)
+    assert !fs.write_text("../escape.txt", "bad").ok
+    assert !fs.write_text("a/../../b.txt", "bad").ok
+    assert !fs.write_text("", "bad").ok
+
+    let w1 = fs.write_text("/src//./b.txt", "alpha\nneedle one\nomega")
+    let w2 = fs.write_text("src/a.txt", "alpha\nneedle one\nomega")
+    assert w1.ok && w2.ok && w1.path == "src/b.txt" && w1.digest_hex == w2.digest_hex && w1.digest_hex.len() == 64
+    assert fs.inline_blobs.len() == 1
+
+    let listed = fs.list("/src/")
+    assert listed.len() == 2 && listed[0] == "src/a.txt" && listed[1] == "src/b.txt"
+
+    let hits = fs.grep("needle", "")
+    assert hits.len() == 2 && hits[0] == "src/a.txt:2:needle one" && hits[1] == "src/b.txt:2:needle one"
+
+    assert fs.edit_text("src/a.txt", "needle one", "needle two").ok
+    assert fs.inline_blobs.len() == 2
+    assert fs.read_text("src/a.txt").content.contains("needle two")
+    assert fs.remove("src/b.txt").ok && fs.inline_blobs.len() == 1
+}
+
+test "vfs CAS offload above threshold, quota enforcement, and bind.Pack roundtrip" {
+    let fs = WorkspaceFs.new(16, 64)
+    let small = fs.write_text("ok.txt", "hello world")
+    assert small.ok && !small.need_cas_put
+
+    let big = fs.write_text("big.txt", "0123456789abcdef0123456789")
+    assert big.ok && big.need_cas_put && !fs.inline_blobs.contains(big.digest_hex)
+
+    let rd = fs.read_text("big.txt")
+    assert rd.ok && rd.need_cas_get && rd.digest_hex == big.digest_hex && rd.content.is_empty()
+    assert !fs.edit_text("big.txt", "0123", "abcd").ok
+    assert !fs.write_text("too_big.txt", "0123456789012345678901234567890123456789").ok
+
+    let man = fs.apply(VfsCommand.make("manifest"))
+    assert man.ok && man.files.len() == 2 && man.size_bytes == 37
+    let snap = fs.snapshot()
+    let .Some(restored) = WorkspaceFs.restore(snap.view_of()) else { assert false }
+    assert restored == fs
+}
+
+test "property: vfs BLAKE3 dedup and bind.Pack roundtrip preserve total_bytes" (seed: u64, mut random: std.Tape) {
+    let fs = WorkspaceFs.new(32, 4096)
+    let payloads: Vec<str> = ["same-$seed", "alt-$seed", "0123456789012345678901234567890123456789"]
+    let count: u64 = 1 + random.pick(8)
+    for i in 0..count {
+        let p = payloads[random.pick(3)]
+        let r = fs.write_text("dir/f-$i.txt", p)
+        assert r.ok && r.digest_hex.len() == 64 && r.need_cas_put == (p.len() > 32)
+    }
+    let sum: u64 = 0
+    let man = fs.manifest()
+    for i in 0..man.len() { sum += man[i].size_bytes }
+    assert sum == fs.total_bytes
+    let snap = fs.snapshot()
+    let .Some(fs2) = WorkspaceFs.restore(snap.view_of()) else { assert false }
+    assert fs2 == fs
+}

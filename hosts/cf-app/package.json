@@ -1,0 +1,23 @@
+{
+  "name": "nanocode-blood-cf",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "dev": "wrangler dev",
+    "deploy": "npm run build:ui && wrangler deploy",
+    "local": "node local-server.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "@pierre/highlights": "^0.2.0",
+    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-405c3b6/nanocode-ts-405c3b6.tgz",
+    "nds": "https://github.com/nanocodexyz/nds/releases/download/build-c63623f/nds-c63623f.tgz",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zyzz": "0.0.40"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

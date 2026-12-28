@@ -1,0 +1,373 @@
+namespace nanocode
+
+// Pure sans-IO task DAG board with label concurrency caps and epoch-fenced leases.
+
+pub const DEFAULT_BOARD_LEASE_MS: u64 = 30_000
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum TaskStatus { Pending, Running, Completed, Failed, Cancelled }
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct BoardTask {
+    pub id: str,
+    pub title: str,
+    pub label: str,
+    pub needs: Vec<str>,
+    pub status: TaskStatus,
+    pub owner: str,
+    pub lease_epoch: u64,
+    pub lease_until_ms: u64,
+    pub attempts: u64,
+    pub max_retries: u64,
+    pub output: str,
+    pub error: str,
+    pub steers: Vec<str>,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct BoardCommand {
+    pub kind: str,
+    @std.Json(default: true) pub id: str,
+    @std.Json(default: true) pub title: str,
+    @std.Json(default: true) pub label: str,
+    @std.Json(default: true) pub needs: Vec<str>,
+    @std.Json(default: true) pub max_retries: u64,
+    @std.Json(default: true) pub owner: str,
+    @std.Json(default: true) pub lease_epoch: u64,
+    @std.Json(default: true) pub lease_ms: u64,
+    @std.Json(default: true) pub now_ms: u64,
+    @std.Json(default: true) pub text: str,
+    @std.Json(default: true) pub cap: u64,
+}
+
+pub fn BoardCommand.make(kind: str) -> BoardCommand {
+    BoardCommand {
+        kind: kind.clone(), id: "", title: "", label: "", needs: Vec.new<str>(),
+        max_retries: 1, owner: "", lease_epoch: 0, lease_ms: 0, now_ms: 0, text: "", cap: 0,
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct BoardReply {
+    pub ok: bool,
+    pub error: str,
+    pub task: Option<BoardTask>,
+    pub tasks: Vec<BoardTask>,
+    pub expired_ids: Vec<str>,
+}
+
+priv fn board_reply(ok: bool, msg: str, move task: Option<BoardTask>) -> BoardReply {
+    BoardReply { ok, error: msg.clone(), task: move task, tasks: Vec.new<BoardTask>(), expired_ids: Vec.new<str>() }
+}
+
+priv fn board_err(msg: str) -> BoardReply { board_reply(false, msg, Option.None) }
+priv fn board_ok_task(move task: BoardTask) -> BoardReply { board_reply(true, "", Option.Some(move task)) }
+
+@derive(Eq, bind.Pack)
+pub struct Board {
+    pub tasks: Vec<BoardTask>,
+    pub label_caps: Map<str, u64>,
+    pub next_epoch: u64,
+}
+
+pub fn Board.new() -> Board {
+    Board { tasks: Vec.new<BoardTask>(), label_caps: Map.new<str, u64>(), next_epoch: 1 }
+}
+
+pub fn Board.snapshot(b: Board) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(b, mut out)
+    out
+}
+
+pub fn Board.restore(bytes: [u8]) -> Option<Board> {
+    try {
+        let r: bind.Reader = bind.reader(bytes)?
+        let val: Board = bind.Pack.unpack(bytes, mut r)?
+        Option.Some(move val)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn Board.set_label_cap(mut b: Board, label: str, cap: u64) {
+    b.label_caps.insert(label.clone(), cap)
+}
+
+priv fn find_task_idx(tasks: [BoardTask], id: str) -> Option<u64> {
+    for i in 0..tasks.len() {
+        if tasks[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn deps_completed(tasks: [BoardTask], needs: [str]) -> bool {
+    for i in 0..needs.len() {
+        let .Some(idx) = find_task_idx(tasks, needs[i]) else { return false }
+        if tasks[idx].status != TaskStatus.Completed { return false }
+    }
+    true
+}
+
+priv fn running_with_label(tasks: [BoardTask], label: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..tasks.len() {
+        if tasks[i].status == TaskStatus.Running && tasks[i].label == label { count += 1 }
+    }
+    count
+}
+
+priv fn effective_lease_ms(lease_ms: u64) -> u64 {
+    if lease_ms == 0 { DEFAULT_BOARD_LEASE_MS } else { lease_ms }
+}
+
+priv fn verify_lease(tasks: [BoardTask], id: str, owner: str, lease_epoch: u64) -> Result<u64, str> {
+    let .Some(idx) = find_task_idx(tasks, id) else { return Result.Err("task not found: $id") }
+    if tasks[idx].status != TaskStatus.Running { return Result.Err("task not running: $id") }
+    if tasks[idx].owner != owner || tasks[idx].lease_epoch != lease_epoch {
+        return Result.Err("lease fence mismatch")
+    }
+    Result.Ok(idx)
+}
+
+pub fn Board.post(mut b: Board, id: str, title: str, label: str, needs: [str], max_retries: u64) -> BoardReply {
+    if id.is_empty() { return board_err("task id must not be empty") }
+    if find_task_idx(b.tasks.view_of(), id).is_some() { return board_err("duplicate task id: $id") }
+    let copied_needs: Vec<str> = Vec.new<str>()
+    for i in 0..needs.len() {
+        let dep = needs[i]
+        if dep == id { return board_err("self dependency not allowed: $id") }
+        if find_task_idx(b.tasks.view_of(), dep).is_none() { return board_err("missing dependency: $dep") }
+        copied_needs.push(dep.clone())
+    }
+    let task = BoardTask {
+        id: id.clone(), title: title.clone(), label: label.clone(), needs: move copied_needs,
+        status: TaskStatus.Pending, owner: "", lease_epoch: 0, lease_until_ms: 0,
+        attempts: 0, max_retries, output: "", error: "", steers: Vec.new<str>(),
+    }
+    let out = task.clone()
+    b.tasks.push(move task)
+    board_ok_task(move out)
+}
+
+pub fn Board.expire_leases(mut b: Board, now_ms: u64) -> Vec<str> {
+    let expired: Vec<str> = Vec.new<str>()
+    for i in 0..b.tasks.len() {
+        if b.tasks[i].status == TaskStatus.Running && now_ms >= b.tasks[i].lease_until_ms {
+            expired.push(b.tasks[i].id.clone())
+            b.tasks[i].lease_until_ms = 0
+            b.tasks[i].error = "lease expired"
+            if b.tasks[i].attempts < b.tasks[i].max_retries {
+                b.tasks[i].status = TaskStatus.Pending
+                b.tasks[i].owner = ""
+            } else {
+                b.tasks[i].status = TaskStatus.Failed
+            }
+        }
+    }
+    expired
+}
+
+pub fn Board.claim(mut b: Board, owner: str, label: str, lease_ms: u64, now_ms: u64) -> BoardReply {
+    if owner.is_empty() { return board_err("owner must not be empty") }
+    let _ = b.expire_leases(now_ms)
+    let chosen: Option<u64> = for i in 0..b.tasks.len() {
+        if b.tasks[i].status != TaskStatus.Pending { continue }
+        if !label.is_empty() && b.tasks[i].label != label { continue }
+        if !deps_completed(b.tasks.view_of(), b.tasks[i].needs.view_of()) { continue }
+        let task_label = b.tasks[i].label
+        if b.label_caps.get_view(task_label) is .Some(cap_view) {
+            let cap_val: u64 = cap_view
+            if running_with_label(b.tasks.view_of(), task_label) >= cap_val { continue }
+        }
+        break Option.Some(i)
+    } else { Option.None }
+    let .Some(idx) = chosen else { return board_err("no claimable task") }
+    let epoch = b.next_epoch
+    b.next_epoch += 1
+    b.tasks[idx].status = TaskStatus.Running
+    b.tasks[idx].owner = owner.clone()
+    b.tasks[idx].lease_epoch = epoch
+    b.tasks[idx].lease_until_ms = now_ms + effective_lease_ms(lease_ms)
+    b.tasks[idx].attempts += 1
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.heartbeat(mut b: Board, id: str, owner: str, lease_epoch: u64, lease_ms: u64, now_ms: u64) -> BoardReply {
+    let idx = match verify_lease(b.tasks.view_of(), id, owner, lease_epoch) {
+        .Ok(i) => i,
+        .Err(msg) => return board_err(msg),
+    }
+    if now_ms >= b.tasks[idx].lease_until_ms {
+        let _ = b.expire_leases(now_ms)
+        return board_err("lease expired")
+    }
+    b.tasks[idx].lease_until_ms = now_ms + effective_lease_ms(lease_ms)
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.complete(mut b: Board, id: str, owner: str, lease_epoch: u64, output: str) -> BoardReply {
+    let idx = match verify_lease(b.tasks.view_of(), id, owner, lease_epoch) {
+        .Ok(i) => i,
+        .Err(msg) => return board_err(msg),
+    }
+    b.tasks[idx].status = TaskStatus.Completed
+    b.tasks[idx].output = output.clone()
+    b.tasks[idx].lease_until_ms = 0
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.fail(mut b: Board, id: str, owner: str, lease_epoch: u64, error: str) -> BoardReply {
+    let idx = match verify_lease(b.tasks.view_of(), id, owner, lease_epoch) {
+        .Ok(i) => i,
+        .Err(msg) => return board_err(msg),
+    }
+    b.tasks[idx].error = error.clone()
+    b.tasks[idx].lease_until_ms = 0
+    if b.tasks[idx].attempts < b.tasks[idx].max_retries {
+        b.tasks[idx].status = TaskStatus.Pending
+        b.tasks[idx].owner = ""
+    } else {
+        b.tasks[idx].status = TaskStatus.Failed
+    }
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.steer(mut b: Board, id: str, note: str) -> BoardReply {
+    let .Some(idx) = find_task_idx(b.tasks.view_of(), id) else { return board_err("task not found: $id") }
+    if b.tasks[idx].status != TaskStatus.Pending && b.tasks[idx].status != TaskStatus.Running {
+        return board_err("cannot steer terminal task: $id")
+    }
+    b.tasks[idx].steers.push(note.clone())
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.cancel(mut b: Board, id: str, reason: str) -> BoardReply {
+    let .Some(idx) = find_task_idx(b.tasks.view_of(), id) else { return board_err("task not found: $id") }
+    if b.tasks[idx].status == TaskStatus.Completed || b.tasks[idx].status == TaskStatus.Failed {
+        return board_err("cannot cancel finished task: $id")
+    }
+    b.tasks[idx].status = TaskStatus.Cancelled
+    b.tasks[idx].owner = ""
+    b.tasks[idx].lease_until_ms = 0
+    b.tasks[idx].error = reason.clone()
+    board_ok_task(b.tasks[idx].clone())
+}
+
+pub fn Board.list(b: Board) -> Vec<BoardTask> { b.tasks.clone() }
+
+pub fn Board.apply(mut b: Board, cmd: BoardCommand) -> BoardReply {
+    if cmd.kind == "post" { b.post(cmd.id, cmd.title, cmd.label, cmd.needs.view_of(), cmd.max_retries) }
+    else if cmd.kind == "claim" { b.claim(cmd.owner, cmd.label, cmd.lease_ms, cmd.now_ms) }
+    else if cmd.kind == "heartbeat" { b.heartbeat(cmd.id, cmd.owner, cmd.lease_epoch, cmd.lease_ms, cmd.now_ms) }
+    else if cmd.kind == "complete" { b.complete(cmd.id, cmd.owner, cmd.lease_epoch, cmd.text) }
+    else if cmd.kind == "fail" { b.fail(cmd.id, cmd.owner, cmd.lease_epoch, cmd.text) }
+    else if cmd.kind == "steer" { b.steer(cmd.id, cmd.text) }
+    else if cmd.kind == "cancel" { b.cancel(cmd.id, cmd.text) }
+    else if cmd.kind == "expire" {
+        let rep = board_reply(true, "", Option.None)
+        rep.expired_ids = b.expire_leases(cmd.now_ms)
+        rep
+    } else if cmd.kind == "list" {
+        let rep = board_reply(true, "", Option.None)
+        rep.tasks = b.list()
+        rep
+    } else if cmd.kind == "set_cap" {
+        b.set_label_cap(cmd.label, cmd.cap)
+        board_reply(true, "", Option.None)
+    } else {
+        let kind = cmd.kind
+        board_err("unknown board command: $kind")
+    }
+}
+
+test "board DAG dependencies, validation, and label concurrency caps" {
+    let b = Board.new()
+    let empty: Vec<str> = Vec.new<str>()
+    assert b.post("t1", "build", "gpu", empty.view_of(), 2).ok
+    assert !b.post("t1", "dup", "gpu", empty.view_of(), 1).ok
+    let self_dep: Vec<str> = ["t2"]
+    assert !b.post("t2", "self", "gpu", self_dep.view_of(), 1).ok
+    let miss_dep: Vec<str> = ["nope"]
+    assert !b.post("t2", "miss", "gpu", miss_dep.view_of(), 1).ok
+    let d1: Vec<str> = ["t1"]
+    assert b.post("t2", "test", "gpu", d1.view_of(), 2).ok
+    assert b.post("t3", "lint", "gpu", empty.view_of(), 2).ok
+
+    b.set_label_cap("gpu", 1)
+    let c1 = b.claim("w1", "gpu", 5000, 100)
+    let .Some(task1) = c1.task else { assert false }
+    assert task1.id == "t1" && task1.lease_epoch == 1
+    assert !b.claim("w2", "gpu", 5000, 200).ok
+    assert b.complete("t1", "w1", task1.lease_epoch, "built").ok
+    let c2 = b.claim("w2", "gpu", 5000, 300)
+    let .Some(task2) = c2.task else { assert false }
+    assert task2.id == "t2" && task2.lease_epoch == 2
+}
+
+test "board epoch fencing, lease expiry, retries, steer, cancel, and snapshot roundtrip" {
+    let b = Board.new()
+    let empty: Vec<str> = Vec.new<str>()
+    assert b.post("j1", "compile", "cpu", empty.view_of(), 2).ok
+    assert b.post("j2", "deploy", "cpu", empty.view_of(), 1).ok
+
+    let r1 = b.claim("w1", "", 1000, 100)
+    let .Some(t1) = r1.task else { assert false }
+    assert t1.lease_epoch == 1
+    assert b.heartbeat("j1", "w1", 1, 1000, 500).ok
+    assert !b.heartbeat("j1", "w2", 1, 1000, 600).ok
+    assert !b.complete("j1", "w1", 99, "stale").ok
+    assert b.steer("j1", "use release flags").ok
+
+    let r2 = b.claim("w2", "", 1000, 2000)
+    let .Some(t2) = r2.task else { assert false }
+    assert t2.id == "j1" && t2.owner == "w2" && t2.lease_epoch == 2 && t2.attempts == 2 && t2.steers.len() == 1
+    assert !b.complete("j1", "w1", 1, "late").ok
+    let .Some(tf) = b.fail("j1", "w2", 2, "oom").task else { assert false }
+    assert tf.status == TaskStatus.Failed
+
+    let cancel_cmd = BoardCommand.make("cancel")
+    cancel_cmd.id = "j2"
+    cancel_cmd.text = "aborted"
+    assert b.apply(cancel_cmd).ok
+    assert b.apply(BoardCommand.make("list")).tasks.len() == 2
+    let snap = b.snapshot()
+    let .Some(restored) = Board.restore(snap.view_of()) else { assert false }
+    assert restored == b
+}
+
+test "property: board never exceeds label cap and lease epochs strictly increase" (seed: u64, mut random: std.Tape) {
+    let b = Board.new()
+    let cap: u64 = 1 + random.pick(3)
+    b.set_label_cap("work", cap)
+    let n: u64 = 2 + random.pick(8)
+    let empty: Vec<str> = Vec.new<str>()
+    for i in 0..n { let _ = b.post("t-$seed-$i", "task $i", "work", empty.view_of(), 2) }
+    let last_epoch: u64 = 0
+    let now: u64 = 100
+    for step in 0..20 {
+        let op = random.pick(3)
+        now += 400
+        if op == 0 {
+            let r = b.claim("worker-$step", "work", 500, now)
+            if r.task is .Some(t) {
+                assert t.lease_epoch > last_epoch
+                last_epoch = t.lease_epoch
+            }
+        } else if op == 1 {
+            let _ = b.expire_leases(now)
+        } else {
+            let idx = random.pick(n)
+            if b.tasks[idx].status == TaskStatus.Running {
+                let tid = b.tasks[idx].id.clone()
+                let towner = b.tasks[idx].owner.clone()
+                let tepoch = b.tasks[idx].lease_epoch
+                let _ = b.fail(tid, towner, tepoch, "err")
+            }
+        }
+        assert running_with_label(b.tasks.view_of(), "work") <= cap
+    }
+    let snap = b.snapshot()
+    let .Some(b2) = Board.restore(snap.view_of()) else { assert false }
+    assert b2 == b
+}

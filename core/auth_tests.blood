@@ -1,0 +1,429 @@
+namespace nanocode
+
+// Comprehensive test suite for core/auth.blood and core/mcp.blood.
+
+priv fn find_header(hs: [HttpHeader], name: str) -> Option<str> {
+    for i in 0..hs.len() {
+        if hs[i].name == name {
+            return Option.Some(hs[i].value.clone())
+        }
+    }
+    Option.None
+}
+
+test "auth: validate_oauth_token exact OAuth alphabet" {
+    assert validate_oauth_token("sk-ant-oat01_abc.XYZ~+/=9876")
+    assert validate_oauth_token("ya29.a0AfH6SM_token-123")
+    assert !validate_oauth_token("")
+    assert !validate_oauth_token("token with space")
+    assert !validate_oauth_token("bad\ntoken")
+    assert !validate_oauth_token("bad:colon")
+    assert !validate_oauth_token("bad;semi")
+}
+
+test "auth: redact_secret never exposes secrets" {
+    assert redact_secret("") == "<redacted>"
+    assert redact_secret("short") == "<redacted>"
+    assert redact_secret("123456789") == "<redacted>"
+    assert redact_secret("sk-ant-api03-secret4f9a") == "sk-***4f9a"
+    assert redact_secret("ya29.supersecretvalue9999") == "ya2***9999"
+    let r = redact_secret("sk-ant-api03-supersecret9999")
+    assert !r.contains("supersecret")
+}
+
+test "auth: needs_refresh boundary checks" {
+    assert needs_refresh(1000, 1000, 30_000)
+    assert needs_refresh(900, 1000, 30_000)
+    assert needs_refresh(31_000, 1000, 30_000)
+    assert !needs_refresh(31_001, 1000, 30_000)
+}
+
+test "auth: every AuthMethod produces expected URL, headers, and refresh state" {
+    let now: u64 = 1_000_000
+
+    // 1. ApiKey (Anthropic, OpenAI, Gemini)
+    let p_anth_key = build_auth_plan(
+        AuthMethod.ApiKey { key: "sk-ant-api03-secret1234", header_name: "x-api-key" },
+        "claude-opus-4-6",
+        now,
+    )
+    assert p_anth_key.target_url == ANTHROPIC_MESSAGES_URL
+    assert find_header(p_anth_key.headers.view_of(), "x-api-key") == Option.Some("sk-ant-api03-secret1234")
+    assert find_header(p_anth_key.headers.view_of(), "anthropic-version") == Option.Some("2023-06-01")
+    assert !p_anth_key.needs_token_refresh
+    assert p_anth_key.redacted_label.contains("sk-***1234")
+
+    let p_oai_key = build_auth_plan(
+        AuthMethod.ApiKey { key: "sk-proj-openai9876", header_name: "Authorization" },
+        "gpt-6.2-sol",
+        now,
+    )
+    assert p_oai_key.target_url == OPENAI_RESPONSES_URL
+    assert find_header(p_oai_key.headers.view_of(), "Authorization") == Option.Some("Bearer sk-proj-openai9876")
+
+    let p_gem_key = build_auth_plan(
+        AuthMethod.ApiKey { key: "AIzaSyGeminiKey5555", header_name: "x-goog-api-key" },
+        "gemini-4-neon",
+        now,
+    )
+    assert p_gem_key.target_url.contains("models/gemini-4-neon:streamGenerateContent?alt=sse")
+    assert find_header(p_gem_key.headers.view_of(), "x-goog-api-key") == Option.Some("AIzaSyGeminiKey5555")
+
+    // 2. AnthropicOAuth
+    let p_oauth = build_auth_plan(
+        AuthMethod.AnthropicOAuth {
+            access_token: "sk-ant-oat01-validtoken9999",
+            refresh_token: "rt_1234567890",
+            expires_at_ms: now + 60_000,
+            beta_header: "",
+        },
+        "claude-opus-4-6",
+        now,
+    )
+    assert p_oauth.target_url == ANTHROPIC_MESSAGES_URL
+    assert find_header(p_oauth.headers.view_of(), "Authorization") == Option.Some("Bearer sk-ant-oat01-validtoken9999")
+    assert find_header(p_oauth.headers.view_of(), "anthropic-beta") == Option.Some("oauth-2025-04-20")
+    assert find_header(p_oauth.headers.view_of(), "anthropic-version") == Option.Some("2023-06-01")
+    assert !p_oauth.needs_token_refresh
+
+    // 3. AnthropicSubscription (30s mandatory refresh margin)
+    let p_sub_stale = build_auth_plan(
+        AuthMethod.AnthropicSubscription {
+            access_token: "sk-ant-oat01-subtoken4321",
+            refresh_token: "rt_sub",
+            expires_at_ms: now + 29_000,
+            account_uuid: "acct-111",
+            org_uuid: "org-222",
+        },
+        "claude-sonnet-4-6",
+        now,
+    )
+    assert p_sub_stale.needs_token_refresh
+    assert find_header(p_sub_stale.headers.view_of(), "anthropic-beta") == Option.Some("oauth-2025-04-20")
+    assert find_header(p_sub_stale.headers.view_of(), "x-anthropic-account-uuid") == Option.Some("acct-111")
+    assert find_header(p_sub_stale.headers.view_of(), "x-anthropic-organization-uuid") == Option.Some("org-222")
+
+    let p_sub_fresh = build_auth_plan(
+        AuthMethod.AnthropicSubscription {
+            access_token: "sk-ant-oat01-subtoken4321",
+            refresh_token: "rt_sub",
+            expires_at_ms: now + 31_000,
+            account_uuid: "acct-111",
+            org_uuid: "org-222",
+        },
+        "claude-sonnet-4-6",
+        now,
+    )
+    assert !p_sub_fresh.needs_token_refresh
+
+    // 4. AnthropicFederation
+    let p_fed = build_auth_plan(
+        AuthMethod.AnthropicFederation {
+            federation_rule_id: "fr_01",
+            organization_id: "org_01",
+            service_account_id: "sa_01",
+            workspace_id: "ws_01",
+            token_url: ANTHROPIC_OAUTH_TOKEN_URL,
+            access_token: "sk-ant-fed-validtoken8888",
+            expires_at_ms: now + 120_000,
+        },
+        "claude-opus-4-6",
+        now,
+    )
+    assert p_fed.target_url == ANTHROPIC_MESSAGES_URL
+    assert find_header(p_fed.headers.view_of(), "Authorization") == Option.Some("Bearer sk-ant-fed-validtoken8888")
+    assert !p_fed.needs_token_refresh
+
+    // 5. AnthropicVertex (regional + global)
+    let p_vtx = build_auth_plan(
+        AuthMethod.AnthropicVertex {
+            project_id: "my-gcp-proj",
+            location: "us-east5",
+            access_token: "ya29.vertex_token_1234",
+            expires_at_ms: now + 600_000,
+        },
+        "claude-opus-4-6",
+        now,
+    )
+    assert p_vtx.target_url == "https://us-east5-aiplatform.googleapis.com/v1/projects/my-gcp-proj/locations/us-east5/publishers/anthropic/models/claude-opus-4-6:streamRawPredict"
+    assert find_header(p_vtx.headers.view_of(), "Authorization") == Option.Some("Bearer ya29.vertex_token_1234")
+    assert !p_vtx.needs_token_refresh
+
+    let vtx_global = build_vertex_anthropic_url("my-gcp-proj", "global", "claude-opus-4-6")
+    assert vtx_global == "https://aiplatform.googleapis.com/v1/projects/my-gcp-proj/locations/global/publishers/anthropic/models/claude-opus-4-6:streamRawPredict"
+
+    // 6. AnthropicBedrock
+    let p_bdrk = build_auth_plan(
+        AuthMethod.AnthropicBedrock {
+            r#region: "us-west-2",
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            session_token: "FwoGZXIvYXdzSession",
+        },
+        "anthropic.claude-opus-4-6-v1:0",
+        now,
+    )
+    assert p_bdrk.target_url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-opus-4-6-v1:0/invoke-with-response-stream"
+    assert find_header(p_bdrk.headers.view_of(), "x-amz-bedrock-region") == Option.Some("us-west-2")
+    assert find_header(p_bdrk.headers.view_of(), "x-amz-security-token") == Option.Some("FwoGZXIvYXdzSession")
+    assert !p_bdrk.needs_token_refresh
+
+    // 7. CodexChatGptOAuth
+    let p_codex = build_auth_plan(
+        AuthMethod.CodexChatGptOAuth {
+            access_token: "at-codex-oauth-token-7777",
+            refresh_token: "rt-codex",
+            account_id: "acct_chatgpt_42",
+            expires_at_ms: now + 900_000,
+        },
+        "gpt-6.2-sol",
+        now,
+    )
+    assert p_codex.target_url == "https://chatgpt.com/backend-api/codex/responses"
+    assert find_header(p_codex.headers.view_of(), "Authorization") == Option.Some("Bearer at-codex-oauth-token-7777")
+    assert find_header(p_codex.headers.view_of(), "ChatGPT-Account-Id") == Option.Some("acct_chatgpt_42")
+    assert !p_codex.needs_token_refresh
+
+    // 8. GeminiVertexAdc
+    let p_gvtx = build_auth_plan(
+        AuthMethod.GeminiVertexAdc {
+            project_id: "tempo-prod",
+            location: "us-central1",
+            access_token: "ya29.adc_token_5678",
+            expires_at_ms: now + 600_000,
+            wif_audience: "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+        },
+        "gemini-4-neon",
+        now,
+    )
+    assert p_gvtx.target_url == "https://us-central1-aiplatform.googleapis.com/v1/projects/tempo-prod/locations/us-central1/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    assert find_header(p_gvtx.headers.view_of(), "x-goog-user-project") == Option.Some("tempo-prod")
+    assert build_vertex_gemini_url("tempo-prod", "global", "gemini-4-neon", false)
+        == "https://aiplatform.googleapis.com/v1/projects/tempo-prod/locations/global/publishers/google/models/gemini-4-neon:generateContent"
+
+    // 9. AntigravityPlan
+    let p_ag = build_auth_plan(
+        AuthMethod.AntigravityPlan {
+            access_token: "ya29.ag_plan_token_4444",
+            project_id: "ag-proj-1",
+            expires_at_ms: now + 600_000,
+        },
+        "gemini-4-neon",
+        now,
+    )
+    assert p_ag.target_url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    assert find_header(p_ag.headers.view_of(), "Authorization") == Option.Some("Bearer ya29.ag_plan_token_4444")
+
+    // 10. Gateway
+    let p_gw = build_auth_plan(
+        AuthMethod.Gateway {
+            base_url: "https://gateway.internal.example/v1/",
+            auth_header: "x-gateway-token",
+            token: "gw_secret_token_3333",
+        },
+        "claude-opus-4-6",
+        now,
+    )
+    assert p_gw.target_url == "https://gateway.internal.example/v1"
+    assert find_header(p_gw.headers.view_of(), "x-gateway-token") == Option.Some("gw_secret_token_3333")
+    assert !p_gw.needs_token_refresh
+}
+
+test "auth: OIDC Federation & WIF STS & OAuth refresh builders and response parser" {
+    let fed_req = build_federation_exchange_request(FederationExchangeParams {
+        token_url: "",
+        assertion: "eyJhbGciOiJSUzI1NiJ9.payload.sig",
+        federation_rule_id: "rule_123",
+        organization_id: "org_456",
+        service_account_id: "sa_789",
+        workspace_id: "ws_000",
+    })
+    assert fed_req.url == ANTHROPIC_OAUTH_TOKEN_URL
+    assert fed_req.method == "POST"
+    assert fed_req.body.contains("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    assert fed_req.body.contains("\"federation_rule_id\":\"rule_123\"")
+    assert fed_req.body.contains("\"organization_id\":\"org_456\"")
+    assert fed_req.body.contains("\"service_account_id\":\"sa_789\"")
+    assert fed_req.body.contains("\"workspace_id\":\"ws_000\"")
+
+    let wif_req = build_wif_sts_exchange_request(WifStsExchangeParams {
+        token_url: "",
+        audience: "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/oidc",
+        subject_token: "eyJ_subject_token",
+        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+        scope: "",
+        user_project: "quota-proj-1",
+    })
+    assert wif_req.url == GOOGLE_STS_TOKEN_URL
+    assert wif_req.body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+    assert wif_req.body.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token")
+    assert wif_req.body.contains("subject_token=eyJ_subject_token")
+    assert wif_req.body.contains("options=")
+
+    let ref_req = build_oauth_refresh_request(OAuthRefreshParams {
+        token_url: "https://platform.claude.com/v1/oauth/token",
+        client_id: "client_abc",
+        refresh_token: "rt_xyz",
+        scope: "user:inference",
+    })
+    assert ref_req.body.contains("\"grant_type\":\"refresh_token\"")
+    assert ref_req.body.contains("\"client_id\":\"client_abc\"")
+    assert ref_req.body.contains("\"refresh_token\":\"rt_xyz\"")
+    assert ref_req.body.contains("\"scope\":\"user:inference\"")
+
+    let ok_resp = parse_token_exchange_response(
+        "{\"access_token\":\"sk-ant-fed-newtoken1234\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt_new\"}",
+        10_000,
+    )
+    assert ok_resp.ok
+    assert ok_resp.access_token == "sk-ant-fed-newtoken1234"
+    assert ok_resp.expires_in_secs == 3600
+    assert ok_resp.expires_at_ms == 3_610_000
+    assert ok_resp.refresh_token == "rt_new"
+
+    let err_resp = parse_token_exchange_response(
+        "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid assertion\"}}",
+        10_000,
+    )
+    assert !err_resp.ok
+    assert err_resp.error == "authentication_error"
+    assert err_resp.error_description == "invalid assertion"
+}
+
+test "auth: CredentialPool sticky cache locality, 429/529/401 failover, and cooldown recovery" {
+    let pool = CredentialPool.with_cooldowns(10_000, 60_000, 2)
+    pool.add("primary", 100, AuthMethod.ApiKey { key: "sk-ant-primary-1111", header_name: "x-api-key" })
+    pool.add("backup-high", 90, AuthMethod.ApiKey { key: "sk-ant-backup-2222", header_name: "x-api-key" })
+    pool.add("backup-low", 50, AuthMethod.ApiKey { key: "sk-ant-backup-3333", header_name: "x-api-key" })
+
+    // Sticky: stays on index 0 across 200 OKs to preserve prompt cache locality
+    let .Some(s1) = pool.select(1_000) else { assert false }
+    assert s1.index == 0
+    pool.record_outcome(0, 200, 0, 1_100)
+    let .Some(s2) = pool.select(1_200) else { assert false }
+    assert s2.index == 0
+
+    // 429 on index 0 -> cools down index 0 and rotates to highest-priority healthy (index 1)
+    pool.record_outcome(0, 429, 0, 2_000)
+    assert pool.active_index == 1
+    let .Some(s3) = pool.select(2_100) else { assert false }
+    assert s3.index == 1
+    assert s3.name == "backup-high"
+
+    // 401 on index 1 -> marks Invalid and rotates immediately to index 2
+    pool.record_outcome(1, 401, 0, 2_500)
+    assert pool.entries[1].health == CredentialHealth.Invalid
+    assert pool.active_index == 2
+    let .Some(s4) = pool.select(2_600) else { assert false }
+    assert s4.index == 2
+
+    // 529 with Retry-After on index 2 -> both 0 (until 12_000) and 2 (until 7_600) are cooling down;
+    // select returns soonest-recovering (index 2 at 7_600)
+    pool.record_outcome(2, 529, 5_000, 2_600)
+    let .Some(s5) = pool.select(3_000) else { assert false }
+    assert s5.index == 2
+    assert !s5.recovered_from_cooldown
+
+    // Once t = 8_000 (past 7_600), index 2 recovers from cooldown
+    let .Some(s6) = pool.select(8_000) else { assert false }
+    assert s6.index == 2
+    assert s6.recovered_from_cooldown
+    assert pool.entries[2].health == CredentialHealth.Healthy
+
+    // 5xx short backoff + rotation after server_error_threshold (2)
+    let p5 = CredentialPool.with_cooldowns(10_000, 60_000, 2)
+    p5.add("a", 100, AuthMethod.ApiKey { key: "sk-ant-aaa-111111", header_name: "x-api-key" })
+    p5.add("b", 80, AuthMethod.ApiKey { key: "sk-ant-bbb-222222", header_name: "x-api-key" })
+    p5.record_outcome(0, 503, 0, 1_000)
+    assert p5.active_index == 0 // below threshold (1 < 2), stays sticky
+    p5.record_outcome(0, 502, 0, 1_500)
+    assert p5.active_index == 1 // threshold reached, rotated to b
+
+    // Mark remaining non-invalid credentials invalid/exhausted -> None
+    pool.record_outcome(0, 403, 0, 9_000)
+    pool.mark_exhausted(2, 9_000)
+    assert pool.select(9_100).is_none()
+
+    // Wire header conversion check
+    let hs: Vec<HttpHeader> = [HttpHeader { name: "Authorization", value: "Bearer tok" }]
+    let wh = to_wire_headers(hs.view_of())
+    assert wh.len() == 1
+    assert wh[0].name == "Authorization"
+}
+
+test "auth: HedgePolicy first-byte race and idempotency guard" {
+    let cfg = HedgeConfig {
+        primary_delay_ms: 1_500,
+        max_hedges: 2,
+        enable_for_idempotent_only: true,
+    }
+
+    // Non-idempotent request never launches a hedge
+    let non_idem = HedgeState.start(cfg, 10_000, false)
+    assert non_idem.poll(20_000) == HedgeAction.Wait(0)
+
+    // Idempotent request waits until primary_delay_ms, then launches hedge #1
+    let hs = HedgeState.start(cfg, 10_000, true)
+    assert hs.poll(10_500) == HedgeAction.Wait(1_000)
+    assert hs.poll(11_500) == HedgeAction.LaunchHedge(1)
+    assert hs.hedges_launched == 1
+
+    // Hedge #1 wins first-byte race; subsequent primary first-byte loses
+    assert hs.on_first_byte(HedgeWinner.Hedge(1)) == Option.Some(HedgeWinner.Hedge(1))
+    assert hs.on_first_byte(HedgeWinner.Primary).is_none()
+    assert hs.poll(15_000) == HedgeAction.Completed(HedgeWinner.Hedge(1))
+
+    // Immediate hedge launch if primary fails early
+    let hs2 = HedgeState.start(cfg, 50_000, true)
+    hs2.on_failure(HedgeWinner.Primary)
+    assert hs2.poll(50_010) == HedgeAction.LaunchHedge(1)
+}
+
+test "mcp: initialize, tools/list, tools/call, SSE Streamable HTTP parsing, and ToolDef export" {
+    let sess = McpSession.new()
+    let init_req = sess.start_initialize("nanocode-blood", "0.1.0")
+    assert sess.state == McpSessionState.Initializing
+    assert init_req.contains("\"protocolVersion\":\"2025-03-26\"")
+    assert init_req.contains("\"method\":\"initialize\"")
+    assert build_initialized_notification() == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+    // Streamable HTTP SSE initialize response with Mcp-Session-Id header
+    let init_sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"tempo-mcp\",\"version\":\"1.2.0\"}}}\n\n"
+    assert sess.apply_initialize_response(init_sse, "sess-abc-123")
+    assert sess.state == McpSessionState.Ready
+    assert sess.session_id == "sess-abc-123"
+    assert sess.server_name == "tempo-mcp"
+    assert sess.capabilities.tools
+    assert sess.capabilities.resources
+    assert !sess.capabilities.prompts
+
+    let req_hs = sess.request_headers()
+    assert find_header(req_hs.view_of(), "Mcp-Session-Id") == Option.Some("sess-abc-123")
+
+    // tools/list (plain JSON)
+    let list_req = sess.start_tools_list()
+    assert list_req.contains("\"method\":\"tools/list\"")
+    let list_resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search_docs\",\"description\":\"Search docs\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"deploy_worker\",\"description\":\"Deploy\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    let count = sess.apply_tools_list_response(list_resp)
+    assert count == 2
+
+    let defs = sess.export_tool_defs("tempo")
+    assert defs.len() == 2
+    assert defs[0].name == "tempo__search_docs"
+    assert defs[0].effect == EffectClass.None
+    assert defs[1].name == "tempo__deploy_worker"
+    assert defs[1].effect == EffectClass.External
+
+    // tools/call + SSE response parsing
+    let call_req = sess.start_tools_call("search_docs", "{\"q\":\"blood\"}")
+    assert call_req.contains("\"method\":\"tools/call\"")
+    assert call_req.contains("\"name\":\"search_docs\"")
+    let call_sse = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"line 1\"},{\"type\":\"text\",\"text\":\"line 2\"}],\"isError\":false}}\n\n"
+    let call_out = parse_tools_call_response(call_sse)
+    assert !call_out.is_error
+    assert call_out.text == "line 1\nline 2"
+
+    // JSON-RPC error handling
+    let err_out = parse_tools_call_response("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+    assert err_out.is_error
+    assert err_out.text == "method not found"
+}

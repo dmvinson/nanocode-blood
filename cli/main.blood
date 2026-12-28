@@ -1,0 +1,1094 @@
+namespace nanocode.cli
+
+// Native Nanocode CLI over the pure nanocode.Engine + MWS durability (GateStore SQLite | FastGateLog *.glog | memory) + http.Client.
+// Keeps lazy provide { std.sys.Host } at top level so --help, auth, board, and bench spawn 0 HTTP threads.
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn now_us() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+}
+
+priv fn execute_http(
+    op: nanocode.HostOp,
+    auth: ResolvedAuth,
+) -> (u16, str, str) needs { http.Client } {
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..op.headers.len() {
+        headers.push((op.headers[i].name.clone(), op.headers[i].value.clone()))
+    }
+    for i in 0..auth.headers.len() {
+        headers.push((auth.headers[i].name.clone(), auth.headers[i].value.clone()))
+    }
+    let opts = http.RequestOptions {
+        bearer: Option.None,
+        headers: move headers,
+        timeout: Option.Some(http.ClientTimeout.streaming()),
+        max_response_bytes: Option.None,
+    }
+    try {
+        let resp = http.Client.post(op.url, http.ClientBody.Json { data: op.body.clone() }, opts)?
+        let status = resp.status
+        let text = resp.text() ?? ""
+        (status, text, "")
+    } catch {
+        err => (0u16, "", "transport error: $err"),
+    }
+}
+
+// ============================================================================
+// Delta-only native turn drivers (SQLite | FastGateLog | Memory)
+// ============================================================================
+
+priv fn persist_sqlite_delta(
+    mut store: GateStore,
+    eng: nanocode.Engine,
+    recs: [nanocode.GateRecord],
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let gate_ok = try {
+        store.append_gates(recs)?
+        true
+    } catch {
+        StaleEpoch { got, stored } => {
+            std.sys.Stdio.eprintln("epoch fence rejected gate write: got=$got stored=$stored")
+            false
+        },
+        err => {
+            std.sys.Stdio.eprintln("sqlite gate write error: $err")
+            false
+        },
+    }
+    if !gate_ok { return false }
+    // Keyframed checkpointing only every KEYFRAME_EVERY=128 gates or on Compaction!
+    try {
+        let _ = store.maybe_save_keyframe(eng, false)?
+        true
+    } catch {
+        StaleEpoch { got, stored } => {
+            std.sys.Stdio.eprintln("epoch fence rejected checkpoint: got=$got stored=$stored")
+            false
+        },
+        err => {
+            std.sys.Stdio.eprintln("sqlite checkpoint write error: $err")
+            false
+        },
+    }
+}
+
+priv fn persist_glog_delta(
+    mut log: FastGateLog,
+    eng: nanocode.Engine,
+    recs: [nanocode.GateRecord],
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let gate_ok = try {
+        log.append_gates(recs)?
+        true
+    } catch {
+        StaleEpoch { got, stored } => {
+            std.sys.Stdio.eprintln("glog epoch fence rejected gate write: got=$got stored=$stored")
+            false
+        },
+        err => {
+            std.sys.Stdio.eprintln("glog gate write error: $err")
+            false
+        },
+    }
+    if !gate_ok { return false }
+    try {
+        let _ = log.maybe_save_keyframe(eng, false)?
+        true
+    } catch {
+        StaleEpoch { got, stored } => {
+            std.sys.Stdio.eprintln("glog epoch fence rejected checkpoint: got=$got stored=$stored")
+            false
+        },
+        err => {
+            std.sys.Stdio.eprintln("glog checkpoint write error: $err")
+            false
+        },
+    }
+}
+
+priv fn drive_native_turn_sqlite(
+    mut eng: nanocode.Engine,
+    mut store: GateStore,
+    auth: ResolvedAuth,
+    stream_out: bool,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    loop (iter: u64 = 0) {
+        if iter > 256 { return "loop limit exceeded" }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return eng.last_reply.clone() }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                let _ = persist_sqlite_delta(mut store, eng, op.records.view_of())
+            } else if op.kind == "emit" && stream_out {
+                let ev = op.event_type
+                let txt = op.text
+                write_stdout("[$ev] $txt\n")
+            } else if op.kind == "http" {
+                let (st, body, err) = execute_http(op, auth)
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = st
+                comp.body = body
+                comp.error = err
+                comp.is_error = !comp.error.is_empty()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let (out, is_err) = run_native_tool(op.tool_name, op.tool_input, mut store)
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = out
+                comp.is_error = is_err
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "wait" {
+                let comp = nanocode.make_completion("wait")
+                comp.op_id = op.op_id
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return eng.last_reply.clone() }
+        continue(iter + 1)
+    }
+}
+
+priv fn run_tool_no_sqlite(name: str, input_json: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+    if name == "threads_search" || name == "threads_read" {
+        return ("$name requires --store sqlite", true)
+    }
+    let store_opt = (try GateStore.open("/tmp/.nanocode-ephemeral-tool.sqlite")).ok()
+    match move store_opt {
+        .Some(st) => {
+            defer GateStore.close(move st)
+            run_native_tool(name, input_json, mut st)
+        },
+        .None => ("failed to dispatch tool $name", true),
+    }
+}
+
+priv fn drive_native_turn_glog(
+    mut eng: nanocode.Engine,
+    mut log: FastGateLog,
+    auth: ResolvedAuth,
+    stream_out: bool,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    loop (iter: u64 = 0) {
+        if iter > 256 { return "loop limit exceeded" }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return eng.last_reply.clone() }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                let _ = persist_glog_delta(mut log, eng, op.records.view_of())
+            } else if op.kind == "emit" && stream_out {
+                let ev = op.event_type
+                let txt = op.text
+                write_stdout("[$ev] $txt\n")
+            } else if op.kind == "http" {
+                let (st, body, err) = execute_http(op, auth)
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = st
+                comp.body = body
+                comp.error = err
+                comp.is_error = !comp.error.is_empty()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let (out, is_err) = run_tool_no_sqlite(op.tool_name, op.tool_input)
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = out
+                comp.is_error = is_err
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "wait" {
+                let comp = nanocode.make_completion("wait")
+                comp.op_id = op.op_id
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return eng.last_reply.clone() }
+        continue(iter + 1)
+    }
+}
+
+priv fn drive_native_turn_memory(
+    mut eng: nanocode.Engine,
+    auth: ResolvedAuth,
+    stream_out: bool,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    loop (iter: u64 = 0) {
+        if iter > 256 { return "loop limit exceeded" }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return eng.last_reply.clone() }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "emit" && stream_out {
+                let ev = op.event_type
+                let txt = op.text
+                write_stdout("[$ev] $txt\n")
+            } else if op.kind == "http" {
+                let (st, body, err) = execute_http(op, auth)
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = st
+                comp.body = body
+                comp.error = err
+                comp.is_error = !comp.error.is_empty()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let (out, is_err) = run_tool_no_sqlite(op.tool_name, op.tool_input)
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = out
+                comp.is_error = is_err
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "wait" {
+                let comp = nanocode.make_completion("wait")
+                comp.op_id = op.op_id
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return eng.last_reply.clone() }
+        continue(iter + 1)
+    }
+}
+
+// ============================================================================
+// High-precision Interleaved Benchmark (memory vs glog vs sqlite + cold resume)
+// ============================================================================
+
+priv const BENCH_READ_SSE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"Read\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":30}}\n\n"
+priv const BENCH_WRITE_SSE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"out.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":30}}\n\n"
+priv const BENCH_DONE_JSON: str = "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":140,\"output_tokens\":5}}"
+
+priv fn new_bench_engine() -> nanocode.Engine {
+    let cfg = nanocode.default_config(nanocode.Provider.Anthropic, "claude-opus-4-6")
+    cfg.tools = builtin_tool_defs()
+    nanocode.Engine.new(move cfg)
+}
+
+priv fn drive_bench_turn_memory(
+    mut eng: nanocode.Engine,
+    prompt_id: str,
+    prompt_text: str,
+    tool_sse: str,
+    tool_out: str,
+) -> u64 needs { std.sys.Clock } {
+    let cmd = nanocode.make_command("prompt")
+    cmd.id = prompt_id.clone()
+    cmd.text = prompt_text.clone()
+    cmd.now_ms = now_ms()
+    eng.command(cmd)
+    let http_step: u64 = 0
+    let gates: u64 = 0
+    loop (iter: u64 = 0) {
+        if iter > 32 { return gates }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return gates }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                gates += op.records.len()
+            } else if op.kind == "http" {
+                let resp_body = if http_step == 0 { tool_sse.clone() } else { BENCH_DONE_JSON.clone() }
+                http_step += 1
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = 200
+                comp.body = move resp_body
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = tool_out.clone()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return gates }
+        continue(iter + 1)
+    }
+}
+
+priv fn drive_bench_turn_glog(
+    mut eng: nanocode.Engine,
+    mut log: FastGateLog,
+    prompt_id: str,
+    prompt_text: str,
+    tool_sse: str,
+    tool_out: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cmd = nanocode.make_command("prompt")
+    cmd.id = prompt_id.clone()
+    cmd.text = prompt_text.clone()
+    cmd.now_ms = now_ms()
+    eng.command(cmd)
+    let http_step: u64 = 0
+    loop (iter: u64 = 0) {
+        if iter > 32 { return }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                let _ = persist_glog_delta(mut log, eng, op.records.view_of())
+            } else if op.kind == "http" {
+                let resp_body = if http_step == 0 { tool_sse.clone() } else { BENCH_DONE_JSON.clone() }
+                http_step += 1
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = 200
+                comp.body = move resp_body
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = tool_out.clone()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return }
+        continue(iter + 1)
+    }
+}
+
+priv fn drive_bench_turn_sqlite(
+    mut eng: nanocode.Engine,
+    mut store: GateStore,
+    prompt_id: str,
+    prompt_text: str,
+    tool_sse: str,
+    tool_out: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cmd = nanocode.make_command("prompt")
+    cmd.id = prompt_id.clone()
+    cmd.text = prompt_text.clone()
+    cmd.now_ms = now_ms()
+    eng.command(cmd)
+    let http_step: u64 = 0
+    loop (iter: u64 = 0) {
+        if iter > 32 { return }
+        let ops = eng.drain_ops()
+        if ops.is_empty() { return }
+        let finished = false
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                let _ = persist_sqlite_delta(mut store, eng, op.records.view_of())
+            } else if op.kind == "http" {
+                let resp_body = if http_step == 0 { tool_sse.clone() } else { BENCH_DONE_JSON.clone() }
+                http_step += 1
+                let comp = nanocode.make_completion("http")
+                comp.op_id = op.op_id
+                comp.status = 200
+                comp.body = move resp_body
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "tool" {
+                let comp = nanocode.make_completion("tool")
+                comp.op_id = op.op_id
+                comp.call_id = op.call_id.clone()
+                comp.body = tool_out.clone()
+                comp.now_ms = now_ms()
+                eng.complete(comp)
+            } else if op.kind == "done" {
+                finished = true
+            }
+        }
+        if finished { return }
+        continue(iter + 1)
+    }
+}
+
+priv struct BenchMetrics {
+    pub elapsed_us: u64,
+    pub ro_gates: u64,
+    pub ext_gates: u64,
+    pub total_gates: u64,
+    pub checkpoint_bytes: u64,
+    pub resume_us: u64,
+    pub cost_usd: f64,
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn bench_one_memory(turns: u64, tag: str) -> BenchMetrics needs { std.sys.Clock } {
+    let eng = new_bench_engine()
+    let t0 = now_us()
+    let ro_gates: u64 = 0
+    for k in 0..turns {
+        ro_gates += drive_bench_turn_memory(mut eng, "ro-$tag-$k", "read turn $k", BENCH_READ_SSE, "file contents $k")
+    }
+    let ext_gates: u64 = 0
+    for k in 0..turns {
+        ext_gates += drive_bench_turn_memory(mut eng, "ext-$tag-$k", "write turn $k", BENCH_WRITE_SSE, "wrote 2 bytes to out.txt")
+    }
+    let elapsed_us = now_us() - t0
+    BenchMetrics {
+        elapsed_us,
+        ro_gates,
+        ext_gates,
+        total_gates: ro_gates + ext_gates,
+        checkpoint_bytes: eng.snapshot().len(),
+        resume_us: 0,
+        cost_usd: eng.total_cost_usd,
+    }
+}
+
+priv fn bench_one_glog(turns: u64, glog_path: str, tag: str) -> BenchMetrics needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    remove_if_exists(glog_path)
+    let log_res = try FastGateLog.open(glog_path)
+    let .Ok(log) = move log_res else {
+        return BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+    }
+    let eng = new_bench_engine()
+    let t0 = now_us()
+    let g0 = log.gate_count()
+    for k in 0..turns {
+        drive_bench_turn_glog(mut eng, mut log, "ro-$tag-$k", "read turn $k", BENCH_READ_SSE, "file contents $k")
+    }
+    let g1 = log.gate_count()
+    for k in 0..turns {
+        drive_bench_turn_glog(mut eng, mut log, "ext-$tag-$k", "write turn $k", BENCH_WRITE_SSE, "wrote 2 bytes to out.txt")
+    }
+    let g2 = log.gate_count()
+    let elapsed_us = now_us() - t0
+    let snap_bytes = eng.snapshot().len()
+    let cost = eng.total_cost_usd
+    FastGateLog.close(move log)
+
+    // Cold resume measurement
+    let r0 = now_us()
+    let log2_res = try FastGateLog.open(glog_path)
+    match move log2_res {
+        .Ok(log2) => {
+            let _ = try log2.load_state()
+            FastGateLog.close(move log2)
+        },
+        .Err(_) => {},
+    }
+    let resume_us = now_us() - r0
+    BenchMetrics {
+        elapsed_us,
+        ro_gates: g1 - g0,
+        ext_gates: g2 - g1,
+        total_gates: g2,
+        checkpoint_bytes: snap_bytes,
+        resume_us,
+        cost_usd: cost,
+    }
+}
+
+priv fn bench_one_sqlite(turns: u64, db_path: str, tag: str) -> BenchMetrics needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    remove_if_exists(db_path)
+    remove_if_exists("$db_path-wal")
+    remove_if_exists("$db_path-shm")
+    let store_res = try GateStore.open(db_path)
+    let .Ok(store) = move store_res else {
+        return BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+    }
+    let eng = new_bench_engine()
+    let t0 = now_us()
+    let g0 = (try store.gate_count()).ok() ?? 0
+    for k in 0..turns {
+        drive_bench_turn_sqlite(mut eng, mut store, "ro-$tag-$k", "read turn $k", BENCH_READ_SSE, "file contents $k")
+    }
+    let g1 = (try store.gate_count()).ok() ?? g0
+    for k in 0..turns {
+        drive_bench_turn_sqlite(mut eng, mut store, "ext-$tag-$k", "write turn $k", BENCH_WRITE_SSE, "wrote 2 bytes to out.txt")
+    }
+    let g2 = (try store.gate_count()).ok() ?? g1
+    let elapsed_us = now_us() - t0
+    let snap_bytes = eng.snapshot().len()
+    let cost = eng.total_cost_usd
+    GateStore.close(move store)
+
+    // Cold resume measurement
+    let r0 = now_us()
+    let st2_res = try GateStore.open(db_path)
+    match move st2_res {
+        .Ok(st2) => {
+            let _ = try st2.load_engine()
+            GateStore.close(move st2)
+        },
+        .Err(_) => {},
+    }
+    let resume_us = now_us() - r0
+    BenchMetrics {
+        elapsed_us,
+        ro_gates: g1 - g0,
+        ext_gates: g2 - g1,
+        total_gates: g2,
+        checkpoint_bytes: snap_bytes,
+        resume_us,
+        cost_usd: cost,
+    }
+}
+
+priv fn fmt_overhead(base_us_per_turn: f64, cur_us_per_turn: f64) -> str {
+    let delta = cur_us_per_turn - base_us_per_turn
+    let pct = if base_us_per_turn > 0.0 { (delta / base_us_per_turn) * 100.0 } else { 0.0 }
+    let sign = if delta >= 0.0 { "+" } else { "" }
+    "$sign$delta us/turn ($pct%)"
+}
+
+priv fn run_bench_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let turns: u64 = 50
+    let mode: str = "all"
+    let resume_turns: u64 = 0
+    let db_path: str = "/tmp/nanocode-bench.sqlite"
+    let pos_idx: u64 = 0
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--turns" && i + 1 < args.len() {
+            turns = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 50 }
+            i += 2
+        } else if args[i] == "--mode" && i + 1 < args.len() {
+            mode = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--resume-turns" && i + 1 < args.len() {
+            resume_turns = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            i += 2
+        } else if args[i] == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 2
+        } else {
+            // Backwards-compatible positional: nanocode bench [turns] [db_path]
+            if pos_idx == 0 {
+                turns = try { std.num.parse_u64(args[i])? } catch { std.Malformed { .. } | std.Overflow { .. } => 50 }
+            } else if pos_idx == 1 {
+                db_path = args[i].clone()
+            }
+            pos_idx += 1
+            i += 1
+        }
+    }
+
+    let total_turns = turns * 2
+    let want_ext = turns * 2
+    let glog_path = "$db_path.glog"
+
+    if mode == "memory" {
+        let m = bench_one_memory(turns, "mem")
+        let us_t = m.elapsed_us.to_f64() / total_turns.to_f64()
+        let ms = m.elapsed_us / 1000
+        let ro = m.ro_gates
+        let ext = m.ext_gates
+        let tg = m.total_gates
+        let cb = m.checkpoint_bytes
+        let cost = m.cost_usd
+        write_stdout("bench[memory]: turns=$turns (total=$total_turns) readonly_gates=$ro external_gates=$ext total_gates=$tg elapsed_ms=$ms us_per_turn=$us_t checkpoint_bytes=$cb cost_usd=$cost\n")
+        return if ro == turns && ext == want_ext { 0u8 } else { 1u8 }
+    }
+
+    if mode == "glog" {
+        let m = bench_one_glog(turns, glog_path, "glog")
+        let us_t = m.elapsed_us.to_f64() / total_turns.to_f64()
+        let ms = m.elapsed_us / 1000
+        let res_ms = m.resume_us.to_f64() / 1000.0
+        let ro = m.ro_gates
+        let ext = m.ext_gates
+        let tg = m.total_gates
+        let cb = m.checkpoint_bytes
+        let cost = m.cost_usd
+        write_stdout("bench[glog]: turns=$turns (total=$total_turns) readonly_gates=$ro external_gates=$ext total_gates=$tg elapsed_ms=$ms us_per_turn=$us_t cold_resume_ms=$res_ms checkpoint_bytes=$cb cost_usd=$cost\n")
+        return if ro == turns && ext == want_ext { 0u8 } else { 1u8 }
+    }
+
+    if mode == "sqlite" {
+        let m = bench_one_sqlite(turns, db_path, "sq")
+        let us_t = m.elapsed_us.to_f64() / total_turns.to_f64()
+        let ms = m.elapsed_us / 1000
+        let res_ms = m.resume_us.to_f64() / 1000.0
+        let ro = m.ro_gates
+        let ext = m.ext_gates
+        let tg = m.total_gates
+        let cb = m.checkpoint_bytes
+        let cost = m.cost_usd
+        write_stdout("bench: turns=$turns readonly_gates=$ro (1/turn) external_gates=$ext (2/turn) total_gates=$tg engine_gates=$tg elapsed_ms=$ms us_per_turn=$us_t cold_resume_ms=$res_ms checkpoint_bytes=$cb cost_usd=$cost\n")
+        return if ro == turns && ext == want_ext { 0u8 } else { 1u8 }
+    }
+
+    // Default --mode all: 3 INTERLEAVED rounds (memory, glog, sqlite) on the exact same N-turn workload!
+    let rounds: u64 = 3
+    let mem_us_sum: u64 = 0
+    let glog_us_sum: u64 = 0
+    let sq_us_sum: u64 = 0
+    let glog_res_sum: u64 = 0
+    let sq_res_sum: u64 = 0
+    let last_sq = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+    let last_glog = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+    let last_mem = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+
+    for r in 0..rounds {
+        last_mem = bench_one_memory(turns, "m$r")
+        last_glog = bench_one_glog(turns, glog_path, "g$r")
+        last_sq = bench_one_sqlite(turns, db_path, "s$r")
+        mem_us_sum += last_mem.elapsed_us
+        glog_us_sum += last_glog.elapsed_us
+        sq_us_sum += last_sq.elapsed_us
+        glog_res_sum += last_glog.resume_us
+        sq_res_sum += last_sq.resume_us
+    }
+
+    let denom = (total_turns * rounds).to_f64()
+    let mem_us_t = mem_us_sum.to_f64() / denom
+    let glog_us_t = glog_us_sum.to_f64() / denom
+    let sq_us_t = sq_us_sum.to_f64() / denom
+    let glog_oh = fmt_overhead(mem_us_t, glog_us_t)
+    let sq_oh = fmt_overhead(mem_us_t, sq_us_t)
+    let glog_res_ms = (glog_res_sum.to_f64() / rounds.to_f64()) / 1000.0
+    let sq_res_ms = (sq_res_sum.to_f64() / rounds.to_f64()) / 1000.0
+
+    let mem_ms = mem_us_sum / (rounds * 1000)
+    let glog_ms = glog_us_sum / (rounds * 1000)
+    let sq_ms = sq_us_sum / (rounds * 1000)
+    let cb = last_sq.checkpoint_bytes
+    let ro = last_sq.ro_gates
+    let ext = last_sq.ext_gates
+    let tg = last_sq.total_gates
+    let cost = last_sq.cost_usd
+
+    write_stdout("MWS Durability Benchmark ($rounds interleaved rounds x $total_turns turns = $turns RO + $turns EXT, $tg gates/round):\n")
+    write_stdout("  memory : avg_ms=$mem_ms\tus_per_turn=$mem_us_t\toverhead=baseline\tcheckpoint_bytes=$cb\n")
+    write_stdout("  glog   : avg_ms=$glog_ms\tus_per_turn=$glog_us_t\toverhead=$glog_oh\tcold_resume_ms=$glog_res_ms\n")
+    write_stdout("  sqlite : avg_ms=$sq_ms\tus_per_turn=$sq_us_t\toverhead=$sq_oh\tcold_resume_ms=$sq_res_ms\n")
+    write_stdout("bench: turns=$turns readonly_gates=$ro (1/turn) external_gates=$ext (2/turn) total_gates=$tg engine_gates=$tg elapsed_ms=$sq_ms checkpoint_bytes=$cb cost_usd=$cost\n")
+
+    if resume_turns > 0 {
+        let half = if resume_turns >= 2 { resume_turns / 2 } else { 1 }
+        let rg = bench_one_glog(half, "$glog_path.resume", "resg")
+        let rs = bench_one_sqlite(half, "$db_path.resume", "ress")
+        let rg_ms = rg.resume_us.to_f64() / 1000.0
+        let rs_ms = rs.resume_us.to_f64() / 1000.0
+        let rg_gates = rg.total_gates
+        let rs_gates = rs.total_gates
+        write_stdout("cold_resume[$resume_turns turns]: glog_ms=$rg_ms (gates=$rg_gates) sqlite_ms=$rs_ms (gates=$rs_gates)\n")
+    }
+
+    if ro != turns || ext != want_ext || last_glog.ro_gates != turns || last_glog.ext_gates != want_ext {
+        std.sys.Stdio.eprintln("MWS invariant failed: expected readonly_gates=$turns and external_gates=$want_ext")
+        return 1u8
+    }
+    0u8
+}
+
+// ============================================================================
+// Board CLI
+// ============================================================================
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if s.is_empty() { return out }
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 44u8 {
+            let part = s[start..i].clone()
+            if !part.is_empty() { out.push(move part) }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let tail = s[start..s.len()].clone()
+        if !tail.is_empty() { out.push(move tail) }
+    }
+    out
+}
+
+priv fn status_name(st: nanocode.TaskStatus) -> str {
+    match st {
+        .Pending => "pending",
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn print_board_task(t: nanocode.BoardTask) needs { std.sys.Stdio } {
+    let st = status_name(t.status)
+    let id = t.id
+    let title = t.title
+    let label = t.label
+    let owner = t.owner
+    let ep = t.lease_epoch
+    let out = t.output
+    write_stdout("$id\t$st\tlabel=$label\towner=$owner\tepoch=$ep\ttitle=$title\toutput=$out\n")
+}
+
+priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: nanocode board <post|claim|complete|list> [options]")
+        return 1u8
+    }
+    let sub = args[1]
+    let db_path: str = std.sys.Env.var("NANOCODE_DB") ?? ".nanocode.sqlite"
+    let id: str = ""
+    let title: str = ""
+    let label: str = ""
+    let needs_csv: str = ""
+    let owner: str = ""
+    let output_s: str = ""
+    let retries: u64 = 1
+    let lease_epoch: u64 = 0
+    let lease_ms: u64 = 0
+    let as_json = false
+    let pos: Vec<str> = Vec.new<str>()
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--id" && i + 1 < args.len() {
+            id = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--title" && i + 1 < args.len() {
+            title = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--label" && i + 1 < args.len() {
+            label = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--needs" && i + 1 < args.len() {
+            needs_csv = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--owner" && i + 1 < args.len() {
+            owner = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--output" && i + 1 < args.len() {
+            output_s = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--retries" && i + 1 < args.len() {
+            retries = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+            i += 2
+        } else if (args[i] == "--epoch" || args[i] == "--lease-epoch") && i + 1 < args.len() {
+            lease_epoch = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            i += 2
+        } else if args[i] == "--lease-ms" && i + 1 < args.len() {
+            lease_ms = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            i += 2
+        } else if args[i] == "--json" {
+            as_json = true
+            i += 1
+        } else {
+            pos.push(args[i].clone())
+            i += 1
+        }
+    }
+
+    let store_res = try GateStore.open(db_path)
+    let .Ok(store) = move store_res else {
+        std.sys.Stdio.eprintln("failed to open sqlite db: $db_path")
+        return 1u8
+    }
+    defer GateStore.close(move store)
+
+    let board_opt: Option<nanocode.Board> = (try store.load_board()).ok() ?? Option.None
+    let board = match move board_opt {
+        .Some(existing) => move existing,
+        .None => nanocode.Board.new(),
+    }
+
+    let cmd = nanocode.BoardCommand.make(sub)
+    cmd.now_ms = now_ms()
+    let mutate = false
+
+    if sub == "post" {
+        mutate = true
+        if id.is_empty() && !pos.is_empty() {
+            id = pos[0].clone()
+            if title.is_empty() && pos.len() > 1 {
+                for j in 1..pos.len() {
+                    if !title.is_empty() { title.push(" ") }
+                    title.push(pos[j])
+                }
+            }
+        } else if title.is_empty() && !pos.is_empty() {
+            for j in 0..pos.len() {
+                if !title.is_empty() { title.push(" ") }
+                title.push(pos[j])
+            }
+        }
+        if title.is_empty() { title = id.clone() }
+        cmd.id = id
+        cmd.title = title
+        cmd.label = label
+        cmd.needs = split_csv(needs_csv)
+        cmd.max_retries = retries
+    } else if sub == "claim" {
+        mutate = true
+        if owner.is_empty() {
+            owner = if !pos.is_empty() { pos[0].clone() } else { "cli" }
+        }
+        cmd.owner = owner
+        cmd.label = label
+        cmd.lease_ms = lease_ms
+    } else if sub == "complete" {
+        mutate = true
+        if id.is_empty() && pos.len() > 0 { id = pos[0].clone() }
+        if owner.is_empty() && pos.len() > 1 { owner = pos[1].clone() }
+        if lease_epoch == 0 && pos.len() > 2 {
+            lease_epoch = try { std.num.parse_u64(pos[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        }
+        if output_s.is_empty() && pos.len() > 3 {
+            for j in 3..pos.len() {
+                if !output_s.is_empty() { output_s.push(" ") }
+                output_s.push(pos[j])
+            }
+        }
+        cmd.id = id
+        cmd.owner = owner
+        cmd.lease_epoch = lease_epoch
+        cmd.text = output_s
+    } else if sub == "list" {
+        mutate = false
+    } else {
+        std.sys.Stdio.eprintln("unknown board subcommand: $sub (expected post|claim|complete|list)")
+        return 1u8
+    }
+
+    let reply = board.apply(cmd)
+    if !reply.ok {
+        let err_msg = reply.error
+        std.sys.Stdio.eprintln("board $sub failed: $err_msg")
+        return 1u8
+    }
+    if mutate {
+        let saved = try {
+            store.save_board(board)?
+            true
+        } catch {
+            StaleEpoch { got, stored } => {
+                std.sys.Stdio.eprintln("board epoch fence rejected save: got=$got stored=$stored")
+                false
+            },
+            err => {
+                std.sys.Stdio.eprintln("failed to save board: $err")
+                false
+            },
+        }
+        if !saved { return 1u8 }
+    }
+    if as_json {
+        let encoded = std.json.encode(reply)
+        write_stdout("$encoded\n")
+        return 0u8
+    }
+    if sub == "list" {
+        if reply.tasks.is_empty() {
+            write_stdout("board is empty\n")
+        } else {
+            for j in 0..reply.tasks.len() {
+                print_board_task(reply.tasks[j])
+            }
+        }
+    } else if reply.task is .Some(t) {
+        print_board_task(t)
+    }
+    0u8
+}
+
+// ============================================================================
+// Main entrypoint
+// ============================================================================
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            let usage = "nanocode (Blood) — nano durable MWS agent runtime\nUsage:\n  nanocode exec [--provider anthropic|codex|openai|gemini] [--model MODEL] [--base-url URL] [--store sqlite|glog|memory] [--db PATH] [--stream] <prompt>\n  nanocode resume [--base-url URL] [--store sqlite|glog|memory] [--db PATH] [--stream]\n  nanocode auth <status|check> [--provider P] [--model M]\n  nanocode board <post|claim|complete|list> [--db PATH] [options]\n  nanocode bench [--turns N] [--mode memory|glog|sqlite|all] [--resume-turns N] [--db PATH] [turns] [db_path]\n"
+            write_stdout(usage)
+            return 0u8
+        }
+        if args[0] == "bench" {
+            return run_bench_cli(args.view_of())
+        }
+        if args[0] == "auth" {
+            return run_auth_cli(args.view_of())
+        }
+        if args[0] == "board" {
+            return run_board_cli(args.view_of())
+        }
+        let provider_s: str = std.sys.Env.var("NANOCODE_PROVIDER") ?? "anthropic"
+        let model_s: str = std.sys.Env.var("NANOCODE_MODEL") ?? "claude-opus-4-6"
+        let base_url: str = std.sys.Env.var("NANOCODE_BASE_URL") ?? ""
+        let store_kind: str = std.sys.Env.var("NANOCODE_STORE") ?? "sqlite"
+        let db_path: str = std.sys.Env.var("NANOCODE_DB") ?? ".nanocode.sqlite"
+        let stream_out = false
+        let prompt: str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--provider" && i + 1 < args.len() {
+                provider_s = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--model" && i + 1 < args.len() {
+                model_s = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--base-url" && i + 1 < args.len() {
+                base_url = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--store" && i + 1 < args.len() {
+                store_kind = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--db" && i + 1 < args.len() {
+                db_path = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--stream" {
+                stream_out = true
+                i += 1
+            } else {
+                if !prompt.is_empty() { prompt.push(" ") }
+                prompt.push(args[i])
+                i += 1
+            }
+        }
+        let provider = nanocode.resolve_wire_provider(provider_s, model_s)
+        let auth = resolve_auth(provider, base_url)
+        let effective_url = if !base_url.is_empty() { base_url.clone() } else { auth.base_url.clone() }
+        let allow_local = effective_url.starts_with("http://")
+        let fetch_cfg = http.ClientFetchConfig {
+            allow_http: allow_local,
+            allow_private_ips: allow_local,
+        }
+        let ts = now_ms()
+
+        if store_kind == "memory" {
+            let cfg = nanocode.default_config(provider, model_s)
+            if !effective_url.is_empty() { cfg.base_url = effective_url }
+            cfg.tools = builtin_tool_defs()
+            let eng = nanocode.Engine.new(move cfg)
+            let cmd = nanocode.make_command("prompt")
+            cmd.id = "cli-$ts"
+            cmd.text = prompt
+            cmd.now_ms = ts
+            eng.command(cmd)
+            let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                drive_native_turn_memory(mut eng, auth, stream_out)
+            }
+            write_stdout("$reply\n")
+            return 0u8
+        }
+
+        if store_kind == "glog" {
+            let gpath = if db_path == ".nanocode.sqlite" { ".nanocode.glog" } else { db_path }
+            let log_res = try FastGateLog.open(gpath)
+            let .Ok(log) = move log_res else {
+                std.sys.Stdio.eprintln("failed to open glog file: $gpath")
+                return 1u8
+            }
+            defer FastGateLog.close(move log)
+            let eng_opt: Option<nanocode.Engine> = (try log.load_state()).ok() ?? Option.None
+            let eng = match move eng_opt {
+                .Some(existing) => {
+                    let cur = move existing
+                    if !effective_url.is_empty() { cur.config.base_url = effective_url }
+                    move cur
+                },
+                .None => {
+                    let cfg = nanocode.default_config(provider, model_s)
+                    if !effective_url.is_empty() { cfg.base_url = effective_url }
+                    cfg.tools = builtin_tool_defs()
+                    nanocode.Engine.new(move cfg)
+                },
+            }
+            if args[0] == "resume" {
+                let cmd = nanocode.make_command("recover")
+                cmd.now_ms = ts
+                eng.command(cmd)
+            } else {
+                let cmd = nanocode.make_command("prompt")
+                cmd.id = "cli-$ts"
+                cmd.text = prompt
+                cmd.now_ms = ts
+                eng.command(cmd)
+            }
+            let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                drive_native_turn_glog(mut eng, mut log, auth, stream_out)
+            }
+            let _ = try log.flush()
+            write_stdout("$reply\n")
+            return 0u8
+        }
+
+        // Default: WAL SQLite GateStore with delta-only gate commits + keyframed checkpoints
+        let store_res = try GateStore.open(db_path)
+        let .Ok(store) = move store_res else {
+            std.sys.Stdio.eprintln("failed to open sqlite db: $db_path")
+            return 1u8
+        }
+        defer GateStore.close(move store)
+
+        let eng_opt: Option<nanocode.Engine> = (try store.load_engine()).ok() ?? Option.None
+        let eng = match move eng_opt {
+            .Some(existing) => {
+                let cur = move existing
+                if !effective_url.is_empty() { cur.config.base_url = effective_url }
+                move cur
+            },
+            .None => {
+                let cfg = nanocode.default_config(provider, model_s)
+                if !effective_url.is_empty() { cfg.base_url = effective_url }
+                cfg.tools = builtin_tool_defs()
+                nanocode.Engine.new(move cfg)
+            },
+        }
+        if args[0] == "resume" {
+            let cmd = nanocode.make_command("recover")
+            cmd.now_ms = ts
+            eng.command(cmd)
+        } else {
+            let cmd = nanocode.make_command("prompt")
+            cmd.id = "cli-$ts"
+            cmd.text = prompt
+            cmd.now_ms = ts
+            eng.command(cmd)
+        }
+        let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            drive_native_turn_sqlite(mut eng, mut store, auth, stream_out)
+        }
+        write_stdout("$reply\n")
+        0u8
+    }
+}

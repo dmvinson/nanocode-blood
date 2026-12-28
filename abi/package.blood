@@ -1,0 +1,10 @@
+Package {
+    name: "nanocode.abi"
+    entry: "nanocode.abi.root"
+    deps: [
+        Dep { name: "nanocode", source: .Path { path: "../core" }, caps: [] }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["nc_*"] }
+}

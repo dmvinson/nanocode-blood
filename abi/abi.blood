@@ -1,0 +1,304 @@
+namespace nanocode.abi
+
+// Dual Universal Embeddable ABI (zero unsafe, zero host imports):
+// 1. Zeptos-style Handle ABI: nc_open, nc_close, nc_command, nc_complete, nc_poll, nc_snapshot, nc_restore
+// 2. Tardigrade / Cloudflare DO Stateless Drive ABIs: nc_drive, nc_board, nc_vfs, nc_resume_inspect
+
+priv fn copy_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let n = src.len()
+    needed = n
+    if out.len() < n { return -1 }
+    for i in 0..n { out[i] = src[i] }
+    0
+}
+
+priv fn copy_str_out(s: str, mut out: [u8], mut needed: u64) -> i32 {
+    let n = s.len()
+    needed = n
+    if out.len() < n { return -1 }
+    for i in 0..n { out[i] = s.byte(i) }
+    0
+}
+
+priv fn write_u32_le_at(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xff).to_u8()
+    out[off + 1] = ((v >> 8) & 0xff).to_u8()
+    out[off + 2] = ((v >> 16) & 0xff).to_u8()
+    out[off + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn write_pair_out(state: [u8], json_str: str, mut out: [u8], mut needed: u64) -> i32 {
+    let s_len = state.len()
+    let j_len = json_str.len()
+    let total = 8 + s_len + j_len
+    needed = total
+    if out.len() < total { return -1 }
+    write_u32_le_at(mut out, 0, s_len.to_u32())
+    for i in 0..s_len { out[4 + i] = state[i] }
+    let j_off = 4 + s_len
+    write_u32_le_at(mut out, j_off, j_len.to_u32())
+    let j_data = j_off + 4
+    for i in 0..j_len { out[j_data + i] = json_str.byte(i) }
+    0
+}
+
+priv fn write_ops(ops: Vec<nanocode.HostOp>, mut out: [u8], mut needed: u64) -> i32 {
+    if ops.is_empty() {
+        needed = 2
+        if out.len() < 2 { return -1 }
+        out[0] = 91u8
+        out[1] = 93u8
+        return 0
+    }
+    copy_str_out(std.json.encode(ops), mut out, mut needed)
+}
+
+priv fn phase_name(p: nanocode.Phase) -> str {
+    match p {
+        .Idle => "Idle",
+        .AwaitingCompaction => "AwaitingCompaction",
+        .AwaitingModel => "AwaitingModel",
+        .AwaitingRetryWait => "AwaitingRetryWait",
+        .AwaitingTools => "AwaitingTools",
+        .Yielded => "Yielded",
+    }
+}
+
+priv fn turn_gate_name(g: nanocode.TurnGate) -> str {
+    match g {
+        .Open => "Open",
+        .Pending => "Pending",
+        .Gated => "Gated",
+        .Executing => "Executing",
+        .Reconciling => "Reconciling",
+        .Replied => "Replied",
+        .Closed => "Closed",
+    }
+}
+
+@derive(std.Json)
+pub struct ResumeSummary {
+    pub phase: str,
+    pub turn_gate: str,
+    pub epoch: u64,
+    pub last_seq: u64,
+    pub root_seq: u64,
+    pub turn_id: u64,
+    pub last_reply: str,
+    pub total_cost_usd: f64,
+    pub total_gates_written: u64,
+    pub unresolved_count: u64,
+}
+
+@export("nc_open")
+pub fn nc_open(cfg_json: [u8]) -> u64 {
+    let s = std.text.from_utf8_slice(cfg_json) ?? ""
+    let cfg_opt: Option<nanocode.EngineConfig> = try {
+        Option.Some(std.json.decode<nanocode.EngineConfig>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let cfg = match cfg_opt {
+        .Some(c) => c,
+        .None => nanocode.default_config(nanocode.Provider.Anthropic, "claude-opus-4-6"),
+    }
+    let engine = nanocode.Engine.new(move cfg)
+    match std.hot.try_box_new(move engine) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+@export("nc_close")
+pub fn nc_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<nanocode.Engine>(handle) { 0 } else { -3 }
+}
+
+@export("nc_command")
+pub fn nc_command(handle: u64, cmd_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(cmd_json) ?? ""
+    let cmd_opt: Option<nanocode.Command> = try {
+        Option.Some(std.json.decode<nanocode.Command>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(cmd) = cmd_opt else { return -2 }
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
+        eng.command(cmd)
+        eng.drain_ops()
+    }
+    let .Some(ops) = ops_opt else { return -3 }
+    write_ops(ops, mut out, mut needed)
+}
+
+@export("nc_complete")
+pub fn nc_complete(handle: u64, comp_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(comp_json) ?? ""
+    let comp_opt: Option<nanocode.Completion> = try {
+        Option.Some(std.json.decode<nanocode.Completion>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(comp) = comp_opt else { return -2 }
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
+        eng.complete(comp)
+        eng.drain_ops()
+    }
+    let .Some(ops) = ops_opt else { return -3 }
+    write_ops(ops, mut out, mut needed)
+}
+
+@export("nc_poll")
+pub fn nc_poll(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
+        eng.drain_ops()
+    }
+    let .Some(ops) = ops_opt else { return -3 }
+    write_ops(ops, mut out, mut needed)
+}
+
+@export("nc_snapshot")
+pub fn nc_snapshot(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let snap_opt = std.hot.try_with_box<nanocode.Engine, buf<u8>>(handle) { eng =>
+        eng.snapshot()
+    }
+    let .Some(snap) = snap_opt else { return -3 }
+    copy_out(snap.view_of(), mut out, mut needed)
+}
+
+@export("nc_restore")
+pub fn nc_restore(cp_bytes: [u8]) -> u64 {
+    let .Some(eng) = nanocode.Engine.restore(cp_bytes) else { return 0 }
+    match std.hot.try_box_new(move eng) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+@derive(std.Json)
+priv struct DriveEnvelope {
+    pub mode: str,
+    @std.Json(default: true) pub config: Option<nanocode.EngineConfig>,
+    @std.Json(default: true) pub command: Option<nanocode.Command>,
+    @std.Json(default: true) pub completion: Option<nanocode.Completion>,
+}
+
+@export("nc_drive")
+pub fn nc_drive(state_in: [u8], input_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(input_json) ?? ""
+    let env_opt: Option<DriveEnvelope> = try {
+        Option.Some(std.json.decode<DriveEnvelope>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(env) = env_opt else { return -2 }
+
+    let eng: nanocode.Engine = if state_in.len() > 0 {
+        match nanocode.Engine.restore(state_in) {
+            .Some(restored) => move restored,
+            .None => return -4,
+        }
+    } else {
+        let cfg = match env.config {
+            .Some(c) => move c,
+            .None => nanocode.default_config(nanocode.Provider.Anthropic, "claude-opus-4-6"),
+        }
+        nanocode.Engine.new(move cfg)
+    }
+
+    if env.mode == "command" {
+        if env.command is .Some(cmd) { eng.command(cmd) }
+    } else if env.mode == "complete" {
+        if env.completion is .Some(comp) { eng.complete(comp) }
+    }
+
+    let ops = eng.drain_ops()
+    let ops_json = if ops.is_empty() { "[]" } else { std.json.encode(ops) }
+    let state_out = eng.snapshot()
+    write_pair_out(state_out.view_of(), ops_json, mut out, mut needed)
+}
+
+@export("nc_board")
+pub fn nc_board(state_in: [u8], cmd_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(cmd_json) ?? ""
+    let cmd_opt: Option<nanocode.BoardCommand> = try {
+        Option.Some(std.json.decode<nanocode.BoardCommand>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(cmd) = cmd_opt else { return -2 }
+    let board: nanocode.Board = if state_in.len() > 0 {
+        match nanocode.Board.restore(state_in) {
+            .Some(b) => move b,
+            .None => return -4,
+        }
+    } else {
+        nanocode.Board.new()
+    }
+    let reply = board.apply(cmd)
+    let reply_json = std.json.encode(reply)
+    let state_out = board.snapshot()
+    write_pair_out(state_out.view_of(), reply_json, mut out, mut needed)
+}
+
+@export("nc_vfs")
+pub fn nc_vfs(state_in: [u8], cmd_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(cmd_json) ?? ""
+    let cmd_opt: Option<nanocode.VfsCommand> = try {
+        Option.Some(std.json.decode<nanocode.VfsCommand>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(cmd) = cmd_opt else { return -2 }
+    let fs: nanocode.WorkspaceFs = if state_in.len() > 0 {
+        match nanocode.WorkspaceFs.restore(state_in) {
+            .Some(w) => move w,
+            .None => return -4,
+        }
+    } else {
+        nanocode.WorkspaceFs.new(nanocode.DEFAULT_INLINE_THRESHOLD, 67_108_864)
+    }
+    let reply = fs.apply(cmd)
+    let reply_json = std.json.encode(reply)
+    let state_out = fs.snapshot()
+    write_pair_out(state_out.view_of(), reply_json, mut out, mut needed)
+}
+
+@export("nc_resume_inspect")
+pub fn nc_resume_inspect(state_in: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let .Some(eng) = nanocode.Engine.restore(state_in) else { return -4 }
+    let summary = ResumeSummary {
+        phase: phase_name(eng.phase),
+        turn_gate: turn_gate_name(eng.turn_gate),
+        epoch: eng.head.epoch,
+        last_seq: eng.head.last,
+        root_seq: eng.head.root,
+        turn_id: eng.turn_id,
+        last_reply: eng.last_reply.clone(),
+        total_cost_usd: eng.total_cost_usd,
+        total_gates_written: eng.total_gates_written,
+        unresolved_count: eng.unresolved.len(),
+    }
+    copy_str_out(std.json.encode(summary), mut out, mut needed)
+}
+
+@export("nc_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4E41_4E4F {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let h = nc_open(empty)
+        let _ = nc_command(h, empty, mut out, mut needed)
+        let _ = nc_complete(h, empty, mut out, mut needed)
+        let _ = nc_poll(h, mut out, mut needed)
+        let _ = nc_snapshot(h, mut out, mut needed)
+        let _ = nc_close(h)
+        let _ = nc_restore(empty)
+        let _ = nc_drive(empty, empty, mut out, mut needed)
+        let _ = nc_board(empty, empty, mut out, mut needed)
+        let _ = nc_vfs(empty, empty, mut out, mut needed)
+        let _ = nc_resume_inspect(empty, mut out, mut needed)
+    }
+    0x4E41_4E4F
+}

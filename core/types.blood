@@ -1,0 +1,369 @@
+namespace nanocode
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum Provider {
+    Anthropic,
+    OpenAiResponses,
+    OpenAiChat,
+    Gemini,
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum EffectClass {
+    None,
+    Idempotent,
+    External,
+}
+
+impl std.Default for EffectClass {
+    fn default() -> EffectClass {
+        EffectClass.External
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct ToolDef {
+    pub name: str,
+    pub description: str,
+    pub input_schema_json: str,
+    @std.Json(default: true) pub effect: EffectClass,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub input_json: str,
+}
+
+@derive(Eq, bind.Pack)
+pub struct Message {
+    pub seq: u64,
+    pub role: Role,
+    pub text: str,
+    pub thinking: str,
+    pub thinking_signature: str,
+    pub redacted_thinking: Vec<str>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub is_error: bool,
+    pub uncertain: bool,
+}
+
+@derive(Copy, Eq, std.Default, std.Json, bind.Pack)
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+pub fn Usage.zero() -> Usage {
+    Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    }
+}
+
+pub fn Usage.add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+    }
+}
+
+pub fn Usage.total_tokens(u: Usage) -> u64 {
+    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct EngineConfig {
+    pub provider: Provider,
+    pub model: str,
+    @std.Json(default: true) pub base_url: str,
+    @std.Json(default: true) pub system_prompt: str,
+    @std.Json(default: true) pub tools: Vec<ToolDef>,
+    @std.Json(default: true) pub max_tokens: u64,
+    @std.Json(default: true) pub max_steps: u64,
+    @std.Json(default: true) pub max_retries: u64,
+    @std.Json(default: true) pub context_window_tokens: u64,
+    @std.Json(default: true) pub compact_at_percent: u64,
+    @std.Json(default: true) pub compact_to_percent: u64,
+    @std.Json(default: true) pub tool_output_token_limit: u64,
+    @std.Json(default: true) pub user_message_token_limit: u64,
+    @std.Json(default: true) pub prompt_caching: bool,
+    @std.Json(default: true) pub stream: bool,
+    @std.Json(default: true) pub code_mode: bool,
+    @std.Json(default: true) pub watchdog_lease_ms: u64,
+}
+
+pub fn default_config(provider: Provider, model: str) -> EngineConfig {
+    let base = match provider {
+        .Anthropic => "https://api.anthropic.com",
+        .OpenAiResponses => "https://api.openai.com/v1",
+        .OpenAiChat => "https://api.openai.com/v1",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta",
+    }
+    EngineConfig {
+        provider,
+        model: model.clone(),
+        base_url: base,
+        system_prompt: "You are Nanocode, a fast, concise coding agent.",
+        tools: Vec.new<ToolDef>(),
+        max_tokens: 8192,
+        max_steps: 32,
+        max_retries: 4,
+        context_window_tokens: 200_000,
+        compact_at_percent: 80,
+        compact_to_percent: 50,
+        tool_output_token_limit: 10_000,
+        user_message_token_limit: 262_144,
+        prompt_caching: true,
+        stream: true,
+        code_mode: false,
+        watchdog_lease_ms: 60_000,
+    }
+}
+
+pub fn normalize_config(move c: EngineConfig) -> EngineConfig {
+    let d = default_config(c.provider, c.model)
+    let base = if c.base_url.is_empty() { d.base_url } else { c.base_url }
+    let sys = if c.system_prompt.is_empty() { d.system_prompt } else { c.system_prompt }
+    let max_t = if c.max_tokens == 0 { d.max_tokens } else { c.max_tokens }
+    let max_s = if c.max_steps == 0 { d.max_steps } else { c.max_steps }
+    let max_r = if c.max_retries == 0 { d.max_retries } else { c.max_retries }
+    let ctx_w = if c.context_window_tokens == 0 { d.context_window_tokens } else { c.context_window_tokens }
+    let c_at = if c.compact_at_percent == 0 { d.compact_at_percent } else { c.compact_at_percent }
+    let c_to = if c.compact_to_percent == 0 { d.compact_to_percent } else { c.compact_to_percent }
+    let tool_lim = if c.tool_output_token_limit == 0 { d.tool_output_token_limit } else { c.tool_output_token_limit }
+    let user_lim = if c.user_message_token_limit == 0 { d.user_message_token_limit } else { c.user_message_token_limit }
+    let lease = if c.watchdog_lease_ms == 0 { d.watchdog_lease_ms } else { c.watchdog_lease_ms }
+    EngineConfig {
+        provider: c.provider,
+        model: c.model,
+        base_url: base,
+        system_prompt: sys,
+        tools: c.tools,
+        max_tokens: max_t,
+        max_steps: max_s,
+        max_retries: max_r,
+        context_window_tokens: ctx_w,
+        compact_at_percent: c_at,
+        compact_to_percent: c_to,
+        tool_output_token_limit: tool_lim,
+        user_message_token_limit: user_lim,
+        prompt_caching: c.prompt_caching,
+        stream: c.stream,
+        code_mode: c.code_mode,
+        watchdog_lease_ms: lease,
+    }
+}
+
+/// Minimum-Write-Set GateLog kinds: strictly 4 durable write boundaries.
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum GateKind {
+    Effect,
+    Reply,
+    Compaction,
+    AtRisk,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct GateRecord {
+    pub seq: u64,
+    pub turn_id: u64,
+    pub epoch: u64,
+    pub root: u64,
+    pub kind: GateKind,
+    pub key: str,
+    pub payload_json: str,
+    pub digest_hex: str,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct TurnReport {
+    pub request_id: str,
+    pub turn_id: u64,
+    pub model: str,
+    pub reply: str,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub gate_seq: u64,
+    pub gates_written: u64,
+}
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Closed,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct Subagent {
+    pub id: u64,
+    pub parent_id: u64,
+    pub role: str,
+    pub task: str,
+    pub status: SubagentStatus,
+    pub output: str,
+    pub inbox: Vec<str>,
+    pub delivered: bool,
+    @std.Json(default: true) pub cost_usd: f64,
+}
+
+@derive(Eq, bind.Pack)
+pub struct QueuedPrompt {
+    pub id: str,
+    pub text: str,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct Command {
+    pub kind: str,
+    @std.Json(default: true) pub id: str,
+    @std.Json(default: true) pub text: str,
+    @std.Json(default: true) pub role: str,
+    @std.Json(default: true) pub agent_id: u64,
+    @std.Json(default: true) pub epoch: u64,
+    @std.Json(default: true) pub now_ms: u64,
+}
+
+pub fn make_command(kind: str) -> Command {
+    Command {
+        kind: kind.clone(),
+        id: "",
+        text: "",
+        role: "",
+        agent_id: 0,
+        epoch: 0,
+        now_ms: 0,
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct Completion {
+    pub kind: str,
+    @std.Json(default: true) pub op_id: u64,
+    @std.Json(default: true) pub call_id: str,
+    @std.Json(default: true) pub agent_id: u64,
+    @std.Json(default: true) pub status: u16,
+    @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub retry_after_ms: u64,
+    @std.Json(default: true) pub error: str,
+    @std.Json(default: true) pub is_error: bool,
+    @std.Json(default: true) pub recovery: str,
+    @std.Json(default: true) pub cost_usd: f64,
+    @std.Json(default: true) pub now_ms: u64,
+}
+
+pub fn make_completion(kind: str) -> Completion {
+    Completion {
+        kind: kind.clone(),
+        op_id: 0,
+        call_id: "",
+        agent_id: 0,
+        status: 0,
+        body: "",
+        retry_after_ms: 0,
+        error: "",
+        is_error: false,
+        recovery: "",
+        cost_usd: 0.0,
+        now_ms: 0,
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct HostOp {
+    pub kind: str,
+    @std.Json(default: true) pub op_id: u64,
+    @std.Json(default: true) pub url: str,
+    @std.Json(default: true) pub method: str,
+    @std.Json(default: true) pub headers: Vec<Header>,
+    @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub stream: bool,
+    @std.Json(default: true) pub call_id: str,
+    @std.Json(default: true) pub tool_name: str,
+    @std.Json(default: true) pub tool_input: str,
+    @std.Json(default: true) pub is_code_mode: bool,
+    @std.Json(default: true) pub delay_ms: u64,
+    @std.Json(default: true) pub alarm_ms: u64,
+    @std.Json(default: true) pub clear_alarm: bool,
+    @std.Json(default: true) pub records: Vec<GateRecord>,
+    @std.Json(default: true) pub event_type: str,
+    @std.Json(default: true) pub text: str,
+    @std.Json(default: true) pub agent_id: u64,
+    @std.Json(default: true) pub usage: Usage,
+    @std.Json(default: true) pub cost_usd: f64,
+    @std.Json(default: true) pub gate_seq: u64,
+}
+
+pub fn make_op(kind: str) -> HostOp {
+    HostOp {
+        kind: kind.clone(),
+        op_id: 0,
+        url: "",
+        method: "",
+        headers: Vec.new<Header>(),
+        body: "",
+        stream: false,
+        call_id: "",
+        tool_name: "",
+        tool_input: "",
+        is_code_mode: false,
+        delay_ms: 0,
+        alarm_ms: 0,
+        clear_alarm: false,
+        records: Vec.new<GateRecord>(),
+        event_type: "",
+        text: "",
+        agent_id: 0,
+        usage: Usage.zero(),
+        cost_usd: 0.0,
+        gate_seq: 0,
+    }
+}
+
+@derive(Eq)
+pub struct ParsedReply {
+    pub text: str,
+    pub thinking: str,
+    pub thinking_signature: str,
+    pub redacted_thinking: Vec<str>,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
+    pub stop_reason: str,
+}
+
+pub fn ParsedReply.empty() -> ParsedReply {
+    ParsedReply {
+        text: "",
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        usage: Usage.zero(),
+        stop_reason: "",
+    }
+}

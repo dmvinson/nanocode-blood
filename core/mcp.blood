@@ -1,0 +1,428 @@
+namespace nanocode
+
+// Pure sans-IO Model Context Protocol (MCP) Client state machine.
+// JSON-RPC 2.0, protocolVersion "2025-03-26", Streamable HTTP (plain JSON + SSE frames).
+// Zero capabilities (caps: []), zero unsafe.
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+@derive(Eq)
+pub struct McpError {
+    pub code: i64,
+    pub message: str,
+    pub data_json: str,
+}
+
+@derive(Eq)
+pub struct McpResponse {
+    pub id: Option<u64>,
+    pub result_json: str,
+    pub error: Option<McpError>,
+    pub is_notification: bool,
+    pub method: str,
+}
+
+@derive(Copy, Eq)
+pub enum McpSessionState {
+    Disconnected,
+    Initializing,
+    Ready,
+    Closed,
+}
+
+@derive(Copy, Eq)
+pub struct McpCapabilities {
+    pub tools: bool,
+    pub resources: bool,
+    pub prompts: bool,
+    pub logging: bool,
+}
+
+pub fn McpCapabilities.none() -> McpCapabilities {
+    McpCapabilities {
+        tools: false,
+        resources: false,
+        prompts: false,
+        logging: false,
+    }
+}
+
+@derive(Eq)
+pub struct McpTool {
+    pub name: str,
+    pub description: str,
+    pub input_schema_json: str,
+    pub read_only: bool,
+    pub idempotent: bool,
+}
+
+@derive(Eq)
+pub struct McpCallOutput {
+    pub text: str,
+    pub is_error: bool,
+}
+
+pub struct McpSession {
+    pub server_name: str,
+    pub server_version: str,
+    pub protocol_version: str,
+    pub session_id: str,
+    pub state: McpSessionState,
+    pub next_id: u64,
+    pub capabilities: McpCapabilities,
+    pub tools: Vec<McpTool>,
+}
+
+// --- JSON-RPC 2.0 request / notification builders ---
+
+pub fn build_initialize_request(id: u64, client_name: str, client_version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":")
+    out.push_str(std.json.encode(MCP_PROTOCOL_VERSION))
+    out.push_str(",\"capabilities\":{},\"clientInfo\":{\"name\":")
+    out.push_str(std.json.encode(client_name))
+    out.push_str(",\"version\":")
+    out.push_str(std.json.encode(client_version))
+    out.push_str("}}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn build_initialized_notification() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+pub fn build_tools_list_request(id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"tools/list\",\"params\":{}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn build_tools_call_request(id: u64, tool_name: str, arguments_json: str) -> str {
+    let args = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.trim() }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
+    out.push_str(std.json.encode(tool_name))
+    out.push_str(",\"arguments\":")
+    out.push_str(args)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+// --- JSON-RPC / Streamable HTTP SSE parser ---
+
+priv fn mcp_raw_cursor(c: std.json.Cursor) -> str {
+    let raw_opt: Option<[u8]> = try { Option.Some(c.raw()?) } catch { std.json.Bad { .. } => Option.None }
+    match raw_opt {
+        .Some(b) => std.text.from_utf8_slice(b) ?? "{}",
+        .None => "{}",
+    }
+}
+
+priv fn mcp_error_response(code: i64, message: str) -> McpResponse {
+    McpResponse {
+        id: Option.None,
+        result_json: "",
+        error: Option.Some(McpError { code, message: message.clone(), data_json: "" }),
+        is_notification: false,
+        method: "",
+    }
+}
+
+priv fn parse_single_jsonrpc(json_str: str) -> McpResponse fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json_str.trim())
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let id_opt: Option<u64> = match root.opt_field("id")? {
+        .Some(_) => {
+            let v: Option<u64> = try { Option.Some(root.u64_or("id", 0)?) } catch { std.json.Bad { .. } => Option.None }
+            v
+        },
+        .None => Option.None,
+    }
+    let method = root.str_or("method", "")?
+    let result_json = match root.opt_field("result")? {
+        .Some(rc) => mcp_raw_cursor(rc),
+        .None => "",
+    }
+    let err_opt: Option<McpError> = match root.opt_field("error")? {
+        .Some(ec) => {
+            let code = ec.i64_or("code", -32603)?
+            let message = ec.str_or("message", "unknown MCP error")?
+            let data_json = match ec.opt_field("data")? {
+                .Some(dc) => mcp_raw_cursor(dc),
+                .None => "",
+            }
+            Option.Some(McpError { code, message, data_json })
+        },
+        .None => Option.None,
+    }
+    let is_notification = id_opt.is_none() && !method.is_empty()
+    McpResponse {
+        id: id_opt,
+        result_json,
+        error: err_opt,
+        is_notification,
+        method,
+    }
+}
+
+/// Parses a JSON-RPC 2.0 response from either plain JSON or Streamable HTTP SSE ("data: {...}") frames.
+pub fn parse_jsonrpc_response(raw: str) -> McpResponse {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return mcp_error_response(-32700, "empty MCP response")
+    }
+    if trimmed.starts_with("{") {
+        let parsed: Option<McpResponse> = try {
+            Option.Some(parse_single_jsonrpc(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        return match parsed {
+            .Some(r) => r,
+            .None => mcp_error_response(-32700, "invalid JSON-RPC response"),
+        }
+    }
+
+    // Streamable HTTP SSE frames: scan lines for "data:" payloads, preferring the response frame (with id/result/error).
+    let lines = trimmed.lines()
+    let fallback: Option<McpResponse> = Option.None
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("data:") {
+            continue
+        }
+        let data = line[5..line.len()].trim()
+        if data.is_empty() || data == "[DONE]" {
+            continue
+        }
+        let frame: Option<McpResponse> = try {
+            Option.Some(parse_single_jsonrpc(data)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        if frame is .Some(r) {
+            if !r.is_notification && (r.id.is_some() || !r.result_json.is_empty() || r.error.is_some()) {
+                return r
+            }
+            fallback = Option.Some(r)
+        }
+    }
+    match fallback {
+        .Some(r) => r,
+        .None => mcp_error_response(-32700, "no JSON-RPC payload found in SSE stream"),
+    }
+}
+
+// --- McpSession state machine ---
+
+pub fn McpSession.new() -> McpSession {
+    McpSession {
+        server_name: "",
+        server_version: "",
+        protocol_version: MCP_PROTOCOL_VERSION,
+        session_id: "",
+        state: McpSessionState.Disconnected,
+        next_id: 1,
+        capabilities: McpCapabilities.none(),
+        tools: Vec.new<McpTool>(),
+    }
+}
+
+pub fn McpSession.set_session_id(mut s: McpSession, session_id: str) {
+    s.session_id = session_id.trim().clone()
+}
+
+pub fn McpSession.request_headers(s: McpSession) -> Vec<HttpHeader> {
+    let hs: Vec<HttpHeader> = [
+        HttpHeader { name: "content-type", value: "application/json" },
+        HttpHeader { name: "accept", value: "application/json, text/event-stream" },
+    ]
+    if !s.session_id.is_empty() {
+        hs.push(HttpHeader { name: "Mcp-Session-Id", value: s.session_id.clone() })
+    }
+    hs
+}
+
+pub fn McpSession.start_initialize(mut s: McpSession, client_name: str, client_version: str) -> str {
+    let id = s.next_id
+    s.next_id += 1
+    s.state = McpSessionState.Initializing
+    build_initialize_request(id, client_name, client_version)
+}
+
+pub fn McpSession.apply_initialize_response(mut s: McpSession, raw: str, session_id_header: str) -> bool {
+    let resp = parse_jsonrpc_response(raw)
+    if resp.error.is_some() || resp.result_json.is_empty() {
+        return false
+    }
+    if !session_id_header.trim().is_empty() {
+        s.session_id = session_id_header.trim().clone()
+    }
+    let ok = try {
+        let bytes = std.bytes.of_str(resp.result_json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let pv = root.str_or("protocolVersion", MCP_PROTOCOL_VERSION)?
+        s.protocol_version = pv
+        if root.opt_field("serverInfo")? is .Some(si) {
+            s.server_name = si.str_or("name", "")?
+            s.server_version = si.str_or("version", "")?
+        }
+        if root.opt_field("capabilities")? is .Some(caps) {
+            s.capabilities = McpCapabilities {
+                tools: caps.opt_field("tools")?.is_some(),
+                resources: caps.opt_field("resources")?.is_some(),
+                prompts: caps.opt_field("prompts")?.is_some(),
+                logging: caps.opt_field("logging")?.is_some(),
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if ok {
+        s.state = McpSessionState.Ready
+    }
+    ok
+}
+
+pub fn McpSession.start_tools_list(mut s: McpSession) -> str {
+    let id = s.next_id
+    s.next_id += 1
+    build_tools_list_request(id)
+}
+
+pub fn McpSession.apply_tools_list_response(mut s: McpSession, raw: str) -> u64 {
+    let resp = parse_jsonrpc_response(raw)
+    if resp.error.is_some() || resp.result_json.is_empty() {
+        return 0
+    }
+    let parsed_tools: Vec<McpTool> = Vec.new<McpTool>()
+    let _ok = try {
+        let bytes = std.bytes.of_str(resp.result_json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        if root.opt_field("tools")? is .Some(arr_v) {
+            let arr = arr_v
+            while arr.next_elem()? is .Some(t) {
+                let name = t.str_or("name", "")?
+                if name.is_empty() { continue }
+                let description = t.str_or("description", "")?
+                let schema = match t.opt_field("inputSchema")? {
+                    .Some(sc) => mcp_raw_cursor(sc),
+                    .None => "{\"type\":\"object\",\"properties\":{}}",
+                }
+                let read_only = false
+                let idempotent = false
+                if t.opt_field("annotations")? is .Some(ann) {
+                    read_only = ann.bool_or("readOnlyHint", false)?
+                    idempotent = ann.bool_or("idempotentHint", false)?
+                }
+                parsed_tools.push(McpTool {
+                    name,
+                    description,
+                    input_schema_json: schema,
+                    read_only,
+                    idempotent,
+                })
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    s.tools = parsed_tools
+    s.tools.len()
+}
+
+pub fn McpSession.start_tools_call(mut s: McpSession, tool_name: str, arguments_json: str) -> str {
+    let id = s.next_id
+    s.next_id += 1
+    build_tools_call_request(id, tool_name, arguments_json)
+}
+
+pub fn McpSession.close(mut s: McpSession) {
+    s.state = McpSessionState.Closed
+}
+
+/// Extracts text content and isError flag from an MCP tools/call response.
+pub fn parse_tools_call_response(raw: str) -> McpCallOutput {
+    let resp = parse_jsonrpc_response(raw)
+    if resp.error is .Some(err) {
+        return McpCallOutput {
+            text: err.message.clone(),
+            is_error: true,
+        }
+    }
+    if resp.result_json.is_empty() {
+        return McpCallOutput { text: "", is_error: true }
+    }
+    let out = McpCallOutput { text: "", is_error: false }
+    let _ok = try {
+        let bytes = std.bytes.of_str(resp.result_json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        out.is_error = root.bool_or("isError", false)?
+        if root.opt_field("content")? is .Some(arr_v) {
+            let arr = arr_v
+            let count: u64 = 0
+            while arr.next_elem()? is .Some(item) {
+                let kind = item.str_or("type", "")?
+                if kind == "text" {
+                    let txt = item.str_or("text", "")?
+                    if count > 0 && !txt.is_empty() {
+                        out.text.push("\n")
+                    }
+                    out.text.push(txt)
+                    count += 1
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            out.is_error = true
+            false
+        },
+    }
+    out
+}
+
+/// Converts a discovered McpTool into a core ToolDef so the agent Engine can invoke it directly.
+pub fn mcp_tool_to_tool_def(tool: McpTool, prefix: str) -> ToolDef {
+    let full_name = if prefix.is_empty() {
+        tool.name.clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(prefix.len() + 2 + tool.name.len())
+        out.push_str(prefix)
+        out.push_str("__")
+        out.push_str(tool.name)
+        out.to_str() ?? tool.name.clone()
+    }
+    let effect = if tool.read_only {
+        EffectClass.None
+    } else if tool.idempotent {
+        EffectClass.Idempotent
+    } else {
+        EffectClass.External
+    }
+    ToolDef {
+        name: full_name,
+        description: tool.description.clone(),
+        input_schema_json: tool.input_schema_json.clone(),
+        effect,
+    }
+}
+
+/// Exports all discovered MCP tools as Engine-ready ToolDef entries.
+pub fn McpSession.export_tool_defs(s: McpSession, prefix: str) -> Vec<ToolDef> {
+    let defs = Vec.new<ToolDef>()
+    for i in 0..s.tools.len() {
+        defs.push(mcp_tool_to_tool_def(s.tools[i], prefix))
+    }
+    defs
+}

@@ -1,0 +1,248 @@
+namespace nanocode
+
+// Deterministic MWS GateLog simulator + property-based invariant suite.
+
+priv fn make_cmd(kind: str, id: str, text: str, now_ms: u64) -> Command {
+    let c = make_command(kind)
+    c.id = id.clone()
+    c.text = text.clone()
+    c.now_ms = now_ms
+    c
+}
+
+priv fn make_http_comp(op_id: u64, status: u16, body: str, now_ms: u64) -> Completion {
+    let c = make_completion("http")
+    c.op_id = op_id
+    c.status = status
+    c.body = body.clone()
+    c.now_ms = now_ms
+    c
+}
+
+priv fn make_tool_comp(call_id: str, body: str, is_error: bool, now_ms: u64) -> Completion {
+    let c = make_completion("tool")
+    c.call_id = call_id.clone()
+    c.body = body.clone()
+    c.is_error = is_error
+    c.now_ms = now_ms
+    c
+}
+
+priv fn find_http_op(ops: [HostOp]) -> Option<u64> {
+    for i in 0..ops.len() {
+        if ops[i].kind == "http" { return Option.Some(ops[i].op_id) }
+    }
+    Option.None
+}
+
+priv fn count_persist_ops(ops: [HostOp]) -> u64 {
+    let n: u64 = 0
+    for i in 0..ops.len() {
+        if ops[i].kind == "persist" { n += 1 }
+    }
+    n
+}
+
+test "MWS invariant: multi-round EffectClass.None tools write ONLY 1 Reply gate" {
+    let cfg = default_config(Provider.Anthropic, "claude-opus-4-6")
+    cfg.tools.push(ToolDef {
+        name: "Read",
+        description: "Read a file",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+        effect: EffectClass.None,
+    })
+    let e = Engine.new(move cfg)
+    e.command(make_cmd("prompt", "p1", "inspect two files", 1000))
+    let ops1 = e.drain_ops()
+    assert count_persist_ops(ops1.view_of()) == 0
+    assert e.turn_gate == TurnGate.Pending
+    let .Some(op1) = find_http_op(ops1.view_of()) else { assert false }
+
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":80}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Read\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":45}}\n\n"
+    e.complete(make_http_comp(op1, 200, sse, 1100))
+    let ops2 = e.drain_ops()
+    assert count_persist_ops(ops2.view_of()) == 0
+    assert e.total_gates_written == 0
+    assert e.phase == Phase.AwaitingTools
+
+    e.complete(make_tool_comp("t2", "beta", false, 1200))
+    e.complete(make_tool_comp("t1", "alpha", false, 1250))
+    let ops3 = e.drain_ops()
+    assert count_persist_ops(ops3.view_of()) == 0
+    let n = e.messages.len()
+    assert e.messages[n - 2].tool_call_id == "t1"
+    assert e.messages[n - 1].tool_call_id == "t2"
+
+    let .Some(op2) = find_http_op(ops3.view_of()) else { assert false }
+    let final_json = "{\"content\":[{\"type\":\"text\",\"text\":\"both files read\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10}}"
+    e.complete(make_http_comp(op2, 200, final_json, 1300))
+    let ops4 = e.drain_ops()
+    assert count_persist_ops(ops4.view_of()) == 1
+    assert e.total_gates_written == 1
+    assert e.head.last == 1
+    assert e.recent_gates[0].kind == GateKind.Reply
+    assert e.last_report.is_some()
+    assert e.total_cost_usd > 0.0
+}
+
+test "MWS Effect gate + 3-way crash reconciliation (Recovered / NotDispatched / Unknown)" {
+    let cfg = default_config(Provider.OpenAiResponses, "gpt-6.2-sol")
+    cfg.tools.push(ToolDef {
+        name: "Bash",
+        description: "Run shell",
+        input_schema_json: "{}",
+        effect: EffectClass.External,
+    })
+    let e = Engine.new(move cfg)
+    e.command(make_cmd("prompt", "p1", "deploy", 100))
+    let ops = e.drain_ops()
+    let .Some(op1) = find_http_op(ops.view_of()) else { assert false }
+
+    let resp_sse = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"call_deploy\",\"name\":\"Bash\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc1\",\"delta\":\"{\\\"cmd\\\":\\\"ship\\\"}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}}\n\n"
+    e.complete(make_http_comp(op1, 200, resp_sse, 200))
+    let ops2 = e.drain_ops()
+    assert count_persist_ops(ops2.view_of()) == 1
+    assert e.total_gates_written == 1
+    assert e.recent_gates[0].kind == GateKind.Effect
+    assert e.unresolved.len() == 1
+    assert e.unresolved[0].key_hex.len() == 32
+
+    let snap = e.snapshot()
+    let .Some(restarted) = Engine.restore(snap.view_of()) else { assert false }
+    restarted.command(make_cmd("alarm", "", "", 61_000))
+    let rec_ops = restarted.drain_ops()
+    for i in 0..rec_ops.len() {
+        assert rec_ops[i].kind != "tool"
+    }
+    assert restarted.phase == Phase.AwaitingModel
+    let last_msg = restarted.messages[restarted.messages.len() - 1]
+    assert last_msg.uncertain
+    assert last_msg.text == UNKNOWN_OUTCOME
+    assert restarted.unresolved.is_empty()
+
+    let .Some(restarted2) = Engine.restore(snap.view_of()) else { assert false }
+    let rc = make_completion("recover_call")
+    rc.call_id = "call_deploy"
+    rc.recovery = "recovered"
+    rc.body = "deploy_id=42"
+    rc.now_ms = 61_000
+    restarted2.complete(rc)
+    assert restarted2.phase == Phase.AwaitingModel
+    let last_msg2 = restarted2.messages[restarted2.messages.len() - 1]
+    assert !last_msg2.uncertain
+    assert last_msg2.text == "deploy_id=42"
+}
+
+test "AtRisk gate triggers at 4 read-only rounds + epoch fencing rejects stale writers" {
+    let cfg = default_config(Provider.OpenAiChat, "gpt-4o-mini")
+    cfg.tools.push(ToolDef { name: "Read", description: "Read", input_schema_json: "{}", effect: EffectClass.None })
+    let e = Engine.new(move cfg)
+    let fc = make_command("fence")
+    fc.epoch = 5
+    e.command(fc)
+    assert e.head.epoch == 5
+    let _ = e.drain_ops()
+
+    let stale = make_command("fence")
+    stale.epoch = 3
+    e.command(stale)
+    let fops = e.drain_ops()
+    let saw_fenced = for i in 0..fops.len() {
+        if fops[i].kind == "emit" && fops[i].event_type == "fenced" { break true }
+    } else { false }
+    assert saw_fenced
+    assert e.head.epoch == 5
+
+    e.command(make_cmd("prompt", "p-atrisk", "loop read", 10))
+    let read_resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+    for round in 0..4u64 {
+        let ops = e.drain_ops()
+        let .Some(hid) = find_http_op(ops.view_of()) else { assert false }
+        e.complete(make_http_comp(hid, 200, read_resp, 20 + round))
+        let tops = e.drain_ops()
+        if round < 3 {
+            assert count_persist_ops(tops.view_of()) == 0
+        } else {
+            assert count_persist_ops(tops.view_of()) == 1
+            assert e.recent_gates[0].kind == GateKind.AtRisk
+        }
+        e.complete(make_tool_comp("r1", "ok", false, 30 + round))
+    }
+}
+
+test "FastCDC chunking + Zstd/Deflate/Delta compression + 2 MiB spill + SeenWindow" {
+    let payload_s: str = ""
+    for i in 0..200u64 { payload_s.push("nanocode-mws-gatelog-record-$i\n") }
+    let plain = std.bytes.of_str(payload_s)
+    let comp = compress_gate(plain.view_of())
+    assert comp.len() < plain.len()
+    let .Some(uncomp) = decompress_gate(comp.view_of(), 1_048_576) else { assert false }
+    assert uncomp == plain
+
+    let next_s = payload_s.clone()
+    next_s.push("appended-turn-tail\n")
+    let next_plain = std.bytes.of_str(next_s)
+    let delta = compress_delta(next_plain.view_of(), plain.view_of(), 2)
+    let .Some(undelta) = decompress_delta(delta.view_of(), plain.view_of(), 2, 1_048_576) else { assert false }
+    assert undelta == next_plain
+
+    let big: Vec<u8> = Vec.with_capacity<u8>(40_000)
+    for i in 0..40_000u64 { big.push(((i * 31 + 7) & 0xff).to_u8()) }
+    let chunks = chunk_payload(big.view_of())
+    assert chunks.len() >= 1
+    let idx = ContentIndex.new()
+    let (_, rows1) = idx.place(big.view_of(), 1, 0)
+    let (_, rows2) = idx.place(big.view_of(), 2, 0)
+    assert rows1.len() >= 1 && rows2.len() == 0
+
+    let parts = split_spill(big.view_of(), 12_000)
+    assert parts.len() == 4
+    let joined = reassemble_spill(parts.view_of())
+    assert joined == big
+
+    let sw = SeenWindow.new(2)
+    assert sw.record(InputClass.Prompt, 1, "req-old")
+    assert sw.record(InputClass.Prompt, 3, "req-new")
+    assert !sw.record(InputClass.Prompt, 3, "req-new")
+    assert sw.record(InputClass.Harness, 3, "sys-harness")
+    assert sw.record(InputClass.Harness, 3, "sys-harness")
+    sw.prune(4)
+    assert !sw.contains("req-old")
+    assert sw.contains("req-new")
+    assert !sw.contains("sys-harness")
+
+    assert resolve_wire_provider("claude", "gpt-6.2-sol") == Provider.OpenAiResponses
+    assert resolve_wire_provider("codex", "claude-opus-4-6") == Provider.Anthropic
+    assert resolve_wire_provider("antigravity", "gemini-4-neon") == Provider.Gemini
+}
+
+test "property: clip_head_tail always preserves valid UTF-8 and bounded length" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(200)
+    let lim = random.pick(40)
+    let s: str = ""
+    for _ in 0..n {
+        let k = random.pick(4)
+        if k == 0 { s.push("a") }
+        else if k == 1 { s.push("é") }
+        else if k == 2 { s.push("中") }
+        else { s.push("🩸") }
+    }
+    let clipped = clip_head_tail(s, lim, seed)
+    if lim == 0 || s.len() <= lim * CHARS_PER_TOKEN {
+        assert clipped == s
+    } else {
+        assert clipped.contains("tokens omitted")
+        assert clipped.contains("seq=$seed")
+    }
+}
+
+test "property: spill split + reassemble is byte-exact for any size and limit" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let len = random.pick(4096)
+    let limit = random.pick(512) + 1
+    let data: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len { data.push(((i * 17 + random.pick(256)) & 0xff).to_u8()) }
+    let parts = split_spill(data.view_of(), limit)
+    for i in 0..parts.len() { assert parts[i].len() <= limit }
+    assert reassemble_spill(parts.view_of()) == data
+}

@@ -1,0 +1,948 @@
+namespace nanocode
+
+// Pure Sans-IO Agent Engine with True Minimum-Write-Set GateLog:
+// - Zero I/O, zero clocks, zero threads, zero unsafe.
+// - Turn start: 0 writes (TurnGate.Open -> Pending).
+// - Read-only / Idempotent tool rounds (below AtRiskPolicy): 0 writes.
+// - External tool rounds: 1 Effect gate (Pending -> Gated -> Executing) with deterministic 16-byte BLAKE3 recovery keys.
+// - At-risk threshold exceeded: 1 AtRisk gate.
+// - Compaction: 1 Compaction gate advancing head.root = seq + pruning SeenWindow.
+// - Turn finish: 1 Reply gate + TurnReport + cost attribution fold.
+// - Crash/alarm recovery: Reconciling via explicit recover_call or auto-Unknown (NEVER re-dispatching).
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Phase {
+    Idle,
+    AwaitingCompaction,
+    AwaitingModel,
+    AwaitingRetryWait,
+    AwaitingTools,
+    Yielded,
+}
+
+@derive(Eq, bind.Pack)
+pub struct Engine {
+    pub config: EngineConfig,
+    pub phase: Phase,
+    pub head: Head,
+    pub turn_gate: TurnGate,
+    pub at_risk: AtRiskPolicy,
+    pub seen_window_turns: u64,
+    pub seen_window: SeenWindow,
+    pub session_key: u64,
+    pub next_seq: u64,
+    pub next_op_id: u64,
+    pub next_agent_id: u64,
+    pub turn_id: u64,
+    pub step_count: u64,
+    pub retry_attempt: u64,
+    pub active_op_id: u64,
+    pub active_prompt_id: str,
+    pub summary: str,
+    pub messages: Vec<Message>,
+    pub seen_prompt_ids: Set<str>,
+    pub queue: Vec<QueuedPrompt>,
+    pub steers: Vec<QueuedPrompt>,
+    pub pending_tools: Vec<ToolCall>,
+    pub completed_tools: Map<str, Message>,
+    pub pending_compaction_cut: u64,
+    pub subagents: Vec<Subagent>,
+    pub total_usage: Usage,
+    pub turn_usage: Usage,
+    pub turn_tokens: u64,
+    pub turn_gates_written: u64,
+    pub total_gates_written: u64,
+    pub turn_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub last_reply: str,
+    pub last_report: Option<TurnReport>,
+    pub unresolved: Vec<UnresolvedCall>,
+    pub outbox: Vec<HostOp>,
+    pub recent_gates: Vec<GateRecord>,
+}
+
+pub fn Engine.new(move config: EngineConfig) -> Engine {
+    Engine {
+        config: normalize_config(move config),
+        phase: Phase.Idle,
+        head: Head.initial(),
+        turn_gate: TurnGate.Open,
+        at_risk: AtRiskPolicy.standard(),
+        seen_window_turns: DEFAULT_SEEN_WINDOW_TURNS,
+        seen_window: SeenWindow.new(DEFAULT_SEEN_WINDOW_TURNS),
+        session_key: session_key("nanocode"),
+        next_seq: 1,
+        next_op_id: 1,
+        next_agent_id: 1,
+        turn_id: 0,
+        step_count: 0,
+        retry_attempt: 0,
+        active_op_id: 0,
+        active_prompt_id: "",
+        summary: "",
+        messages: Vec.new<Message>(),
+        seen_prompt_ids: Set.new<str>(),
+        queue: Vec.new<QueuedPrompt>(),
+        steers: Vec.new<QueuedPrompt>(),
+        pending_tools: Vec.new<ToolCall>(),
+        completed_tools: Map.new<str, Message>(),
+        pending_compaction_cut: 0,
+        subagents: Vec.new<Subagent>(),
+        total_usage: Usage.zero(),
+        turn_usage: Usage.zero(),
+        turn_tokens: 0,
+        turn_gates_written: 0,
+        total_gates_written: 0,
+        turn_cost_usd: 0.0,
+        total_cost_usd: 0.0,
+        last_reply: "",
+        last_report: Option.None,
+        unresolved: Vec.new<UnresolvedCall>(),
+        outbox: Vec.new<HostOp>(),
+        recent_gates: Vec.new<GateRecord>(),
+    }
+}
+
+pub fn Engine.snapshot(e: Engine) -> buf<u8> {
+    pack_bytes(e)
+}
+
+pub fn Engine.restore(bytes: [u8]) -> Option<Engine> {
+    unpack_bytes<Engine>(bytes)
+}
+
+pub fn Engine.drain_ops(mut e: Engine) -> Vec<HostOp> {
+    let ops = std.mem.take(mut e.outbox)
+    ops
+}
+
+priv fn Engine.alloc_op(mut e: Engine) -> u64 {
+    let id = e.next_op_id
+    e.next_op_id += 1
+    id
+}
+
+priv fn Engine.tool_effect(e: Engine, tool_name: str) -> EffectClass {
+    for i in 0..e.config.tools.len() {
+        if e.config.tools[i].name == tool_name {
+            break e.config.tools[i].effect
+        }
+    } else {
+        EffectClass.External
+    }
+}
+
+priv fn Engine.transition_gate(mut e: Engine, to: TurnGate) {
+    if e.turn_gate.can_transition(to) {
+        e.turn_gate = to
+    }
+}
+
+priv fn Engine.emit_gate(mut e: Engine, kind: GateKind, key: str, payload: GatePayload) -> GateRecord {
+    let seq = e.head.next()
+    let next_head = e.head.after(kind, seq)
+    let payload_json = std.json.encode(payload)
+    let digest_hex = blake3_bytes_hex(std.bytes.of_str(payload_json).view_of())
+    let rec = GateRecord {
+        seq,
+        turn_id: e.turn_id,
+        epoch: next_head.epoch,
+        root: next_head.root,
+        kind,
+        key: key.clone(),
+        payload_json,
+        digest_hex,
+    }
+    e.head = next_head
+    e.next_seq = seq + 1
+    e.turn_gates_written += 1
+    e.total_gates_written += 1
+    e.recent_gates.push(rec.clone())
+    let op = make_op("persist")
+    op.op_id = e.alloc_op()
+    op.gate_seq = seq
+    op.cost_usd = e.total_cost_usd
+    op.records = [rec.clone()]
+    e.outbox.push(move op)
+    rec
+}
+
+priv fn Engine.emit_event(mut e: Engine, event_type: str, text: str) {
+    let op = make_op("emit")
+    op.event_type = event_type.clone()
+    op.text = text.clone()
+    op.usage = e.total_usage
+    op.cost_usd = e.total_cost_usd
+    op.gate_seq = e.head.last
+    e.outbox.push(move op)
+}
+
+priv fn Engine.set_alarm(mut e: Engine, now_ms: u64) {
+    if now_ms == 0 || e.config.watchdog_lease_ms == 0 { return }
+    let op = make_op("alarm")
+    op.alarm_ms = now_ms + e.config.watchdog_lease_ms
+    e.outbox.push(move op)
+}
+
+priv fn Engine.clear_alarm(mut e: Engine) {
+    let op = make_op("alarm")
+    op.clear_alarm = true
+    e.outbox.push(move op)
+}
+
+priv fn Engine.sync_seen_set(mut e: Engine) {
+    let fresh: Set<str> = Set.new<str>()
+    for i in 0..e.seen_window.entries.len() {
+        let _ = fresh.insert(e.seen_window.entries[i].id.clone())
+    }
+    e.seen_prompt_ids = move fresh
+}
+
+pub fn Engine.command(mut e: Engine, cmd: Command) {
+    if cmd.kind == "fence" {
+        if !check_fence(e.head, cmd.epoch) {
+            let pe = cmd.epoch
+            let ce = e.head.epoch
+            e.emit_event("fenced", "stale epoch $pe < $ce")
+            return
+        }
+        e.head.epoch = cmd.epoch
+        let ne = cmd.epoch
+        e.emit_event("fence.claimed", "$ne")
+        return
+    }
+    if cmd.epoch > 0 && !check_fence(e.head, cmd.epoch) {
+        let pe = cmd.epoch
+        let ce = e.head.epoch
+        e.emit_event("fenced", "stale epoch $pe < $ce")
+        return
+    }
+    if cmd.kind == "prompt" {
+        if !cmd.id.is_empty() && !e.seen_window.record(InputClass.Prompt, e.turn_id + 1, cmd.id) {
+            e.emit_event("prompt.deduped", cmd.id)
+            return
+        }
+        if !cmd.id.is_empty() { let _ = e.seen_prompt_ids.insert(cmd.id.clone()) }
+        if e.phase == Phase.Idle {
+            e.start_turn(cmd.id, cmd.text, cmd.now_ms)
+        } else {
+            e.queue.push(QueuedPrompt { id: cmd.id.clone(), text: cmd.text.clone() })
+            e.emit_event("prompt.queued", cmd.id)
+        }
+    } else if cmd.kind == "steer" {
+        if !cmd.id.is_empty() && !e.seen_window.record(InputClass.Steer, e.turn_id, cmd.id) {
+            e.emit_event("prompt.deduped", cmd.id)
+            return
+        }
+        if e.phase == Phase.Idle {
+            e.start_turn(cmd.id, cmd.text, cmd.now_ms)
+        } else {
+            e.steers.push(QueuedPrompt { id: cmd.id.clone(), text: cmd.text.clone() })
+            e.emit_event("prompt.steered", cmd.id)
+        }
+    } else if cmd.kind == "cancel" {
+        if cmd.id.is_empty() || cmd.id == e.active_prompt_id {
+            e.phase = Phase.Idle
+            e.turn_gate = TurnGate.Open
+            e.pending_tools.clear()
+            e.completed_tools = Map.new<str, Message>()
+            e.unresolved.clear()
+            e.clear_alarm()
+            e.emit_event("turn.cancelled", e.active_prompt_id.clone())
+            e.start_next_queued(cmd.now_ms)
+        } else {
+            let kept: Vec<QueuedPrompt> = Vec.new<QueuedPrompt>()
+            for i in 0..e.queue.len() {
+                if e.queue[i].id != cmd.id { kept.push(e.queue[i].clone()) }
+            }
+            e.queue = move kept
+            e.emit_event("prompt.cancelled", cmd.id)
+        }
+    } else if cmd.kind == "yield" {
+        if e.phase != Phase.Idle {
+            e.phase = Phase.Yielded
+            e.set_alarm(cmd.now_ms)
+            e.emit_event("turn.yielded", "")
+        }
+    } else if cmd.kind == "reconcile" {
+        if e.phase == Phase.AwaitingTools && !e.pending_tools.is_empty() {
+            e.turn_gate = TurnGate.Reconciling
+            e.emit_event("recovery.reconciling", "")
+        }
+    } else if cmd.kind == "recover" {
+        if cmd.text == "reconcile" && e.phase == Phase.AwaitingTools && !e.pending_tools.is_empty() {
+            e.turn_gate = TurnGate.Reconciling
+            e.emit_event("recovery.reconciling", "")
+        } else {
+            e.recover(cmd.now_ms)
+        }
+    } else if cmd.kind == "alarm" {
+        e.recover(cmd.now_ms)
+    } else if cmd.kind == "compact" {
+        let _ = e.dispatch_compaction(cmd.now_ms)
+    } else if cmd.kind == "spawn_subagent" {
+        let id = e.spawn_subagent(0, cmd.role, cmd.text)
+        e.emit_event("subagent.spawned", "$id")
+    } else if cmd.kind == "send_agent_message" {
+        e.deliver_subagent_message(cmd.agent_id, cmd.text)
+    } else if cmd.kind == "close_agent" {
+        e.close_subagent_tree(cmd.agent_id)
+    }
+}
+
+priv fn Engine.start_turn(mut e: Engine, prompt_id: str, text: str, now_ms: u64) {
+    e.turn_id += 1
+    e.step_count = 0
+    e.retry_attempt = 0
+    e.turn_tokens = 0
+    e.turn_gates_written = 0
+    e.turn_usage = Usage.zero()
+    e.turn_cost_usd = 0.0
+    e.active_prompt_id = prompt_id.clone()
+    e.unresolved.clear()
+    e.turn_gate = TurnGate.Open
+    e.transition_gate(TurnGate.Pending)
+    // True Minimum Write Set: Turn start does NOT emit persist!
+    let msg_seq = e.head.next()
+    e.messages.push(Message {
+        seq: msg_seq,
+        role: Role.User,
+        text: text.clone(),
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        tool_call_id: "",
+        tool_name: "",
+        is_error: false,
+        uncertain: false,
+    })
+    e.set_alarm(now_ms)
+    let tid = e.turn_id
+    e.emit_event("turn.started", "$tid")
+    e.advance(now_ms)
+}
+
+priv fn Engine.start_next_queued(mut e: Engine, now_ms: u64) {
+    if e.queue.is_empty() { return }
+    let first = e.queue[0].clone()
+    let rest: Vec<QueuedPrompt> = Vec.new<QueuedPrompt>()
+    for i in 1..e.queue.len() { rest.push(e.queue[i].clone()) }
+    e.queue = move rest
+    e.start_turn(first.id, first.text, now_ms)
+}
+
+priv fn Engine.apply_steers(mut e: Engine) {
+    if e.steers.is_empty() { return }
+    let steers = std.mem.take(mut e.steers)
+    for i in 0..steers.len() {
+        let s = steers[i]
+        e.messages.push(Message {
+            seq: e.head.next(),
+            role: Role.User,
+            text: s.text.clone(),
+            thinking: "",
+            thinking_signature: "",
+            redacted_thinking: Vec.new<str>(),
+            tool_calls: Vec.new<ToolCall>(),
+            tool_call_id: "",
+            tool_name: "",
+            is_error: false,
+            uncertain: false,
+        })
+    }
+}
+
+priv fn Engine.advance(mut e: Engine, now_ms: u64) {
+    e.apply_steers()
+    if e.step_count >= e.config.max_steps {
+        e.finish_turn("max_steps reached", now_ms)
+        return
+    }
+    if needs_compaction(e.config, e.messages.view_of(), e.summary) {
+        if e.dispatch_compaction(now_ms) { return }
+    }
+    e.dispatch_model(now_ms)
+}
+
+priv fn Engine.dispatch_compaction(mut e: Engine, now_ms: u64) -> bool {
+    let (cut, prompt) = plan_compaction(e.config, e.messages.view_of(), e.summary)
+    if cut == 0 { return false }
+    e.pending_compaction_cut = cut
+    e.phase = Phase.AwaitingCompaction
+    let req = build_compaction_request(e.config, prompt)
+    let op_id = e.alloc_op()
+    e.active_op_id = op_id
+    let op = make_op("http")
+    op.op_id = op_id
+    op.url = req.url
+    op.method = "POST"
+    op.headers = req.headers
+    op.body = req.body
+    op.stream = false
+    e.outbox.push(move op)
+    e.set_alarm(now_ms)
+    e.emit_event("compaction.started", "$cut")
+    true
+}
+
+priv fn Engine.dispatch_model(mut e: Engine, now_ms: u64) {
+    e.phase = Phase.AwaitingModel
+    let req = build_request(e.config, e.messages.view_of(), e.summary, e.config.stream)
+    let op_id = e.alloc_op()
+    e.active_op_id = op_id
+    // True Minimum Write Set: Model dispatch does NOT emit persist!
+    let op = make_op("http")
+    op.op_id = op_id
+    op.url = req.url
+    op.method = "POST"
+    op.headers = req.headers
+    op.body = req.body
+    op.stream = e.config.stream
+    e.outbox.push(move op)
+    e.set_alarm(now_ms)
+}
+
+pub fn Engine.complete(mut e: Engine, comp: Completion) {
+    if comp.kind == "http" {
+        if comp.op_id != e.active_op_id { return }
+        if e.phase == Phase.AwaitingCompaction {
+            e.handle_compaction_http(comp)
+        } else if e.phase == Phase.AwaitingModel {
+            e.handle_model_http(comp)
+        }
+    } else if comp.kind == "wait" {
+        if e.phase == Phase.AwaitingRetryWait && comp.op_id == e.active_op_id {
+            e.dispatch_model(comp.now_ms)
+        }
+    } else if comp.kind == "tool" {
+        if e.phase == Phase.AwaitingTools {
+            e.handle_tool_result(comp)
+        }
+    } else if comp.kind == "recover_call" {
+        if e.phase == Phase.AwaitingTools {
+            e.handle_recover_call(comp)
+        }
+    } else if comp.kind == "subagent" {
+        e.handle_subagent_completion_cost(comp.agent_id, comp.body, comp.is_error, comp.cost_usd)
+    }
+}
+
+priv fn Engine.handle_compaction_http(mut e: Engine, comp: Completion) {
+    if comp.status >= 200 && comp.status < 300 {
+        let parsed_opt: Option<ParsedReply> = try {
+            Option.Some(parse_response(e.config.provider, comp.body)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        if parsed_opt is .Some(parsed) {
+            let cut = e.pending_compaction_cut
+            if cut > 0 && cut < e.messages.len() {
+                let kept: Vec<Message> = Vec.new<Message>()
+                for i in cut..e.messages.len() { kept.push(e.messages[i].clone()) }
+                e.messages = move kept
+                e.summary = parsed.text
+                let c_usd = estimate_cost_usd(e.config.model, parsed.usage)
+                e.total_usage = Usage.add(e.total_usage, parsed.usage)
+                e.turn_usage = Usage.add(e.turn_usage, parsed.usage)
+                e.total_cost_usd += c_usd
+                e.turn_cost_usd += c_usd
+                // Prune seen_prompt_ids by seen_window_turns on compaction
+                e.seen_window.window_turns = e.seen_window_turns
+                e.seen_window.prune(e.turn_id)
+                e.sync_seen_set()
+                let gp = empty_gate_payload()
+                gp.text = e.summary.clone()
+                gp.cut_count = cut
+                gp.usage = parsed.usage
+                gp.cost_usd = c_usd
+                let _ = e.emit_gate(GateKind.Compaction, "$cut", gp)
+                e.emit_event("compaction.done", "$cut")
+            }
+        }
+    }
+    e.pending_compaction_cut = 0
+    e.dispatch_model(comp.now_ms)
+}
+
+priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
+    if comp.status < 200 || comp.status >= 300 || !comp.error.is_empty() {
+        match classify_http_retry(comp.status, e.retry_attempt, e.config.max_retries, comp.retry_after_ms) {
+            .Retry(delay_ms) => {
+                e.retry_attempt += 1
+                e.phase = Phase.AwaitingRetryWait
+                let op_id = e.alloc_op()
+                e.active_op_id = op_id
+                let op = make_op("wait")
+                op.op_id = op_id
+                op.delay_ms = delay_ms
+                e.outbox.push(move op)
+                let st = comp.status
+                e.emit_event("model.retrying", "status=$st delay_ms=$delay_ms")
+                return
+            },
+            .Fail => {
+                let st = comp.status
+                let bd = comp.body
+                let msg = if comp.error.is_empty() { "HTTP $st: $bd" } else { comp.error }
+                e.finish_turn(msg, comp.now_ms)
+                return
+            },
+        }
+    }
+    let parsed_opt: Option<ParsedReply> = try {
+        Option.Some(parse_response(e.config.provider, comp.body)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        e.finish_turn("malformed model response", comp.now_ms)
+        return
+    }
+    e.retry_attempt = 0
+    e.step_count += 1
+    let step_cost = estimate_cost_usd(e.config.model, parsed.usage)
+    e.total_usage = Usage.add(e.total_usage, parsed.usage)
+    e.turn_usage = Usage.add(e.turn_usage, parsed.usage)
+    e.turn_tokens += parsed.usage.total_tokens()
+    e.total_cost_usd += step_cost
+    e.turn_cost_usd += step_cost
+    e.messages.push(Message {
+        seq: e.head.next(),
+        role: Role.Assistant,
+        text: parsed.text.clone(),
+        thinking: parsed.thinking.clone(),
+        thinking_signature: parsed.thinking_signature.clone(),
+        redacted_thinking: parsed.redacted_thinking.clone(),
+        tool_calls: parsed.tool_calls.clone(),
+        tool_call_id: "",
+        tool_name: "",
+        is_error: false,
+        uncertain: false,
+    })
+
+    if parsed.tool_calls.is_empty() {
+        if !e.steers.is_empty() {
+            if e.at_risk.exceeded(e.turn_tokens, e.step_count) {
+                let gp = empty_gate_payload()
+                gp.text = parsed.text.clone()
+                gp.usage = e.turn_usage
+                gp.cost_usd = e.turn_cost_usd
+                let _ = e.emit_gate(GateKind.AtRisk, e.active_prompt_id.clone(), gp)
+                e.turn_tokens = 0
+            }
+            e.advance(comp.now_ms)
+        } else {
+            e.finish_turn(parsed.text, comp.now_ms)
+        }
+        return
+    }
+
+    // Collect executable tool calls, handling built-in subagent tools inline.
+    e.pending_tools = Vec.new<ToolCall>()
+    e.completed_tools = Map.new<str, Message>()
+    let has_external = false
+    for i in 0..parsed.tool_calls.len() {
+        let tc = parsed.tool_calls[i]
+        if e.try_handle_builtin_subagent_tool(tc) {
+            continue
+        }
+        if e.tool_effect(tc.name) == EffectClass.External {
+            has_external = true
+        }
+        e.pending_tools.push(tc.clone())
+    }
+    if e.pending_tools.is_empty() {
+        e.advance(comp.now_ms)
+        return
+    }
+
+    let risk_hit = e.at_risk.exceeded(e.turn_tokens, e.step_count)
+
+    // TRUE Minimum-Write-Set Gate Decision:
+    // - External effect -> 1 Effect gate (Pending -> Gated -> Executing)
+    // - No External effect, AtRisk exceeded -> 1 AtRisk gate (Pending -> Pending)
+    // - All None/Idempotent & below AtRisk -> 0 writes!
+    if has_external {
+        let gate_seq = e.head.next()
+        let unres: Vec<UnresolvedCall> = Vec.new<UnresolvedCall>()
+        for i in 0..e.pending_tools.len() {
+            let tc = e.pending_tools[i]
+            if e.tool_effect(tc.name) == EffectClass.External {
+                let khex = recovery_key_hex(
+                    e.session_key,
+                    e.head.epoch,
+                    e.turn_id,
+                    gate_seq,
+                    e.step_count,
+                    i,
+                )
+                unres.push(UnresolvedCall {
+                    seq: gate_seq,
+                    call_id: tc.id.clone(),
+                    block: i,
+                    tool_name: tc.name.clone(),
+                    input_json: tc.input_json.clone(),
+                    key_hex: khex,
+                })
+            }
+        }
+        let gp = empty_gate_payload()
+        gp.text = parsed.text.clone()
+        gp.tool_calls = e.pending_tools.clone()
+        gp.unresolved = unres.clone()
+        gp.usage = e.turn_usage
+        gp.cost_usd = e.turn_cost_usd
+        e.transition_gate(TurnGate.Gated)
+        let _ = e.emit_gate(GateKind.Effect, e.active_prompt_id.clone(), gp)
+        e.unresolved = move unres
+        e.turn_tokens = 0
+        e.transition_gate(TurnGate.Executing)
+    } else if risk_hit {
+        let gp = empty_gate_payload()
+        gp.text = parsed.text.clone()
+        gp.tool_calls = e.pending_tools.clone()
+        gp.usage = e.turn_usage
+        gp.cost_usd = e.turn_cost_usd
+        let _ = e.emit_gate(GateKind.AtRisk, e.active_prompt_id.clone(), gp)
+        e.turn_tokens = 0
+    }
+
+    e.phase = Phase.AwaitingTools
+    for i in 0..e.pending_tools.len() {
+        let tc = e.pending_tools[i]
+        let op = make_op("tool")
+        op.op_id = e.alloc_op()
+        op.call_id = tc.id.clone()
+        op.tool_name = tc.name.clone()
+        op.tool_input = tc.input_json.clone()
+        op.is_code_mode = e.config.code_mode && (tc.name == "exec" || tc.name == "wait")
+        e.outbox.push(move op)
+    }
+    e.set_alarm(comp.now_ms)
+}
+
+priv fn Engine.remove_unresolved(mut e: Engine, call_id: str) {
+    if e.unresolved.is_empty() { return }
+    let kept: Vec<UnresolvedCall> = Vec.new<UnresolvedCall>()
+    for i in 0..e.unresolved.len() {
+        if e.unresolved[i].call_id != call_id {
+            kept.push(e.unresolved[i].clone())
+        }
+    }
+    e.unresolved = move kept
+}
+
+priv fn Engine.handle_tool_result(mut e: Engine, comp: Completion) {
+    if e.completed_tools.contains(comp.call_id) { return }
+    let tool_name_opt: Option<str> = for i in 0..e.pending_tools.len() {
+        if e.pending_tools[i].id == comp.call_id {
+            break Option.Some(e.pending_tools[i].name.clone())
+        }
+    } else {
+        Option.None
+    }
+    let .Some(tool_name) = tool_name_opt else { return }
+    let msg = Message {
+        seq: e.head.next(),
+        role: Role.Tool,
+        text: comp.body.clone(),
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        tool_call_id: comp.call_id.clone(),
+        tool_name: tool_name.clone(),
+        is_error: comp.is_error,
+        uncertain: false,
+    }
+    e.completed_tools.insert(comp.call_id.clone(), move msg)
+    e.remove_unresolved(comp.call_id)
+    // True Minimum Write Set: ToolResult does NOT emit persist!
+    if e.completed_tools.len() == e.pending_tools.len() {
+        e.finish_tool_batch(comp.now_ms)
+    }
+}
+
+priv fn Engine.handle_recover_call(mut e: Engine, comp: Completion) {
+    if e.completed_tools.contains(comp.call_id) { return }
+    let tool_name_opt: Option<str> = for i in 0..e.pending_tools.len() {
+        if e.pending_tools[i].id == comp.call_id {
+            break Option.Some(e.pending_tools[i].name.clone())
+        }
+    } else {
+        Option.None
+    }
+    let .Some(tool_name) = tool_name_opt else { return }
+    e.turn_gate = TurnGate.Reconciling
+    let outcome = parse_recovery_outcome(comp.recovery)
+    let (body_text, is_err, is_uncertain) = match outcome {
+        .Recovered => (comp.body.clone(), comp.is_error, false),
+        .NotDispatched => (
+            if comp.body.is_empty() { "Tool call was not dispatched before host crash." } else { comp.body.clone() },
+            true,
+            false,
+        ),
+        .Unknown => (UNKNOWN_OUTCOME, true, true),
+    }
+    let msg = Message {
+        seq: e.head.next(),
+        role: Role.Tool,
+        text: body_text,
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        tool_call_id: comp.call_id.clone(),
+        tool_name,
+        is_error: is_err,
+        uncertain: is_uncertain,
+    }
+    e.completed_tools.insert(comp.call_id.clone(), move msg)
+    e.remove_unresolved(comp.call_id)
+    if e.completed_tools.len() == e.pending_tools.len() {
+        let settled_ids: Vec<str> = Vec.new<str>()
+        for i in 0..e.pending_tools.len() {
+            settled_ids.push(e.pending_tools[i].id.clone())
+        }
+        let gp = empty_gate_payload()
+        gp.settled_call_ids = move settled_ids
+        gp.recovery = comp.recovery.clone()
+        let _ = e.emit_gate(GateKind.AtRisk, e.active_prompt_id.clone(), gp)
+        e.finish_tool_batch(comp.now_ms)
+    }
+}
+
+priv fn Engine.finish_tool_batch(mut e: Engine, now_ms: u64) {
+    for i in 0..e.pending_tools.len() {
+        let cid = e.pending_tools[i].id
+        if e.completed_tools.lookup(cid) is .Some(m) {
+            e.messages.push(move m)
+        }
+    }
+    e.pending_tools.clear()
+    e.completed_tools = Map.new<str, Message>()
+    e.unresolved.clear()
+    if e.turn_gate == TurnGate.Executing || e.turn_gate == TurnGate.Reconciling {
+        e.transition_gate(TurnGate.Pending)
+    }
+    e.advance(now_ms)
+}
+
+/// Crash / alarm recovery:
+/// - Transitions open gated External calls through TurnGate.Reconciling.
+/// - Auto-settles any open in-flight tools as RecoveryOutcome.Unknown with UNKNOWN_OUTCOME (NEVER re-dispatching!).
+/// - Resumes any interrupted model, retry, compaction, or yielded phase cleanly.
+pub fn Engine.recover(mut e: Engine, now_ms: u64) {
+    if e.phase == Phase.AwaitingTools && !e.pending_tools.is_empty() {
+        e.turn_gate = TurnGate.Reconciling
+        let settled_ids: Vec<str> = Vec.new<str>()
+        for i in 0..e.pending_tools.len() {
+            let tc = e.pending_tools[i]
+            settled_ids.push(tc.id.clone())
+            if e.completed_tools.lookup(tc.id) is .Some(m) {
+                e.messages.push(move m)
+            } else {
+                e.messages.push(Message {
+                    seq: e.head.next(),
+                    role: Role.Tool,
+                    text: UNKNOWN_OUTCOME,
+                    thinking: "",
+                    thinking_signature: "",
+                    redacted_thinking: Vec.new<str>(),
+                    tool_calls: Vec.new<ToolCall>(),
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                    is_error: true,
+                    uncertain: true,
+                })
+            }
+        }
+        let had_gated = !e.unresolved.is_empty()
+        e.pending_tools.clear()
+        e.completed_tools = Map.new<str, Message>()
+        e.unresolved.clear()
+        if had_gated {
+            let gp = empty_gate_payload()
+            gp.settled_call_ids = move settled_ids
+            gp.recovery = "unknown"
+            let _ = e.emit_gate(GateKind.AtRisk, e.active_prompt_id.clone(), gp)
+        }
+        e.transition_gate(TurnGate.Pending)
+        e.emit_event("recovery.uncertain_tools", "")
+        e.advance(now_ms)
+    } else if e.phase == Phase.AwaitingModel || e.phase == Phase.AwaitingRetryWait || e.phase == Phase.Yielded || e.phase == Phase.AwaitingCompaction {
+        e.emit_event("recovery.resumed", "")
+        e.advance(now_ms)
+    }
+}
+
+priv fn Engine.finish_turn(mut e: Engine, reply: str, now_ms: u64) {
+    let final_reply = if e.config.provider == Provider.Anthropic {
+        trim_trailing_whitespace(reply)
+    } else {
+        reply.clone()
+    }
+    e.phase = Phase.Idle
+    e.last_reply = final_reply.clone()
+    e.transition_gate(TurnGate.Replied)
+    let gp = empty_gate_payload()
+    gp.text = final_reply.clone()
+    gp.usage = e.turn_usage
+    gp.cost_usd = e.turn_cost_usd
+    let rec = e.emit_gate(GateKind.Reply, e.active_prompt_id.clone(), gp)
+    e.transition_gate(TurnGate.Closed)
+    e.turn_gate = TurnGate.Open
+    e.last_report = Option.Some(TurnReport {
+        request_id: e.active_prompt_id.clone(),
+        turn_id: e.turn_id,
+        model: e.config.model.clone(),
+        reply: final_reply.clone(),
+        usage: e.turn_usage,
+        cost_usd: e.turn_cost_usd,
+        gate_seq: rec.seq,
+        gates_written: e.turn_gates_written,
+    })
+    e.evict_finished_subagents()
+    e.clear_alarm()
+    let op = make_op("done")
+    op.text = final_reply
+    op.usage = e.total_usage
+    op.cost_usd = e.total_cost_usd
+    op.gate_seq = rec.seq
+    e.outbox.push(move op)
+    e.start_next_queued(now_ms)
+}
+
+// --- Subagent task tree ---
+
+pub fn Engine.spawn_subagent(mut e: Engine, parent_id: u64, role: str, task: str) -> u64 {
+    let id = e.next_agent_id
+    e.next_agent_id += 1
+    e.subagents.push(Subagent {
+        id,
+        parent_id,
+        role: role.clone(),
+        task: task.clone(),
+        status: SubagentStatus.Running,
+        output: "",
+        inbox: Vec.new<str>(),
+        delivered: false,
+        cost_usd: 0.0,
+    })
+    let op = make_op("spawn_subagent")
+    op.op_id = e.alloc_op()
+    op.agent_id = id
+    op.tool_name = role.clone()
+    op.text = task.clone()
+    e.outbox.push(move op)
+    id
+}
+
+pub fn Engine.deliver_subagent_message(mut e: Engine, agent_id: u64, message: str) {
+    for i in 0..e.subagents.len() {
+        if e.subagents[i].id == agent_id && e.subagents[i].status != SubagentStatus.Closed {
+            e.subagents[i].inbox.push(message.clone())
+            let op = make_op("subagent_message")
+            op.agent_id = agent_id
+            op.text = message.clone()
+            e.outbox.push(move op)
+            return
+        }
+    }
+}
+
+/// Releases output & inbox buffers of closed or delivered terminal subagents so
+/// finished children retain near-zero WASM heap inside 128 MB Durable Objects.
+pub fn Engine.evict_finished_subagents(mut e: Engine) {
+    for i in 0..e.subagents.len() {
+        let st = e.subagents[i].status
+        if st == SubagentStatus.Closed || (e.subagents[i].delivered && (st == SubagentStatus.Completed || st == SubagentStatus.Failed)) {
+            e.subagents[i].output = ""
+            e.subagents[i].inbox.clear()
+        }
+    }
+}
+
+pub fn Engine.handle_subagent_completion(mut e: Engine, agent_id: u64, output: str, is_error: bool) {
+    e.handle_subagent_completion_cost(agent_id, output, is_error, 0.0)
+}
+
+pub fn Engine.handle_subagent_completion_cost(
+    mut e: Engine,
+    agent_id: u64,
+    output: str,
+    is_error: bool,
+    cost_usd: f64,
+) {
+    for i in 0..e.subagents.len() {
+        if e.subagents[i].id == agent_id && e.subagents[i].status == SubagentStatus.Running {
+            e.subagents[i].status = if is_error { SubagentStatus.Failed } else { SubagentStatus.Completed }
+            e.subagents[i].output = output.clone()
+            e.subagents[i].cost_usd += cost_usd
+            e.total_cost_usd += cost_usd
+            e.turn_cost_usd += cost_usd
+            e.emit_event("subagent.completed", "$agent_id")
+            return
+        }
+    }
+}
+
+pub fn Engine.close_subagent_tree(mut e: Engine, root_id: u64) {
+    let to_close: Vec<u64> = [root_id]
+    let closed_set: Set<u64> = Set.new<u64>()
+    let idx: u64 = 0
+    while idx < to_close.len() {
+        let cur = to_close[idx]
+        idx += 1
+        if !closed_set.insert(cur) { continue }
+        for i in 0..e.subagents.len() {
+            if e.subagents[i].parent_id == cur {
+                to_close.push(e.subagents[i].id)
+            }
+        }
+    }
+    for i in 0..e.subagents.len() {
+        let sid = e.subagents[i].id
+        if closed_set.contains(sid) && e.subagents[i].status != SubagentStatus.Closed {
+            e.subagents[i].status = SubagentStatus.Closed
+            let op = make_op("close_subagent")
+            op.agent_id = sid
+            e.outbox.push(move op)
+        }
+    }
+}
+
+priv fn Engine.try_handle_builtin_subagent_tool(mut e: Engine, tc: ToolCall) -> bool {
+    if tc.name != "spawn_agent" && tc.name != "list_agents" && tc.name != "close_agent" {
+        return false
+    }
+    let result_json: str = if tc.name == "spawn_agent" {
+        let bytes = std.bytes.of_str(tc.input_json)
+        let role = try { std.json.Cursor.new(bytes.view_of()).str_or("role", "worker")? } catch { std.json.Bad { .. } => "worker" }
+        let task = try { std.json.Cursor.new(bytes.view_of()).str_or("task", "subtask")? } catch { std.json.Bad { .. } => "subtask" }
+        let id = e.spawn_subagent(0, role, task)
+        "{\"agent_id\":$id,\"status\":\"running\"}"
+    } else if tc.name == "list_agents" {
+        std.json.encode(e.subagents)
+    } else {
+        let bytes = std.bytes.of_str(tc.input_json)
+        let aid = try { std.json.Cursor.new(bytes.view_of()).u64_or("agent_id", 0)? } catch { std.json.Bad { .. } => 0 }
+        e.close_subagent_tree(aid)
+        "{\"closed\":$aid}"
+    }
+    e.messages.push(Message {
+        seq: e.head.next(),
+        role: Role.Tool,
+        text: result_json,
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+        is_error: false,
+        uncertain: false,
+    })
+    true
+}

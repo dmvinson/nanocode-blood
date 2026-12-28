@@ -1,0 +1,980 @@
+namespace nanocode
+
+// Pure wire codecs, incremental SSE parsers, provider resolution, and retry classification for:
+// - Anthropic Messages (/v1/messages) with thinking + thinking_signature + redacted_thinking round-trip
+// - OpenAI Responses (/v1/responses - Codex harness)
+// - OpenAI Chat Completions (/v1/chat/completions)
+// - Gemini generateContent (/models/{model}:generateContent)
+
+pub struct WireRequest {
+    pub url: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Trims trailing ASCII whitespace (space, tab, CR, LF) as required by Anthropic on final assistant text.
+pub fn trim_trailing_whitespace(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn is_responses_model(m: str) -> bool {
+    m.starts_with("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("codex")
+        || m.contains("-codex")
+}
+
+priv fn is_anthropic_model(m: str) -> bool {
+    m.starts_with("claude")
+        || m.starts_with("opus")
+        || m.starts_with("sonnet")
+        || m.starts_with("haiku")
+        || m.starts_with("fable")
+        || m.starts_with("mythos")
+}
+
+/// Resolves wire protocol from provider string and model name (matching nanocode-ts Contracts.ts).
+pub fn resolve_wire_provider(provider: str, model: str) -> Provider {
+    let p = ascii_lower(provider.trim())
+    let m = ascii_lower(model.trim())
+    if p == "antigravity" {
+        return Provider.Gemini
+    }
+    if p == "claude" {
+        return if is_responses_model(m) { Provider.OpenAiResponses } else { Provider.Anthropic }
+    }
+    if p == "codex" {
+        return if is_anthropic_model(m) { Provider.Anthropic } else { Provider.OpenAiResponses }
+    }
+    if p == "anthropic" || p == "anthropic-messages" {
+        return Provider.Anthropic
+    }
+    if p == "openai-responses" || p == "responses" || p == "openai_responses" {
+        return Provider.OpenAiResponses
+    }
+    if p == "openai-chat"
+        || p == "openai-chat-completions"
+        || p == "openai_chat"
+        || p == "chat"
+        || p == "openrouter"
+        || p == "xai"
+        || p == "deepseek"
+        || p == "groq"
+        || p == "together"
+        || p == "fireworks"
+        || p == "mistral"
+        || p == "ollama"
+        || p == "vllm"
+        || p == "compat"
+    {
+        return Provider.OpenAiChat
+    }
+    if p == "gemini" || p == "google" || p == "google-gemini" || p == "vertex" {
+        return Provider.Gemini
+    }
+    if p == "openai" {
+        if is_responses_model(m) {
+            return Provider.OpenAiResponses
+        }
+        return Provider.OpenAiChat
+    }
+    // Auto / empty provider: infer from model identifier
+    if m.contains("/") {
+        return Provider.OpenAiChat
+    }
+    if m.starts_with("claude") || m.contains("claude") {
+        return Provider.Anthropic
+    }
+    if m.starts_with("gemini") || m.contains("gemini") {
+        return Provider.Gemini
+    }
+    if is_responses_model(m) {
+        return Provider.OpenAiResponses
+    }
+    if m.starts_with("gpt-") {
+        return Provider.OpenAiChat
+    }
+    Provider.Anthropic
+}
+
+priv fn strip_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn effective_system(cfg: EngineConfig, summary: str) -> str {
+    if summary.is_empty() {
+        cfg.system_prompt.clone()
+    } else {
+        let sp = cfg.system_prompt
+        "$sp\n\n<conversation_summary>\n$summary\n</conversation_summary>"
+    }
+}
+
+pub fn build_request(
+    cfg: EngineConfig,
+    msgs: [Message],
+    summary: str,
+    stream: bool,
+) -> WireRequest {
+    let base = strip_slash(cfg.base_url)
+    match cfg.provider {
+        .Anthropic => build_anthropic_request(base, cfg, msgs, summary, stream),
+        .OpenAiResponses => build_responses_request(base, cfg, msgs, summary, stream),
+        .OpenAiChat => build_chat_request(base, cfg, msgs, summary, stream),
+        .Gemini => build_gemini_request(base, cfg, msgs, summary, stream),
+    }
+}
+
+pub fn build_compaction_request(cfg: EngineConfig, prompt: str) -> WireRequest {
+    let one: Vec<Message> = [Message {
+        seq: 0,
+        role: Role.User,
+        text: prompt.clone(),
+        thinking: "",
+        thinking_signature: "",
+        redacted_thinking: Vec.new<str>(),
+        tool_calls: Vec.new<ToolCall>(),
+        tool_call_id: "",
+        tool_name: "",
+        is_error: false,
+        uncertain: false,
+    }]
+    let c = EngineConfig {
+        provider: cfg.provider,
+        model: cfg.model.clone(),
+        base_url: cfg.base_url.clone(),
+        system_prompt: "You compact conversation history into a dense factual summary.",
+        tools: Vec.new<ToolDef>(),
+        max_tokens: 2048,
+        max_steps: 1,
+        max_retries: cfg.max_retries,
+        context_window_tokens: cfg.context_window_tokens,
+        compact_at_percent: 0,
+        compact_to_percent: 0,
+        tool_output_token_limit: 0,
+        user_message_token_limit: 0,
+        prompt_caching: false,
+        stream: false,
+        code_mode: false,
+        watchdog_lease_ms: cfg.watchdog_lease_ms,
+    }
+    build_request(c, one.view_of(), "", false)
+}
+
+priv fn build_anthropic_request(
+    base: str,
+    cfg: EngineConfig,
+    msgs: [Message],
+    summary: str,
+    stream: bool,
+) -> WireRequest {
+    let url = if base.ends_with("/v1") { "$base/messages" } else { "$base/v1/messages" }
+    let headers: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "anthropic-version", value: "2023-06-01" },
+    ]
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"model\":")
+    out.push_str(json_str(cfg.model))
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(cfg.max_tokens)
+    if stream { out.push_str(",\"stream\":true") }
+    let sys = effective_system(cfg, summary)
+    if !sys.is_empty() {
+        out.push_str(",\"system\":[{\"type\":\"text\",\"text\":")
+        out.push_str(json_str(sys))
+        if cfg.prompt_caching { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+        out.push_str("}]")
+    }
+    if cfg.tools.len() > 0 {
+        out.push_str(",\"tools\":[")
+        for i in 0..cfg.tools.len() {
+            if i > 0 { out.push_byte(44u8) }
+            let t = cfg.tools[i]
+            out.push_str("{\"name\":")
+            out.push_str(json_str(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(json_str(t.description))
+            out.push_str(",\"input_schema\":")
+            let schema = if t.input_schema_json.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { t.input_schema_json }
+            out.push_str(schema)
+            if cfg.prompt_caching && i + 1 == cfg.tools.len() {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"messages\":[")
+    let emitted: u64 = 0
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == Role.System { continue }
+        if emitted > 0 { out.push_byte(44u8) }
+        emitted += 1
+        let is_final = i + 1 == msgs.len()
+        match m.role {
+            .User => {
+                let txt = clip_head_tail(m.text, cfg.user_message_token_limit, m.seq)
+                out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+                out.push_str(json_str(txt))
+                if cfg.prompt_caching && is_final {
+                    out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+                }
+                out.push_str("}]}")
+            },
+            .Assistant => {
+                out.push_str("{\"role\":\"assistant\",\"content\":[")
+                let bcount: u64 = 0
+                if !m.thinking.is_empty() && !m.thinking_signature.is_empty() {
+                    out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                    out.push_str(json_str(m.thinking))
+                    out.push_str(",\"signature\":")
+                    out.push_str(json_str(m.thinking_signature))
+                    out.push_byte(125u8)
+                    bcount += 1
+                }
+                for rj in 0..m.redacted_thinking.len() {
+                    if bcount > 0 { out.push_byte(44u8) }
+                    out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+                    out.push_str(json_str(m.redacted_thinking[rj]))
+                    out.push_byte(125u8)
+                    bcount += 1
+                }
+                let text_val = if is_final { trim_trailing_whitespace(m.text) } else { m.text.clone() }
+                if !text_val.is_empty() {
+                    if bcount > 0 { out.push_byte(44u8) }
+                    out.push_str("{\"type\":\"text\",\"text\":")
+                    out.push_str(json_str(text_val))
+                    out.push_byte(125u8)
+                    bcount += 1
+                }
+                for j in 0..m.tool_calls.len() {
+                    if bcount > 0 { out.push_byte(44u8) }
+                    let tc = m.tool_calls[j]
+                    out.push_str("{\"type\":\"tool_use\",\"id\":")
+                    out.push_str(json_str(tc.id))
+                    out.push_str(",\"name\":")
+                    out.push_str(json_str(tc.name))
+                    out.push_str(",\"input\":")
+                    let inp = if tc.input_json.is_empty() { "{}" } else { tc.input_json }
+                    out.push_str(inp)
+                    out.push_byte(125u8)
+                    bcount += 1
+                }
+                if bcount == 0 { out.push_str("{\"type\":\"text\",\"text\":\"\"}") }
+                out.push_str("]}")
+            },
+            .Tool => {
+                let txt = clip_head_tail(m.text, cfg.tool_output_token_limit, m.seq)
+                out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                out.push_str(json_str(m.tool_call_id))
+                out.push_str(",\"content\":")
+                out.push_str(json_str(txt))
+                if m.is_error { out.push_str(",\"is_error\":true") }
+                out.push_str("}]}")
+            },
+            .System => {},
+        }
+    }
+    out.push_str("]}")
+    let body = out.to_str() ?? "{}"
+    WireRequest { url, headers, body }
+}
+
+priv fn build_responses_request(
+    base: str,
+    cfg: EngineConfig,
+    msgs: [Message],
+    summary: str,
+    stream: bool,
+) -> WireRequest {
+    let url = "$base/responses"
+    let headers: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"model\":")
+    out.push_str(json_str(cfg.model))
+    let sys = effective_system(cfg, summary)
+    if !sys.is_empty() {
+        out.push_str(",\"instructions\":")
+        out.push_str(json_str(sys))
+    }
+    if stream { out.push_str(",\"stream\":true") }
+    if cfg.tools.len() > 0 {
+        out.push_str(",\"tools\":[")
+        for i in 0..cfg.tools.len() {
+            if i > 0 { out.push_byte(44u8) }
+            let t = cfg.tools[i]
+            out.push_str("{\"type\":\"function\",\"name\":")
+            out.push_str(json_str(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(json_str(t.description))
+            out.push_str(",\"parameters\":")
+            let schema = if t.input_schema_json.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { t.input_schema_json }
+            out.push_str(schema)
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"input\":[")
+    let emitted: u64 = 0
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        match m.role {
+            .User => {
+                if emitted > 0 { out.push_byte(44u8) }
+                emitted += 1
+                let txt = clip_head_tail(m.text, cfg.user_message_token_limit, m.seq)
+                out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":")
+                out.push_str(json_str(txt))
+                out.push_byte(125u8)
+            },
+            .Assistant => {
+                if !m.text.is_empty() {
+                    if emitted > 0 { out.push_byte(44u8) }
+                    emitted += 1
+                    out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":")
+                    out.push_str(json_str(m.text))
+                    out.push_byte(125u8)
+                }
+                for j in 0..m.tool_calls.len() {
+                    if emitted > 0 { out.push_byte(44u8) }
+                    emitted += 1
+                    let tc = m.tool_calls[j]
+                    out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                    out.push_str(json_str(tc.id))
+                    out.push_str(",\"name\":")
+                    out.push_str(json_str(tc.name))
+                    out.push_str(",\"arguments\":")
+                    out.push_str(json_str(if tc.input_json.is_empty() { "{}" } else { tc.input_json }))
+                    out.push_byte(125u8)
+                }
+            },
+            .Tool => {
+                if emitted > 0 { out.push_byte(44u8) }
+                emitted += 1
+                let txt = clip_head_tail(m.text, cfg.tool_output_token_limit, m.seq)
+                out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                out.push_str(json_str(m.tool_call_id))
+                out.push_str(",\"output\":")
+                out.push_str(json_str(txt))
+                out.push_byte(125u8)
+            },
+            .System => {},
+        }
+    }
+    out.push_str("]}")
+    let body = out.to_str() ?? "{}"
+    WireRequest { url, headers, body }
+}
+
+priv fn build_chat_request(
+    base: str,
+    cfg: EngineConfig,
+    msgs: [Message],
+    summary: str,
+    stream: bool,
+) -> WireRequest {
+    let url = "$base/chat/completions"
+    let headers: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"model\":")
+    out.push_str(json_str(cfg.model))
+    if stream { out.push_str(",\"stream\":true") }
+    if cfg.tools.len() > 0 {
+        out.push_str(",\"tools\":[")
+        for i in 0..cfg.tools.len() {
+            if i > 0 { out.push_byte(44u8) }
+            let t = cfg.tools[i]
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push_str(json_str(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(json_str(t.description))
+            out.push_str(",\"parameters\":")
+            let schema = if t.input_schema_json.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { t.input_schema_json }
+            out.push_str(schema)
+            out.push_str("}}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str(",\"messages\":[")
+    let emitted: u64 = 0
+    let sys = effective_system(cfg, summary)
+    if !sys.is_empty() {
+        out.push_str("{\"role\":\"system\",\"content\":")
+        out.push_str(json_str(sys))
+        out.push_byte(125u8)
+        emitted += 1
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == Role.System { continue }
+        if emitted > 0 { out.push_byte(44u8) }
+        emitted += 1
+        match m.role {
+            .User => {
+                let txt = clip_head_tail(m.text, cfg.user_message_token_limit, m.seq)
+                out.push_str("{\"role\":\"user\",\"content\":")
+                out.push_str(json_str(txt))
+                out.push_byte(125u8)
+            },
+            .Assistant => {
+                out.push_str("{\"role\":\"assistant\",\"content\":")
+                if m.text.is_empty() && m.tool_calls.len() > 0 {
+                    out.push_str("null")
+                } else {
+                    out.push_str(json_str(m.text))
+                }
+                if m.tool_calls.len() > 0 {
+                    out.push_str(",\"tool_calls\":[")
+                    for j in 0..m.tool_calls.len() {
+                        if j > 0 { out.push_byte(44u8) }
+                        let tc = m.tool_calls[j]
+                        out.push_str("{\"id\":")
+                        out.push_str(json_str(tc.id))
+                        out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                        out.push_str(json_str(tc.name))
+                        out.push_str(",\"arguments\":")
+                        out.push_str(json_str(if tc.input_json.is_empty() { "{}" } else { tc.input_json }))
+                        out.push_str("}}")
+                    }
+                    out.push_byte(93u8)
+                }
+                out.push_byte(125u8)
+            },
+            .Tool => {
+                let txt = clip_head_tail(m.text, cfg.tool_output_token_limit, m.seq)
+                out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+                out.push_str(json_str(m.tool_call_id))
+                out.push_str(",\"content\":")
+                out.push_str(json_str(txt))
+                out.push_byte(125u8)
+            },
+            .System => {},
+        }
+    }
+    out.push_str("]}")
+    let body = out.to_str() ?? "{}"
+    WireRequest { url, headers, body }
+}
+
+priv fn build_gemini_request(
+    base: str,
+    cfg: EngineConfig,
+    msgs: [Message],
+    summary: str,
+    stream: bool,
+) -> WireRequest {
+    let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" }
+    let model_name = cfg.model
+    let url = "$base/models/$model_name:$action"
+    let headers: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{")
+    let sys = effective_system(cfg, summary)
+    if !sys.is_empty() {
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        out.push_str(json_str(sys))
+        out.push_str("}]},")
+    }
+    if cfg.tools.len() > 0 {
+        out.push_str("\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..cfg.tools.len() {
+            if i > 0 { out.push_byte(44u8) }
+            let t = cfg.tools[i]
+            out.push_str("{\"name\":")
+            out.push_str(json_str(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(json_str(t.description))
+            out.push_str(",\"parameters\":")
+            let schema = if t.input_schema_json.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { t.input_schema_json }
+            out.push_str(schema)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}],")
+    }
+    out.push_str("\"contents\":[")
+    let emitted: u64 = 0
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == Role.System { continue }
+        if emitted > 0 { out.push_byte(44u8) }
+        emitted += 1
+        match m.role {
+            .User => {
+                out.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+                out.push_str(json_str(clip_head_tail(m.text, cfg.user_message_token_limit, m.seq)))
+                out.push_str("}]}")
+            },
+            .Assistant => {
+                out.push_str("{\"role\":\"model\",\"parts\":[")
+                let pc: u64 = 0
+                if !m.text.is_empty() {
+                    out.push_str("{\"text\":")
+                    out.push_str(json_str(m.text))
+                    out.push_byte(125u8)
+                    pc += 1
+                }
+                for j in 0..m.tool_calls.len() {
+                    if pc > 0 { out.push_byte(44u8) }
+                    let tc = m.tool_calls[j]
+                    out.push_str("{\"functionCall\":{\"name\":")
+                    out.push_str(json_str(tc.name))
+                    out.push_str(",\"args\":")
+                    out.push_str(if tc.input_json.is_empty() { "{}" } else { tc.input_json })
+                    out.push_str("}}")
+                    pc += 1
+                }
+                if pc == 0 { out.push_str("{\"text\":\"\"}") }
+                out.push_str("]}")
+            },
+            .Tool => {
+                out.push_str("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":")
+                out.push_str(json_str(m.tool_name))
+                out.push_str(",\"response\":{\"result\":")
+                out.push_str(json_str(clip_head_tail(m.text, cfg.tool_output_token_limit, m.seq)))
+                out.push_str("}}}]}")
+            },
+            .System => {},
+        }
+    }
+    out.push_str("]}")
+    let body = out.to_str() ?? "{}"
+    WireRequest { url, headers, body }
+}
+
+// --- Response & SSE stream parsing (zero-copy std.json.Cursor) ---
+
+pub fn parse_response(provider: Provider, body: str) -> ParsedReply fails { std.json.Bad } {
+    let trimmed = body.trim()
+    if is_sse_payload(trimmed) {
+        return parse_sse_response(provider, trimmed)
+    }
+    match provider {
+        .Anthropic => parse_anthropic_json(trimmed)?,
+        .OpenAiResponses => parse_responses_json(trimmed)?,
+        .OpenAiChat => parse_chat_json(trimmed)?,
+        .Gemini => parse_gemini_json(trimmed)?,
+    }
+}
+
+priv fn is_sse_payload(s: str) -> bool {
+    s.starts_with("event:") || s.starts_with("data:")
+}
+
+priv fn raw_cursor_str(c: std.json.Cursor) -> str {
+    let raw_opt: Option<[u8]> = try { Option.Some(c.raw()?) } catch { std.json.Bad { .. } => Option.None }
+    match raw_opt {
+        .Some(b) => std.text.from_utf8_slice(b) ?? "{}",
+        .None => "{}",
+    }
+}
+
+priv fn parse_anthropic_json(body: str) -> ParsedReply fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let r = ParsedReply.empty()
+    r.stop_reason = root.str_or("stop_reason", "")?
+    if root.opt_field("usage")? is .Some(u) {
+        r.usage = Usage {
+            input_tokens: u.u64_or("input_tokens", 0)?,
+            output_tokens: u.u64_or("output_tokens", 0)?,
+            cache_read_tokens: u.u64_or("cache_read_input_tokens", 0)?,
+            cache_write_tokens: u.u64_or("cache_creation_input_tokens", 0)?,
+        }
+    }
+    if root.opt_field("content")? is .Some(arr_v) {
+        let arr = arr_v
+        while arr.next_elem()? is .Some(blk) {
+            let kind = blk.str_or("type", "")?
+            if kind == "text" {
+                r.text.push(blk.str_or("text", "")?)
+            } else if kind == "thinking" {
+                r.thinking.push(blk.str_or("thinking", "")?)
+                let sig = blk.str_or("signature", "")?
+                if !sig.is_empty() {
+                    r.thinking_signature = sig
+                }
+            } else if kind == "redacted_thinking" {
+                let data = blk.str_or("data", "")?
+                if !data.is_empty() {
+                    r.redacted_thinking.push(data)
+                }
+            } else if kind == "tool_use" {
+                let id = blk.str_or("id", "")?
+                let name = blk.str_or("name", "")?
+                let inp = match blk.opt_field("input")? {
+                    .Some(ic) => raw_cursor_str(ic),
+                    .None => "{}",
+                }
+                r.tool_calls.push(ToolCall { id, name, input_json: inp })
+            }
+        }
+    }
+    if r.tool_calls.is_empty() {
+        r.text = trim_trailing_whitespace(r.text)
+    }
+    r
+}
+
+priv fn parse_responses_json(body: str) -> ParsedReply fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let r = ParsedReply.empty()
+    r.stop_reason = root.str_or("status", "")?
+    if root.opt_field("usage")? is .Some(u) {
+        r.usage = Usage {
+            input_tokens: u.u64_or("input_tokens", 0)?,
+            output_tokens: u.u64_or("output_tokens", 0)?,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        }
+    }
+    if root.opt_field("output")? is .Some(arr_v) {
+        let arr = arr_v
+        while arr.next_elem()? is .Some(item) {
+            let kind = item.str_or("type", "")?
+            if kind == "message" {
+                if item.opt_field("content")? is .Some(parts_v) {
+                    let parts = parts_v
+                    while parts.next_elem()? is .Some(p) {
+                        let pkind = p.str_or("type", "")?
+                        if pkind == "output_text" || pkind == "text" {
+                            r.text.push(p.str_or("text", "")?)
+                        }
+                    }
+                }
+            } else if kind == "function_call" {
+                let fallback_id = item.str_or("id", "")?
+                let id = item.str_or("call_id", fallback_id)?
+                let name = item.str_or("name", "")?
+                let args = item.str_or("arguments", "{}")?
+                r.tool_calls.push(ToolCall { id, name, input_json: args })
+            } else if kind == "reasoning" {
+                if item.opt_field("summary")? is .Some(sarr_v) {
+                    let sarr = sarr_v
+                    while sarr.next_elem()? is .Some(sp) {
+                        r.thinking.push(sp.str_or("text", "")?)
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+priv fn parse_chat_json(body: str) -> ParsedReply fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let r = ParsedReply.empty()
+    if root.opt_field("usage")? is .Some(u) {
+        r.usage = Usage {
+            input_tokens: u.u64_or("prompt_tokens", 0)?,
+            output_tokens: u.u64_or("completion_tokens", 0)?,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        }
+    }
+    if root.opt_field("choices")? is .Some(arr_v) {
+        let arr = arr_v
+        if arr.next_elem()? is .Some(ch) {
+            r.stop_reason = ch.str_or("finish_reason", "")?
+            if ch.opt_field("message")? is .Some(msg) {
+                r.text = msg.opt_str("content")? ?? ""
+                if msg.opt_field("tool_calls")? is .Some(tcs_v) {
+                    let tcs = tcs_v
+                    while tcs.next_elem()? is .Some(tc) {
+                        let id = tc.str_or("id", "")?
+                        if tc.opt_field("function")? is .Some(f) {
+                            let name = f.str_or("name", "")?
+                            let args = f.str_or("arguments", "{}")?
+                            r.tool_calls.push(ToolCall { id, name, input_json: args })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+priv fn parse_gemini_json(body: str) -> ParsedReply fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let r = ParsedReply.empty()
+    if root.opt_field("usageMetadata")? is .Some(u) {
+        r.usage = Usage {
+            input_tokens: u.u64_or("promptTokenCount", 0)?,
+            output_tokens: u.u64_or("candidatesTokenCount", 0)?,
+            cache_read_tokens: u.u64_or("cachedContentTokenCount", 0)?,
+            cache_write_tokens: 0,
+        }
+    }
+    if root.opt_field("candidates")? is .Some(arr_v) {
+        let arr = arr_v
+        if arr.next_elem()? is .Some(cand) {
+            r.stop_reason = cand.str_or("finishReason", "")?
+            if cand.opt_field("content")? is .Some(content) {
+                if content.opt_field("parts")? is .Some(parts_v) {
+                    let parts = parts_v
+                    let call_idx: u64 = 0
+                    while parts.next_elem()? is .Some(p) {
+                        if p.opt_str("text")? is .Some(t) {
+                            r.text.push(t)
+                        }
+                        if p.opt_field("functionCall")? is .Some(fc) {
+                            call_idx += 1
+                            let name = fc.str_or("name", "")?
+                            let args = match fc.opt_field("args")? {
+                                .Some(ac) => raw_cursor_str(ac),
+                                .None => "{}",
+                            }
+                            r.tool_calls.push(ToolCall {
+                                id: "gem_call_$call_idx",
+                                name,
+                                input_json: args,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Parses SSE streams from Anthropic Messages, OpenAI Responses, OpenAI Chat, and Gemini.
+pub fn parse_sse_response(provider: Provider, payload: str) -> ParsedReply {
+    let r = ParsedReply.empty()
+    let lines = payload.lines()
+    let active_tc_idx: Map<u64, u64> = Map.new<u64, u64>()
+    let active_tc_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("data:") { continue }
+        let data = line[5..line.len()].trim()
+        if data.is_empty() || data == "[DONE]" { continue }
+        let _ok = try {
+            apply_sse_frame(provider, data, mut r, mut active_tc_idx, mut active_tc_id)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+    if provider == Provider.Anthropic && r.tool_calls.is_empty() {
+        r.text = trim_trailing_whitespace(r.text)
+    }
+    r
+}
+
+priv fn apply_sse_frame(
+    provider: Provider,
+    data: str,
+    mut r: ParsedReply,
+    mut active_tc_idx: Map<u64, u64>,
+    mut active_tc_id: Map<str, u64>,
+) -> () fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(data)
+    let root = std.json.Cursor.new(bytes.view_of())
+    match provider {
+        .Anthropic => {
+            let kind = root.str_or("type", "")?
+            if kind == "message_start" {
+                if root.opt_field("message")? is .Some(m) {
+                    if m.opt_field("usage")? is .Some(u) {
+                        r.usage.input_tokens = u.u64_or("input_tokens", r.usage.input_tokens)?
+                        r.usage.cache_read_tokens = u.u64_or("cache_read_input_tokens", r.usage.cache_read_tokens)?
+                        r.usage.cache_write_tokens = u.u64_or("cache_creation_input_tokens", r.usage.cache_write_tokens)?
+                    }
+                }
+            } else if kind == "content_block_start" {
+                let idx = root.u64_or("index", 0)?
+                if root.opt_field("content_block")? is .Some(blk) {
+                    let btype = blk.str_or("type", "")?
+                    if btype == "tool_use" {
+                        let pos = r.tool_calls.len()
+                        r.tool_calls.push(ToolCall {
+                            id: blk.str_or("id", "")?,
+                            name: blk.str_or("name", "")?,
+                            input_json: "",
+                        })
+                        active_tc_idx.insert(idx, pos)
+                    } else if btype == "redacted_thinking" {
+                        let rdata = blk.str_or("data", "")?
+                        if !rdata.is_empty() {
+                            r.redacted_thinking.push(rdata)
+                        }
+                    } else if btype == "thinking" {
+                        let initial = blk.str_or("thinking", "")?
+                        if !initial.is_empty() { r.thinking.push(initial) }
+                        let sig = blk.str_or("signature", "")?
+                        if !sig.is_empty() { r.thinking_signature.push(sig) }
+                    }
+                }
+            } else if kind == "content_block_delta" {
+                let idx = root.u64_or("index", 0)?
+                if root.opt_field("delta")? is .Some(d) {
+                    let dk = d.str_or("type", "")?
+                    if dk == "text_delta" {
+                        r.text.push(d.str_or("text", "")?)
+                    } else if dk == "thinking_delta" {
+                        r.thinking.push(d.str_or("thinking", "")?)
+                    } else if dk == "signature_delta" {
+                        r.thinking_signature.push(d.str_or("signature", "")?)
+                    } else if dk == "input_json_delta" {
+                        if active_tc_idx.lookup(idx) is .Some(pos) {
+                            if pos < r.tool_calls.len() {
+                                r.tool_calls[pos].input_json.push(d.str_or("partial_json", "")?)
+                            }
+                        }
+                    }
+                }
+            } else if kind == "message_delta" {
+                if root.opt_field("delta")? is .Some(d) {
+                    r.stop_reason = d.str_or("stop_reason", r.stop_reason)?
+                }
+                if root.opt_field("usage")? is .Some(u) {
+                    r.usage.output_tokens = u.u64_or("output_tokens", r.usage.output_tokens)?
+                }
+            }
+        },
+        .OpenAiResponses => {
+            let kind = root.str_or("type", "")?
+            if kind == "response.output_text.delta" {
+                r.text.push(root.str_or("delta", "")?)
+            } else if kind == "response.output_item.added" {
+                if root.opt_field("item")? is .Some(item) {
+                    if item.str_or("type", "")? == "function_call" {
+                        let item_id = item.str_or("id", "")?
+                        let call_id = item.str_or("call_id", item_id)?
+                        let pos = r.tool_calls.len()
+                        r.tool_calls.push(ToolCall {
+                            id: call_id,
+                            name: item.str_or("name", "")?,
+                            input_json: "",
+                        })
+                        active_tc_id.insert(item_id, pos)
+                    }
+                }
+            } else if kind == "response.function_call_arguments.delta" {
+                let item_id = root.str_or("item_id", "")?
+                if active_tc_id.lookup(item_id) is .Some(pos) {
+                    if pos < r.tool_calls.len() {
+                        r.tool_calls[pos].input_json.push(root.str_or("delta", "")?)
+                    }
+                }
+            } else if kind == "response.completed" {
+                if root.opt_field("response")? is .Some(resp) {
+                    r.stop_reason = resp.str_or("status", "completed")?
+                    if resp.opt_field("usage")? is .Some(u) {
+                        r.usage.input_tokens = u.u64_or("input_tokens", r.usage.input_tokens)?
+                        r.usage.output_tokens = u.u64_or("output_tokens", r.usage.output_tokens)?
+                    }
+                }
+            }
+        },
+        .OpenAiChat => {
+            if root.opt_field("choices")? is .Some(arr_v) {
+                let arr = arr_v
+                if arr.next_elem()? is .Some(ch) {
+                    let fr = ch.opt_str("finish_reason")? ?? ""
+                    if !fr.is_empty() { r.stop_reason = fr }
+                    if ch.opt_field("delta")? is .Some(d) {
+                        r.text.push(d.opt_str("content")? ?? "")
+                        if d.opt_field("tool_calls")? is .Some(tcs_v) {
+                            let tcs = tcs_v
+                            while tcs.next_elem()? is .Some(tc) {
+                                let idx = tc.u64_or("index", 0)?
+                                let pos = match active_tc_idx.lookup(idx) {
+                                    .Some(p) => p,
+                                    .None => {
+                                        let p = r.tool_calls.len()
+                                        r.tool_calls.push(ToolCall {
+                                            id: tc.str_or("id", "call_$p")?,
+                                            name: "",
+                                            input_json: "",
+                                        })
+                                        active_tc_idx.insert(idx, p)
+                                        p
+                                    },
+                                }
+                                if tc.opt_field("function")? is .Some(f) {
+                                    let nm = f.str_or("name", "")?
+                                    if !nm.is_empty() { r.tool_calls[pos].name = nm }
+                                    r.tool_calls[pos].input_json.push(f.str_or("arguments", "")?)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .Gemini => {
+            let chunk = parse_gemini_json(data)?
+            r.text.push(chunk.text)
+            for j in 0..chunk.tool_calls.len() {
+                r.tool_calls.push(chunk.tool_calls[j].clone())
+            }
+            if chunk.usage.output_tokens > 0 { r.usage = chunk.usage }
+            if !chunk.stop_reason.is_empty() { r.stop_reason = chunk.stop_reason }
+        },
+    }
+}
+
+// --- Retry classifier ---
+
+@derive(Copy, Eq)
+pub enum RetryDecision {
+    Retry(u64),
+    Fail,
+}
+
+pub fn classify_http_retry(
+    status: u16,
+    attempt: u64,
+    max_retries: u64,
+    retry_after_ms: u64,
+) -> RetryDecision {
+    if attempt >= max_retries { return RetryDecision.Fail }
+    let retryable = status == 0 || status == 408 || status == 409 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529
+    if !retryable { return RetryDecision.Fail }
+    if retry_after_ms > 0 {
+        let capped = if retry_after_ms > 60_000 { 60_000 } else { retry_after_ms }
+        return RetryDecision.Retry(capped)
+    }
+    let shift: u64 = if attempt > 6 { 6 } else { attempt }
+    let delay: u64 = 250 * (1u64 << shift)
+    RetryDecision.Retry(if delay > 30_000 { 30_000 } else { delay })
+}
