@@ -34,6 +34,7 @@ import { blake3Hex } from "./blake3.ts";
 import { renderPlaygroundHtml } from "./ui.ts";
 import { createRemotePlanAccount, handlePlansRoute } from "./plans-store.ts";
 import { runRealChatStream, type AiBindingLike } from "./real-chat.ts";
+import { LiquidStore, type LiquidPatch } from "./liquid.ts";
 import type { WorkerLoaderLike } from "../../cloudflare/LoaderCells.ts";
 
 export const KEYFRAME_EVERY = 128;
@@ -181,6 +182,7 @@ export class NanocodeAgentDO {
   private readonly state: DurableObjectStateLike;
   private readonly env: CfAppEnv;
   private readonly sql: SqlHost;
+  private readonly liquid: LiquidStore;
   private readonly cas = memoryCas();
 
   private wasm: NanocodeWasm | null = null;
@@ -204,6 +206,7 @@ export class NanocodeAgentDO {
       transactionSync: <T>(fn: () => T) => this.state.storage.transactionSync(fn),
     };
     initMwsSchema(this.sql);
+    this.liquid = new LiquidStore(this.sql);
     void this.ensureWasm();
   }
 
@@ -1391,11 +1394,57 @@ export class NanocodeAgentDO {
         },
         wasm,
         sql: this.sql,
+        liquid: this.liquid,
         epoch: activeEpoch,
         ai: this.env.AI,
         loader: this.env.LOADER,
         planAccount: createRemotePlanAccount(this.env.NANOCODE_DO, visitorId),
       });
+    }
+
+    if (request.method === "GET" && path === "/liquid") {
+      return Response.json(this.liquid.getState());
+    }
+
+    if (request.method === "GET" && path === "/liquid/events") {
+      return this.liquid.createEventStream();
+    }
+
+    if (request.method === "POST" && path === "/liquid/apply") {
+      const patch = (await request.json().catch(() => ({}))) as LiquidPatch;
+      const state = this.liquid.apply(patch);
+      return Response.json({ ok: true, state });
+    }
+
+    if (request.method === "POST" && path === "/liquid/rollback") {
+      const body = (await request.json().catch(() => ({}))) as { to_revision?: number };
+      const res = this.liquid.rollback(body.to_revision);
+      return Response.json(res, { status: res.ok ? 200 : 400 });
+    }
+
+    if (request.method === "POST" && path === "/liquid/state") {
+      const body = (await request.json().catch(() => ({}))) as {
+        action?: "get" | "set" | "delete" | "list";
+        key?: string;
+        value?: unknown;
+        entries?: Record<string, unknown>;
+      };
+      const res = this.liquid.kvOp(body);
+      return Response.json({ ok: true, ...res });
+    }
+
+    if (request.method === "POST" && path === "/liquid/error") {
+      const body = (await request.json().catch(() => ({}))) as {
+        ext_id?: string;
+        message?: string;
+        source?: string;
+      };
+      const state = this.liquid.recordError({
+        ext_id: body.ext_id,
+        message: String(body.message ?? "Unknown browser error"),
+        source: body.source,
+      });
+      return Response.json({ ok: true, errors: state.errors });
     }
 
     if (request.method === "POST" && path === "/codemode") {
@@ -1695,6 +1744,20 @@ export default {
           body: bodyBuf,
         }),
       );
+    }
+
+    const liquidMatch = path.match(/^\/api\/session\/([^/]+)\/liquid(?:\/(apply|rollback|state|error|events))?$/);
+    if (liquidMatch && (request.method === "GET" || request.method === "POST")) {
+      const sessionId = decodeURIComponent(liquidMatch[1]!);
+      const sub = liquidMatch[2] ? "/" + liquidMatch[2] : "";
+      const stub = getDoStub(env, "session:" + sessionId);
+      const bodyBuf = request.method === "POST" ? await request.arrayBuffer() : undefined;
+      const fwd = new Request("https://do.internal/liquid" + sub + "?id=" + encodeURIComponent(sessionId), {
+        method: request.method,
+        headers: request.headers,
+        body: bodyBuf && bodyBuf.byteLength > 0 ? bodyBuf : undefined,
+      });
+      return stub.fetch(fwd);
     }
 
     const sessionMatch = path.match(/^\/api\/session\/([^/]+)\/(chat|turn|stream|codemode|crash-recover|spill-test|bench)$/);

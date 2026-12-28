@@ -8,6 +8,7 @@ export interface RealTransportOptions {
   getSessionId: () => string;
   getHistory: () => Array<{ role: "user" | "assistant"; content: string }>;
   onAuthRequired: (provider: "codex" | "claude" | "antigravity") => void;
+  onLiquid?: (state: unknown) => void;
 }
 
 export function getOrCreateVisitorId(): string {
@@ -82,6 +83,8 @@ export function createRealTransport(opts: RealTransportOptions): Transport.Trans
 
             if (eventType === "auth_required") {
               opts.onAuthRequired(payload.provider);
+            } else if (eventType === "liquid") {
+              opts.onLiquid?.(payload);
             } else if (eventType === "reasoning") {
               push({ type: "reasoning", item: payload.item || "r0", delta: payload.delta });
             } else if (eventType === "tool_start") {

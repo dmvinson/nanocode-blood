@@ -2,7 +2,7 @@ namespace nanocode.abi
 
 // Dual Universal Embeddable ABI (zero unsafe, zero host imports):
 // 1. Zeptos-style Handle ABI: nc_open, nc_close, nc_command, nc_complete, nc_poll, nc_snapshot, nc_restore
-// 2. Tardigrade / Cloudflare DO Stateless Drive ABIs: nc_drive, nc_board, nc_vfs, nc_resume_inspect
+// 2. Tardigrade / Cloudflare DO Stateless Drive ABIs: nc_drive, nc_board, nc_vfs, nc_liquid, nc_resume_inspect
 
 priv fn copy_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
     let n = src.len()
@@ -264,6 +264,29 @@ pub fn nc_vfs(state_in: [u8], cmd_json: [u8], mut out: [u8], mut needed: u64) ->
     write_pair_out(state_out.view_of(), reply_json, mut out, mut needed)
 }
 
+@export("nc_liquid")
+pub fn nc_liquid(state_in: [u8], cmd_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let s = std.text.from_utf8_slice(cmd_json) ?? ""
+    let cmd_opt: Option<nanocode.LiquidCommand> = try {
+        Option.Some(std.json.decode<nanocode.LiquidCommand>(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(cmd) = cmd_opt else { return -2 }
+    let st: nanocode.LiquidState = if state_in.len() > 0 {
+        match nanocode.LiquidState.restore(state_in) {
+            .Some(l) => move l,
+            .None => return -4,
+        }
+    } else {
+        nanocode.LiquidState.new()
+    }
+    let reply = st.apply(cmd)
+    let reply_json = std.json.encode(reply)
+    let state_out = st.snapshot()
+    write_pair_out(state_out.view_of(), reply_json, mut out, mut needed)
+}
+
 @export("nc_resume_inspect")
 pub fn nc_resume_inspect(state_in: [u8], mut out: [u8], mut needed: u64) -> i32 {
     let .Some(eng) = nanocode.Engine.restore(state_in) else { return -4 }
@@ -298,6 +321,7 @@ pub fn root(flag: u32) -> u32 {
         let _ = nc_drive(empty, empty, mut out, mut needed)
         let _ = nc_board(empty, empty, mut out, mut needed)
         let _ = nc_vfs(empty, empty, mut out, mut needed)
+        let _ = nc_liquid(empty, empty, mut out, mut needed)
         let _ = nc_resume_inspect(empty, mut out, mut needed)
     }
     0x4E41_4E4F

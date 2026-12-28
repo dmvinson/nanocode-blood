@@ -1,0 +1,649 @@
+namespace nanocode
+
+// Pure sans-IO Liquid Software Core (Pi Roam-inspired, caps: [], 0 unsafe).
+// Deterministic, versioned state with bounded error ring buffer and atomic rollback history.
+
+pub const LIQUID_MAX_ERRORS: u64 = 20
+pub const LIQUID_MAX_HISTORY: u64 = 16
+pub const DEFAULT_RIGHT_PANE_WIDTH: u64 = 420
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidShell {
+    pub title: str,
+    pub heading: str,
+    pub theme_css: str,
+    pub layout_mode: str,
+    pub right_pane_width: u64,
+    pub sidebar_open: bool,
+    pub active_app_id: str,
+}
+
+pub fn LiquidShell.default() -> LiquidShell {
+    LiquidShell {
+        title: "Nanocode",
+        heading: "Liquid Workspace",
+        theme_css: "",
+        layout_mode: "chat",
+        right_pane_width: DEFAULT_RIGHT_PANE_WIDTH,
+        sidebar_open: false,
+        active_app_id: "",
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidExt {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub slot: str,
+    pub enabled: bool,
+    pub version: u64,
+    pub html: str,
+    pub css: str,
+    pub js: str,
+    pub tool_name: str,
+    pub tool_description: str,
+    pub tool_schema_json: str,
+    pub tool_code: str,
+    pub updated_at_ms: u64,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct KvEntry {
+    pub key: str,
+    pub value_json: str,
+    pub updated_at_ms: u64,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct BrowserError {
+    pub ext_id: str,
+    pub message: str,
+    pub source: str,
+    pub at_ms: u64,
+}
+
+@derive(Eq, bind.Pack)
+priv struct LiquidCoreSnapshot {
+    pub revision: u64,
+    pub shell: LiquidShell,
+    pub extensions: Vec<LiquidExt>,
+    pub kv: Vec<KvEntry>,
+    pub errors: Vec<BrowserError>,
+}
+
+@derive(Eq, bind.Pack)
+pub struct LiquidSnapshot {
+    pub revision: u64,
+    pub at_ms: u64,
+    pub packed: Vec<u8>,
+}
+
+@derive(Eq, bind.Pack)
+pub struct LiquidState {
+    pub revision: u64,
+    pub shell: LiquidShell,
+    pub extensions: Vec<LiquidExt>,
+    pub kv: Vec<KvEntry>,
+    pub errors: Vec<BrowserError>,
+    pub history: Vec<LiquidSnapshot>,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidStateView {
+    pub revision: u64,
+    pub shell: LiquidShell,
+    pub extensions: Vec<LiquidExt>,
+    pub kv: Vec<KvEntry>,
+    pub errors: Vec<BrowserError>,
+    pub history_revisions: Vec<u64>,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidShellPatch {
+    @std.Json(default: true) pub title: Option<str>,
+    @std.Json(default: true) pub heading: Option<str>,
+    @std.Json(default: true) pub theme_css: Option<str>,
+    @std.Json(default: true) pub layout_mode: Option<str>,
+    @std.Json(default: true) pub right_pane_width: Option<u64>,
+    @std.Json(default: true) pub sidebar_open: Option<bool>,
+    @std.Json(default: true) pub active_app_id: Option<str>,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidExtPatch {
+    @std.Json(default: true) pub id: str,
+    @std.Json(default: true) pub name: Option<str>,
+    @std.Json(default: true) pub description: Option<str>,
+    @std.Json(default: true) pub slot: str,
+    @std.Json(default: true) pub enabled: Option<bool>,
+    @std.Json(default: true) pub html: Option<str>,
+    @std.Json(default: true) pub css: Option<str>,
+    @std.Json(default: true) pub js: Option<str>,
+    @std.Json(default: true) pub tool_name: Option<str>,
+    @std.Json(default: true) pub tool_description: Option<str>,
+    @std.Json(default: true) pub tool_schema_json: Option<str>,
+    @std.Json(default: true) pub tool_code: Option<str>,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct ToggleExtInput {
+    pub id: str,
+    pub enabled: bool,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct KvSetInput {
+    pub key: str,
+    pub value_json: str,
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidCommand {
+    pub kind: str,
+    @std.Json(default: true) pub now_ms: u64,
+    @std.Json(default: true) pub shell: Option<LiquidShellPatch>,
+    @std.Json(default: true) pub upsert_ext: Option<LiquidExtPatch>,
+    @std.Json(default: true) pub remove_ext: str,
+    @std.Json(default: true) pub toggle_ext: Option<ToggleExtInput>,
+    @std.Json(default: true) pub kv_set: Vec<KvSetInput>,
+    @std.Json(default: true) pub kv_delete: Vec<str>,
+    @std.Json(default: true) pub to_revision: Option<u64>,
+    @std.Json(default: true) pub key: str,
+    @std.Json(default: true) pub value_json: str,
+    @std.Json(default: true) pub ext_id: str,
+    @std.Json(default: true) pub message: str,
+    @std.Json(default: true) pub source: str,
+}
+
+pub fn LiquidCommand.make(kind: str) -> LiquidCommand {
+    LiquidCommand {
+        kind: kind.clone(),
+        now_ms: 0,
+        shell: Option.None,
+        upsert_ext: Option.None,
+        remove_ext: "",
+        toggle_ext: Option.None,
+        kv_set: Vec.new<KvSetInput>(),
+        kv_delete: Vec.new<str>(),
+        to_revision: Option.None,
+        key: "",
+        value_json: "",
+        ext_id: "",
+        message: "",
+        source: "",
+    }
+}
+
+@derive(Eq, std.Json, bind.Pack)
+pub struct LiquidReply {
+    pub ok: bool,
+    pub error: str,
+    pub revision: u64,
+    pub restored_from: Option<u64>,
+    pub found: bool,
+    pub key: str,
+    pub value_json: str,
+    pub state: Option<LiquidStateView>,
+}
+
+pub fn LiquidState.new() -> LiquidState {
+    LiquidState {
+        revision: 0,
+        shell: LiquidShell.default(),
+        extensions: Vec.new<LiquidExt>(),
+        kv: Vec.new<KvEntry>(),
+        errors: Vec.new<BrowserError>(),
+        history: Vec.new<LiquidSnapshot>(),
+    }
+}
+
+pub fn LiquidState.snapshot(st: LiquidState) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(st, mut out)
+    out
+}
+
+pub fn LiquidState.restore(bytes: [u8]) -> Option<LiquidState> {
+    try {
+        let r: bind.Reader = bind.reader(bytes)?
+        let val: LiquidState = bind.Pack.unpack(bytes, mut r)?
+        Option.Some(move val)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn LiquidState.view(st: LiquidState) -> LiquidStateView {
+    let revs: Vec<u64> = Vec.new<u64>()
+    for i in 0..st.history.len() {
+        revs.push(st.history[i].revision)
+    }
+    LiquidStateView {
+        revision: st.revision,
+        shell: st.shell.clone(),
+        extensions: st.extensions.clone(),
+        kv: st.kv.clone(),
+        errors: st.errors.clone(),
+        history_revisions: move revs,
+    }
+}
+
+pub fn is_valid_liquid_slot(slot: str) -> bool {
+    slot == "sidebar" || slot == "panel" || slot == "topbar" || slot == "overlay" || slot == "app" || slot == "theme"
+}
+
+pub fn is_valid_layout_mode(mode: str) -> bool {
+    mode == "chat" || mode == "split" || mode == "app"
+}
+
+priv fn liquid_err(revision: u64, msg: str) -> LiquidReply {
+    LiquidReply {
+        ok: false,
+        error: msg.clone(),
+        revision,
+        restored_from: Option.None,
+        found: false,
+        key: "",
+        value_json: "",
+        state: Option.None,
+    }
+}
+
+priv fn liquid_ok(st: LiquidState) -> LiquidReply {
+    LiquidReply {
+        ok: true,
+        error: "",
+        revision: st.revision,
+        restored_from: Option.None,
+        found: false,
+        key: "",
+        value_json: "",
+        state: Option.Some(st.view()),
+    }
+}
+
+priv fn buf_to_vec_u8(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn pack_core_snapshot(st: LiquidState, at_ms: u64) -> LiquidSnapshot {
+    let core = LiquidCoreSnapshot {
+        revision: st.revision,
+        shell: st.shell.clone(),
+        extensions: st.extensions.clone(),
+        kv: st.kv.clone(),
+        errors: st.errors.clone(),
+    }
+    let raw: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(core, mut raw)
+    LiquidSnapshot {
+        revision: st.revision,
+        at_ms,
+        packed: buf_to_vec_u8(raw.view_of()),
+    }
+}
+
+priv fn unpack_core_snapshot(bytes: [u8]) -> Option<LiquidCoreSnapshot> {
+    try {
+        let r: bind.Reader = bind.reader(bytes)?
+        let val: LiquidCoreSnapshot = bind.Pack.unpack(bytes, mut r)?
+        Option.Some(move val)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn push_history_snapshot(mut st: LiquidState, at_ms: u64) {
+    let snap = pack_core_snapshot(st, at_ms)
+    if st.history.len() >= LIQUID_MAX_HISTORY {
+        let drop_count: u64 = (st.history.len() - LIQUID_MAX_HISTORY) + 1
+        let kept: Vec<LiquidSnapshot> = Vec.new<LiquidSnapshot>()
+        for i in drop_count..st.history.len() {
+            kept.push(st.history[i].clone())
+        }
+        st.history = move kept
+    }
+    st.history.push(move snap)
+}
+
+priv fn find_ext_idx(exts: [LiquidExt], id: str) -> Option<u64> {
+    for i in 0..exts.len() {
+        if exts[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn find_kv_idx(entries: [KvEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn clear_errors_for_ext(mut st: LiquidState, ext_id: str) {
+    if ext_id.is_empty() {
+        st.errors = Vec.new<BrowserError>()
+        return
+    }
+    let kept: Vec<BrowserError> = Vec.new<BrowserError>()
+    for i in 0..st.errors.len() {
+        if st.errors[i].ext_id != ext_id {
+            kept.push(st.errors[i].clone())
+        }
+    }
+    st.errors = move kept
+}
+
+priv fn kv_upsert_in_place(mut st: LiquidState, key: str, value_json: str, now_ms: u64) {
+    if find_kv_idx(st.kv.view_of(), key) is .Some(idx) {
+        st.kv[idx].value_json = value_json.clone()
+        st.kv[idx].updated_at_ms = now_ms
+    } else {
+        st.kv.push(KvEntry { key: key.clone(), value_json: value_json.clone(), updated_at_ms: now_ms })
+    }
+}
+
+priv fn kv_delete_in_place(mut st: LiquidState, key: str) -> bool {
+    let .Some(idx) = find_kv_idx(st.kv.view_of(), key) else { return false }
+    let kept: Vec<KvEntry> = Vec.new<KvEntry>()
+    for i in 0..st.kv.len() {
+        if i != idx {
+            kept.push(st.kv[i].clone())
+        }
+    }
+    st.kv = move kept
+    true
+}
+
+priv fn apply_shell_patch(mut shell: LiquidShell, patch: LiquidShellPatch) {
+    if patch.title is .Some(v) { shell.title = v.clone() }
+    if patch.heading is .Some(v) { shell.heading = v.clone() }
+    if patch.theme_css is .Some(v) { shell.theme_css = v.clone() }
+    if patch.layout_mode is .Some(v) {
+        if !v.is_empty() { shell.layout_mode = v.clone() }
+    }
+    if patch.right_pane_width is .Some(v) { shell.right_pane_width = v }
+    if patch.sidebar_open is .Some(v) { shell.sidebar_open = v }
+    if patch.active_app_id is .Some(v) { shell.active_app_id = v.clone() }
+}
+
+priv fn apply_upsert_ext(mut st: LiquidState, ext: LiquidExtPatch, now_ms: u64) {
+    if find_ext_idx(st.extensions.view_of(), ext.id) is .Some(idx) {
+        st.extensions[idx].slot = ext.slot.clone()
+        if ext.name is .Some(v) { st.extensions[idx].name = v.clone() }
+        if ext.description is .Some(v) { st.extensions[idx].description = v.clone() }
+        if ext.enabled is .Some(v) { st.extensions[idx].enabled = v }
+        if ext.html is .Some(v) { st.extensions[idx].html = v.clone() }
+        if ext.css is .Some(v) { st.extensions[idx].css = v.clone() }
+        if ext.js is .Some(v) { st.extensions[idx].js = v.clone() }
+        if ext.tool_name is .Some(v) { st.extensions[idx].tool_name = v.clone() }
+        if ext.tool_description is .Some(v) { st.extensions[idx].tool_description = v.clone() }
+        if ext.tool_schema_json is .Some(v) { st.extensions[idx].tool_schema_json = v.clone() }
+        if ext.tool_code is .Some(v) { st.extensions[idx].tool_code = v.clone() }
+        st.extensions[idx].version += 1
+        st.extensions[idx].updated_at_ms = now_ms
+    } else {
+        let name = match ext.name { .Some(v) => v.clone(), .None => ext.id.clone() }
+        let description = match ext.description { .Some(v) => v.clone(), .None => "" }
+        let enabled = match ext.enabled { .Some(v) => v, .None => true }
+        let html = match ext.html { .Some(v) => v.clone(), .None => "" }
+        let css = match ext.css { .Some(v) => v.clone(), .None => "" }
+        let js = match ext.js { .Some(v) => v.clone(), .None => "" }
+        let tool_name = match ext.tool_name { .Some(v) => v.clone(), .None => "" }
+        let tool_description = match ext.tool_description { .Some(v) => v.clone(), .None => "" }
+        let tool_schema_json = match ext.tool_schema_json { .Some(v) => v.clone(), .None => "" }
+        let tool_code = match ext.tool_code { .Some(v) => v.clone(), .None => "" }
+        st.extensions.push(LiquidExt {
+            id: ext.id.clone(),
+            name: move name,
+            description: move description,
+            slot: ext.slot.clone(),
+            enabled,
+            version: 1,
+            html: move html,
+            css: move css,
+            js: move js,
+            tool_name: move tool_name,
+            tool_description: move tool_description,
+            tool_schema_json: move tool_schema_json,
+            tool_code: move tool_code,
+            updated_at_ms: now_ms,
+        })
+    }
+    clear_errors_for_ext(mut st, ext.id)
+}
+
+priv fn validate_apply_cmd(st: LiquidState, cmd: LiquidCommand) -> Result<bool, str> {
+    if cmd.shell is .Some(sp) {
+        if sp.layout_mode is .Some(lm) {
+            if !lm.is_empty() && !is_valid_layout_mode(lm) {
+                return Result.Err("invalid layout_mode: $lm (expected chat, split, or app)")
+            }
+        }
+    }
+    if cmd.upsert_ext is .Some(ext) {
+        if ext.id.is_empty() {
+            return Result.Err("extension id must not be empty")
+        }
+        if !is_valid_liquid_slot(ext.slot) {
+            let bad_slot = ext.slot
+            return Result.Err("invalid extension slot: $bad_slot")
+        }
+    }
+    if cmd.toggle_ext is .Some(tog) {
+        if tog.id.is_empty() {
+            return Result.Err("toggle_ext id must not be empty")
+        }
+        let exists_now = find_ext_idx(st.extensions.view_of(), tog.id).is_some()
+        let added_in_cmd = match cmd.upsert_ext {
+            .Some(u) => u.id == tog.id,
+            .None => false,
+        }
+        if !exists_now && !added_in_cmd {
+            let tid = tog.id
+            return Result.Err("extension not found: $tid")
+        }
+    }
+    for i in 0..cmd.kv_set.len() {
+        if cmd.kv_set[i].key.is_empty() {
+            return Result.Err("kv key must not be empty")
+        }
+    }
+    Result.Ok(true)
+}
+
+pub fn LiquidState.apply_mutation(mut st: LiquidState, cmd: LiquidCommand) -> LiquidReply {
+    match validate_apply_cmd(st, cmd) {
+        .Ok(_) => {},
+        .Err(msg) => return liquid_err(st.revision, msg),
+    }
+
+    push_history_snapshot(mut st, cmd.now_ms)
+
+    if cmd.shell is .Some(sp) {
+        apply_shell_patch(mut st.shell, sp)
+    }
+
+    if cmd.upsert_ext is .Some(ext) {
+        apply_upsert_ext(mut st, ext, cmd.now_ms)
+    }
+
+    if !cmd.remove_ext.is_empty() {
+        let rm_id = cmd.remove_ext
+        let kept: Vec<LiquidExt> = Vec.new<LiquidExt>()
+        for i in 0..st.extensions.len() {
+            if st.extensions[i].id != rm_id {
+                kept.push(st.extensions[i].clone())
+            }
+        }
+        st.extensions = move kept
+        if st.shell.active_app_id == rm_id {
+            st.shell.active_app_id = ""
+        }
+        clear_errors_for_ext(mut st, rm_id)
+    }
+
+    if cmd.toggle_ext is .Some(tog) {
+        if find_ext_idx(st.extensions.view_of(), tog.id) is .Some(idx) {
+            st.extensions[idx].enabled = tog.enabled
+            st.extensions[idx].version += 1
+            st.extensions[idx].updated_at_ms = cmd.now_ms
+            clear_errors_for_ext(mut st, tog.id)
+        }
+    }
+
+    for i in 0..cmd.kv_set.len() {
+        kv_upsert_in_place(mut st, cmd.kv_set[i].key, cmd.kv_set[i].value_json, cmd.now_ms)
+    }
+
+    for i in 0..cmd.kv_delete.len() {
+        let _ = kv_delete_in_place(mut st, cmd.kv_delete[i])
+    }
+
+    st.revision += 1
+    liquid_ok(st)
+}
+
+pub fn LiquidState.rollback(mut st: LiquidState, to_revision: Option<u64>) -> LiquidReply {
+    if st.history.is_empty() {
+        return liquid_err(st.revision, "no history snapshot available for rollback")
+    }
+    let target_idx: Option<u64> = match to_revision {
+        .Some(target_rev) => {
+            for i in 0..st.history.len() {
+                if st.history[i].revision == target_rev {
+                    break Option.Some(i)
+                }
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.Some(st.history.len() - 1),
+    }
+    let .Some(idx) = target_idx else {
+        return liquid_err(st.revision, "requested rollback revision not found in history")
+    }
+    let restored_from = st.history[idx].revision
+    let .Some(core) = unpack_core_snapshot(st.history[idx].packed.view_of()) else {
+        return liquid_err(st.revision, "corrupt history snapshot")
+    }
+
+    let kept_history: Vec<LiquidSnapshot> = Vec.new<LiquidSnapshot>()
+    for i in 0..idx {
+        kept_history.push(st.history[i].clone())
+    }
+
+    st.shell = move core.shell
+    st.extensions = move core.extensions
+    st.kv = move core.kv
+    st.errors = move core.errors
+    st.history = move kept_history
+    st.revision += 1
+
+    let rep = liquid_ok(st)
+    rep.restored_from = Option.Some(restored_from)
+    rep
+}
+
+pub fn LiquidState.record_error(mut st: LiquidState, ext_id: str, message: str, source: str, now_ms: u64) -> LiquidReply {
+    if st.errors.len() >= LIQUID_MAX_ERRORS {
+        let drop_count: u64 = (st.errors.len() - LIQUID_MAX_ERRORS) + 1
+        let kept: Vec<BrowserError> = Vec.new<BrowserError>()
+        for i in drop_count..st.errors.len() {
+            kept.push(st.errors[i].clone())
+        }
+        st.errors = move kept
+    }
+    st.errors.push(BrowserError {
+        ext_id: ext_id.clone(),
+        message: message.clone(),
+        source: source.clone(),
+        at_ms: now_ms,
+    })
+    st.revision += 1
+    liquid_ok(st)
+}
+
+pub fn LiquidState.clear_errors(mut st: LiquidState, ext_id: str) -> LiquidReply {
+    clear_errors_for_ext(mut st, ext_id)
+    st.revision += 1
+    liquid_ok(st)
+}
+
+pub fn LiquidState.kv_get(st: LiquidState, key: str) -> LiquidReply {
+    if key.is_empty() { return liquid_err(st.revision, "kv key must not be empty") }
+    let rep = liquid_ok(st)
+    rep.key = key.clone()
+    if find_kv_idx(st.kv.view_of(), key) is .Some(idx) {
+        rep.found = true
+        rep.value_json = st.kv[idx].value_json.clone()
+    }
+    rep
+}
+
+pub fn LiquidState.kv_set_one(mut st: LiquidState, key: str, value_json: str, now_ms: u64) -> LiquidReply {
+    if key.is_empty() { return liquid_err(st.revision, "kv key must not be empty") }
+    kv_upsert_in_place(mut st, key, value_json, now_ms)
+    st.revision += 1
+    let rep = liquid_ok(st)
+    rep.found = true
+    rep.key = key.clone()
+    rep.value_json = value_json.clone()
+    rep
+}
+
+pub fn LiquidState.kv_delete_one(mut st: LiquidState, key: str) -> LiquidReply {
+    if key.is_empty() { return liquid_err(st.revision, "kv key must not be empty") }
+    let removed = kv_delete_in_place(mut st, key)
+    st.revision += 1
+    let rep = liquid_ok(st)
+    rep.found = removed
+    rep.key = key.clone()
+    rep
+}
+
+pub fn LiquidState.apply(mut st: LiquidState, cmd: LiquidCommand) -> LiquidReply {
+    if cmd.kind == "inspect" { liquid_ok(st) }
+    else if cmd.kind == "apply" { st.apply_mutation(cmd) }
+    else if cmd.kind == "rollback" { st.rollback(cmd.to_revision) }
+    else if cmd.kind == "kv_get" { st.kv_get(cmd.key) }
+    else if cmd.kind == "kv_set" { st.kv_set_one(cmd.key, cmd.value_json, cmd.now_ms) }
+    else if cmd.kind == "kv_delete" { st.kv_delete_one(cmd.key) }
+    else if cmd.kind == "record_error" { st.record_error(cmd.ext_id, cmd.message, cmd.source, cmd.now_ms) }
+    else if cmd.kind == "clear_errors" { st.clear_errors(cmd.ext_id) }
+    else {
+        let kind = cmd.kind
+        liquid_err(st.revision, "unknown liquid command: $kind")
+    }
+}
+
+pub fn handle_liquid_json(state_bytes: [u8], cmd_json: str) -> (buf<u8>, str) {
+    let st: LiquidState = if state_bytes.len() > 0 {
+        match LiquidState.restore(state_bytes) {
+            .Some(restored) => move restored,
+            .None => {
+                let err_rep = liquid_err(0, "corrupt liquid state bytes")
+                let empty: buf<u8> = std.buf.new<u8>()
+                return (move empty, std.json.encode(err_rep))
+            }
+        }
+    } else {
+        LiquidState.new()
+    }
+    let cmd_opt: Option<LiquidCommand> = try {
+        Option.Some(std.json.decode<LiquidCommand>(cmd_json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let .Some(cmd) = cmd_opt else {
+        let err_rep = liquid_err(st.revision, "invalid liquid command json")
+        return (st.snapshot(), std.json.encode(err_rep))
+    }
+    let reply = st.apply(cmd)
+    (st.snapshot(), std.json.encode(reply))
+}

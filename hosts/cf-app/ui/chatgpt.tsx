@@ -3,6 +3,18 @@ import { ChatGpt, type CloneMenuItem, type CloneModel } from "nds/clones";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createRealTransport, getOrCreateVisitorId, type ProviderId } from "./transport.ts";
+import {
+  EMPTY_LIQUID_STATE,
+  LiquidAppCanvas,
+  LiquidOverlayWidgets,
+  LiquidRightPanel,
+  LiquidSidebarWidgets,
+  LiquidThemeStyle,
+  LiquidTopbarWidgets,
+  type BridgeActions,
+  type LiquidLayoutMode,
+  type LiquidState,
+} from "./liquid-host.tsx";
 
 interface ModelEntry extends CloneModel {
   provider: ProviderId;
@@ -26,10 +38,10 @@ const MODELS: readonly ModelEntry[] = [
 ];
 
 const PROMPTS = [
-  "Write a TypeScript LRU cache to src/lru.ts and run unit tests in exec",
-  "Use exec to compute the first 25 prime numbers and verify their sum",
-  "Write a tiny markdown parser in src/md.ts and test it via Bash and exec",
-  "Explain how Minimum-Write-Set GateLog keeps durability near zero overhead",
+  "Add a right sidebar with a live Kanban board where clicking Run sends a task to you",
+  "Switch the UI to a sleek dark Tokyo Night theme and add a live clock to the top bar",
+  "Add a persistent quick-notes widget to the left sidebar synced via nc.state",
+  "Use exec to write src/lru.ts with an LRU cache and run unit tests",
 ];
 
 type PlanProvider = "codex" | "claude" | "antigravity";
@@ -39,8 +51,20 @@ const PLAN_LABEL: Record<PlanProvider, string> = {
   antigravity: "Antigravity",
 };
 
+function getOrCreateUrlSessionId(): string {
+  const url = new URL(window.location.href);
+  let sid = url.searchParams.get("s")?.trim() || "";
+  if (!sid) {
+    sid = "s_" + Math.random().toString(36).slice(2, 10);
+    url.searchParams.set("s", sid);
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+  return sid;
+}
+
 function App() {
   const visitorId = useMemo(() => getOrCreateVisitorId(), []);
+  const sessionId = useMemo(() => getOrCreateUrlSessionId(), []);
   const plansClient = useMemo(
     () =>
       Plans.create({
@@ -61,6 +85,62 @@ function App() {
   const [planBusy, setPlanBusy] = useState(false);
   const [planErr, setPlanErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Live Liquid Software state synced over DO SSE
+  const [liquid, setLiquid] = useState<LiquidState>(EMPTY_LIQUID_STATE);
+  const [localPaneWidth, setLocalPaneWidth] = useState<number | null>(null);
+
+  useEffect(() => {
+    const es = new EventSource("/api/session/" + encodeURIComponent(sessionId) + "/liquid/events");
+    const onLiquidEv = (ev: MessageEvent) => {
+      try {
+        const next = JSON.parse(String(ev.data)) as LiquidState;
+        if (next && typeof next.revision === "number") {
+          setLiquid(next);
+        }
+      } catch {}
+    };
+    es.addEventListener("liquid", onLiquidEv as EventListener);
+    return () => {
+      es.removeEventListener("liquid", onLiquidEv as EventListener);
+      es.close();
+    };
+  }, [sessionId]);
+
+  const liquidPost = useCallback(
+    async (subpath: string, body: Record<string, unknown>) => {
+      try {
+        const resp = await fetch(
+          "/api/session/" + encodeURIComponent(sessionId) + "/liquid/" + subpath,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-nanocode-visitor": visitorId,
+            },
+            body: JSON.stringify(body),
+          },
+        );
+        const data = (await resp.json().catch(() => null)) as { state?: LiquidState } | null;
+        if (data?.state && typeof data.state.revision === "number") {
+          setLiquid(data.state);
+        }
+      } catch {}
+    },
+    [sessionId, visitorId],
+  );
+
+  const handleRollback = useCallback(() => {
+    void liquidPost("rollback", {});
+  }, [liquidPost]);
+
+  const setLayoutMode = useCallback(
+    (mode: LiquidLayoutMode) => {
+      setLiquid((cur) => ({ ...cur, shell: { ...cur.shell, layout_mode: mode } }));
+      void liquidPost("apply", { shell: { layout_mode: mode } });
+    },
+    [liquidPost],
+  );
 
   const refreshPlans = useCallback(async () => {
     try {
@@ -153,7 +233,6 @@ function App() {
     [plansClient, refreshPlans],
   );
 
-  const sessionMap = useRef<Map<string, string>>(new Map());
   const startSignInRef = useRef(startSignIn);
   startSignInRef.current = startSignIn;
 
@@ -162,15 +241,7 @@ function App() {
     const transport = createRealTransport({
       visitorId,
       getModel: () => ({ id: modelRef.current.id, provider: modelRef.current.provider }),
-      getSessionId: () => {
-        const cid = ref?.getState().conversation || "default";
-        let sid = sessionMap.current.get(cid);
-        if (!sid) {
-          sid = "s_" + cid.slice(0, 12) + "_" + Math.random().toString(36).slice(2, 6);
-          sessionMap.current.set(cid, sid);
-        }
-        return sid;
-      },
+      getSessionId: () => sessionId,
       getHistory: () => {
         const entries = ref?.getState().entries ?? [];
         const out: Array<{ role: "user" | "assistant"; content: string }> = [];
@@ -184,6 +255,11 @@ function App() {
         return out.slice(-16);
       },
       onAuthRequired: (p) => void startSignInRef.current(p),
+      onLiquid: (st) => {
+        if (st && typeof (st as LiquidState).revision === "number") {
+          setLiquid(st as LiquidState);
+        }
+      },
     });
     ref = Config.create({
       revealMs: 0,
@@ -191,7 +267,50 @@ function App() {
       transport,
     });
     return ref;
-  }, [visitorId]);
+  }, [visitorId, sessionId]);
+
+  const bridgeActions = useMemo<BridgeActions>(
+    () => ({
+      onSend: (prompt) => {
+        void config.send(prompt);
+      },
+      onKvSet: (key, value) => {
+        void liquidPost("state", { action: "set", key, value });
+      },
+      onKvDelete: (key) => {
+        void liquidPost("state", { action: "delete", key });
+      },
+      onApply: (patch) => {
+        void liquidPost("apply", patch);
+      },
+      onError: (extId, message, source) => {
+        void liquidPost("error", { ext_id: extId, message, source });
+      },
+    }),
+    [config, liquidPost],
+  );
+
+  const enabledExts = useMemo(() => liquid.extensions.filter((e) => e.enabled), [liquid.extensions]);
+  const topbarExts = useMemo(() => enabledExts.filter((e) => e.slot === "topbar"), [enabledExts]);
+  const sidebarExts = useMemo(() => enabledExts.filter((e) => e.slot === "sidebar"), [enabledExts]);
+  const panelExts = useMemo(() => enabledExts.filter((e) => e.slot === "panel"), [enabledExts]);
+  const overlayExts = useMemo(() => enabledExts.filter((e) => e.slot === "overlay"), [enabledExts]);
+  const appExts = useMemo(() => enabledExts.filter((e) => e.slot === "app"), [enabledExts]);
+
+  const activeApp = useMemo(() => {
+    if (appExts.length === 0) return null;
+    return appExts.find((e) => e.id === liquid.shell.active_app_id) ?? appExts[0]!;
+  }, [appExts, liquid.shell.active_app_id]);
+
+  const layoutMode: LiquidLayoutMode =
+    liquid.shell.layout_mode === "app" && activeApp
+      ? "app"
+      : liquid.shell.layout_mode === "split" && panelExts.length > 0
+        ? "split"
+        : "chat";
+
+  const showModeToggle = panelExts.length > 0 || appExts.length > 0;
+  const paneWidth = localPaneWidth ?? liquid.shell.right_pane_width ?? 420;
 
   const isConnected = (p: PlanProvider) => status?.[p]?.state === "authenticated";
 
@@ -352,7 +471,85 @@ function App() {
   ) : null;
 
   const actions = (
-    <div style={{ display: "flex", gap: 6, marginLeft: "auto", marginRight: 6 }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto", marginRight: 6 }}>
+      <LiquidTopbarWidgets actions={bridgeActions} extensions={topbarExts} kv={liquid.kv} />
+      {showModeToggle && (
+        <div
+          data-liquid-mode-toggle="true"
+          style={{
+            display: "inline-flex",
+            borderRadius: 999,
+            border: "1px solid var(--border)",
+            overflow: "hidden",
+            fontSize: 12,
+          }}
+        >
+          <button
+            onClick={() => setLayoutMode("chat")}
+            style={{
+              padding: "4px 9px",
+              border: 0,
+              background: layoutMode === "chat" ? "var(--bubble)" : "transparent",
+              color: layoutMode === "chat" ? "var(--text)" : "var(--muted)",
+              cursor: "pointer",
+            }}
+            type="button"
+          >
+            Chat
+          </button>
+          {panelExts.length > 0 && (
+            <button
+              onClick={() => setLayoutMode("split")}
+              style={{
+                padding: "4px 9px",
+                border: 0,
+                borderLeft: "1px solid var(--border)",
+                background: layoutMode === "split" ? "var(--bubble)" : "transparent",
+                color: layoutMode === "split" ? "var(--text)" : "var(--muted)",
+                cursor: "pointer",
+              }}
+              type="button"
+            >
+              Split
+            </button>
+          )}
+          {activeApp && (
+            <button
+              onClick={() => setLayoutMode("app")}
+              style={{
+                padding: "4px 9px",
+                border: 0,
+                borderLeft: "1px solid var(--border)",
+                background: layoutMode === "app" ? "var(--bubble)" : "transparent",
+                color: layoutMode === "app" ? "var(--text)" : "var(--muted)",
+                cursor: "pointer",
+              }}
+              type="button"
+            >
+              App
+            </button>
+          )}
+        </div>
+      )}
+      {liquid.revision > 0 && (
+        <button
+          data-liquid-undo="true"
+          onClick={handleRollback}
+          style={{
+            fontSize: 12,
+            padding: "4px 10px",
+            borderRadius: 999,
+            border: "1px solid var(--border)",
+            background: "var(--bubble)",
+            color: "var(--text)",
+            cursor: "pointer",
+          }}
+          title="Roll back live UI to previous revision"
+          type="button"
+        >
+          Liquid rev #{liquid.revision} · Undo
+        </button>
+      )}
       {(["codex", "claude", "antigravity"] as const).map((p) => {
         const conn = isConnected(p);
         return (
@@ -378,38 +575,78 @@ function App() {
     </div>
   );
 
+  const sidebarNode =
+    sidebarExts.length > 0 ? (
+      <LiquidSidebarWidgets actions={bridgeActions} extensions={sidebarExts} kv={liquid.kv} />
+    ) : undefined;
+
+  if (layoutMode === "app" && activeApp) {
+    return (
+      <>
+        <LiquidThemeStyle state={liquid} />
+        <LiquidAppCanvas
+          actions={bridgeActions}
+          ext={activeApp}
+          hasPanels={panelExts.length > 0}
+          kv={liquid.kv}
+          onModeChange={setLayoutMode}
+          onUndo={handleRollback}
+          revision={liquid.revision}
+        />
+        <LiquidOverlayWidgets actions={bridgeActions} extensions={overlayExts} kv={liquid.kv} />
+      </>
+    );
+  }
+
   return (
-    <ChatGpt
-      actions={actions}
-      config={config}
-      footer={
-        <span>
-          nanocode-blood · Blood WASM + Cloudflare DO SQLite ·{" "}
-          <a href="https://github.com/nanocodexyz/nanocode-blood" rel="noreferrer" target="_blank">
-            GitHub
-          </a>
-        </span>
-      }
-      heading="What can I help with?"
-      menu={menu}
-      panel={panel}
-      picker={{
-        models: MODELS.map((m) => ({
-          id: m.id,
-          label: m.label,
-          detail:
-            m.provider === "workers-ai"
-              ? m.detail
-              : isConnected(m.provider)
-                ? "✓ Connected · " + m.detail
-                : "Sign in · " + m.detail,
-        })),
-        current: currentModel.id,
-        choose: chooseModel,
-      }}
-      prompts={PROMPTS}
-      title="nanocode-blood"
-    />
+    <div style={{ display: "flex", height: "100%", width: "100%", overflow: "hidden" }}>
+      <LiquidThemeStyle state={liquid} />
+      <div style={{ flex: 1, minWidth: 0, height: "100%" }}>
+        <ChatGpt
+          actions={actions}
+          config={config}
+          footer={
+            <span>
+              nanocode-blood · Blood WASM + Cloudflare DO SQLite ·{" "}
+              <a href="https://github.com/nanocodexyz/nanocode-blood" rel="noreferrer" target="_blank">
+                GitHub
+              </a>
+            </span>
+          }
+          heading={liquid.shell.heading || "What can I help with?"}
+          menu={menu}
+          panel={panel}
+          picker={{
+            models: MODELS.map((m) => ({
+              id: m.id,
+              label: m.label,
+              detail:
+                m.provider === "workers-ai"
+                  ? m.detail
+                  : isConnected(m.provider)
+                    ? "✓ Connected · " + m.detail
+                    : "Sign in · " + m.detail,
+            })),
+            current: currentModel.id,
+            choose: chooseModel,
+          }}
+          prompts={PROMPTS}
+          sidebar={sidebarNode}
+          title={liquid.shell.title || "nanocode-blood"}
+        />
+      </div>
+      {layoutMode === "split" && panelExts.length > 0 && (
+        <LiquidRightPanel
+          actions={bridgeActions}
+          extensions={panelExts}
+          kv={liquid.kv}
+          onClose={() => setLayoutMode("chat")}
+          onWidthChange={(w) => setLocalPaneWidth(w)}
+          width={paneWidth}
+        />
+      )}
+      <LiquidOverlayWidgets actions={bridgeActions} extensions={overlayExts} kv={liquid.kv} />
+    </div>
   );
 }
 

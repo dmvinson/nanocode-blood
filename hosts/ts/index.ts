@@ -76,6 +76,15 @@ export interface WasmExports {
     oLen: number,
     nPtr: number,
   ) => number;
+  nc_liquid?: (
+    sPtr: number,
+    sLen: number,
+    iPtr: number,
+    iLen: number,
+    oPtr: number,
+    oLen: number,
+    nPtr: number,
+  ) => number;
   nc_resume_inspect?: (
     statePtr: number,
     stateLen: number,
@@ -389,6 +398,23 @@ export class NanocodeWasm {
     );
     const { state: nextState, jsonBytes } = decodeLengthPrefixedPair(raw);
     return { state: nextState, reply: JSON.parse(dec.decode(jsonBytes)) as VfsReply };
+  }
+
+  liquid(
+    state: Uint8Array,
+    cmd: Record<string, unknown>,
+  ): { state: Uint8Array; reply: Record<string, unknown> } {
+    const fn = this.ex.nc_liquid;
+    if (typeof fn !== "function") {
+      throw new Error("nc_liquid export is not present in this nanocode.wasm module");
+    }
+    const raw = this.pool.withBytes(state, (sp, sl) =>
+      this.pool.withBytes(enc.encode(JSON.stringify(cmd)), (ip, il) =>
+        this.pool.callOut("nc_liquid", (op, ol, np) => fn(sp, sl, ip, il, op, ol, np)),
+      ),
+    );
+    const { state: nextState, jsonBytes } = decodeLengthPrefixedPair(raw);
+    return { state: nextState, reply: JSON.parse(dec.decode(jsonBytes)) as Record<string, unknown> };
   }
 
   resumeInspect(state: Uint8Array): ResumeSummary {

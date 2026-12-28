@@ -16,6 +16,7 @@ import {
   writeGateWithSpill,
 } from "../../cloudflare/Sql.ts";
 import { createPlanAccount } from "./plans-store.ts";
+import type { LiquidPatch, LiquidState, LiquidStore } from "./liquid.ts";
 
 export interface AiBindingLike {
   run(
@@ -36,18 +37,60 @@ export interface RealChatRequest {
   history?: Array<{ role: "user" | "assistant"; content: string }>;
 }
 
-const SYSTEM_PROMPT = [
-  "You are nanocode-blood, a fast coding agent running inside a Cloudflare Durable Object with a persistent workspace.",
-  "Available tools: exec (Code Mode JavaScript cell), Read, Write, Edit, Grep, Glob, Bash.",
-  "In exec, use async JavaScript with tools.Read({ file_path }), tools.Write({ file_path, content }), tools.Edit({ file_path, old_string, new_string }), tools.Grep({ pattern, path? }), tools.Glob({ prefix? }), tools.Bash({ command }), and text(value).",
-  "Be concise and ground every file/code claim in actual tool execution.",
-].join("\n");
+interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
-const TOOL_SPECS = [
+function buildSystemPrompt(liquidState: LiquidState): string {
+  const lines = [
+    "You are nanocode-blood, a Liquid Software Core (like Pi Roam) running inside a Cloudflare Durable Object with a persistent workspace and live self-modifying UI.",
+    "Workspace tools: exec (Code Mode JS cell), Read, Write, Edit, Grep, Glob, Bash.",
+    "Liquid UI tools: liquid_inspect, liquid_apply, liquid_rollback, liquid_state.",
+    "CRITICAL RULE FOR UI REQUESTS: The live UI is NOT in workspace files — NEVER call Glob, Grep, Read, or Bash to search for UI source files! Whenever the user asks to add or change ANY UI element (right sidebar/split pane, Kanban board, left sidebar widget, theme, topbar pill/clock, floating overlay, interactive app/game/dashboard, or custom tool), call liquid_apply IMMEDIATELY on your first step with { shell: { layout_mode: 'split' }, upsert_extensions: [{ id, name, slot, html, css, js }] }. Changes morph the live browser immediately over SSE.",
+    "Slots: 'panel' (right split-pane sidebar), 'sidebar' (left sidebar), 'topbar' (compact header pill), 'overlay' (floating corner widget), 'app' (full-canvas view), 'theme' (live CSS overrides).",
+    "ChatGPT CSS vars for theme_css: .gpt { --bg, --sidebar, --text, --muted, --faint, --hover, --bubble, --border, --composer, --code, --code-bar, --send, --send-text }.",
+    "Inside every widget's JS, window.nc is pre-injected: nc.state.get(key), nc.state.set(key, val), nc.state.watch((kv) => ...), nc.send(prompt) (sends a chat message to you), nc.apply(patch).",
+    "In exec, use async JavaScript with tools.Read, tools.Write, tools.Edit, tools.Grep, tools.Glob, tools.Bash, tools.liquid_inspect, tools.liquid_apply, tools.liquid_state, and text(value).",
+    "Be concise and ground every claim in actual tool execution.",
+  ];
+
+  const activeExts = liquidState.extensions.filter((e) => e.enabled);
+  if (liquidState.revision > 0 || activeExts.length > 0) {
+    const extSummary = activeExts.map((e) => e.id + "(" + e.slot + ")").join(", ") || "none";
+    const kvKeys = Object.keys(liquidState.kv).join(", ") || "none";
+    lines.push(
+      "Current Liquid state: revision=" +
+        liquidState.revision +
+        ", layout=" +
+        (liquidState.shell.layout_mode ?? "chat") +
+        ", active_extensions=[" +
+        extSummary +
+        "], kv_keys=[" +
+        kvKeys +
+        "].",
+    );
+  }
+
+  if (liquidState.errors.length > 0) {
+    const recent = liquidState.errors
+      .slice(-5)
+      .map((e) => "- [" + e.ext_id + "] " + e.message + (e.source ? " (" + e.source + ")" : ""))
+      .join("\n");
+    lines.push(
+      "RECENT BROWSER WIDGET ERRORS (inspect and fix with liquid_apply + clear_errors: true if relevant):\n" + recent,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+const BASE_TOOL_SPECS: ToolSpec[] = [
   {
     name: "exec",
     description:
-      "Run async JavaScript in an isolated Code Mode cell with tools.Read, tools.Write, tools.Edit, tools.Grep, tools.Glob, tools.Bash, and text(value).",
+      "Run async JavaScript in an isolated Code Mode cell with tools.Read, tools.Write, tools.Edit, tools.Grep, tools.Glob, tools.Bash, tools.liquid_*, and text(value).",
     parameters: {
       type: "object",
       properties: { code: { type: "string", description: "Async JavaScript code to run." } },
@@ -111,9 +154,102 @@ const TOOL_SPECS = [
       required: ["command"],
     },
   },
+  {
+    name: "liquid_inspect",
+    description: "Inspect the current Liquid UI state (revision, shell, extensions, KV keys, recent browser errors).",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "liquid_apply",
+    description:
+      "Atomically morph the live UI: update shell (theme_css, layout_mode: chat|split|app, right_pane_width, title, heading, active_app_id), upsert/remove/toggle extensions in any slot (sidebar, panel, topbar, overlay, app, theme), update KV state, or register a custom server-side tool (tool_name + tool_code).",
+    parameters: {
+      type: "object",
+      properties: {
+        shell: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            heading: { type: "string" },
+            theme_css: { type: "string" },
+            layout_mode: { type: "string", enum: ["chat", "split", "app"] },
+            right_pane_width: { type: "number" },
+            sidebar_open: { type: "boolean" },
+            active_app_id: { type: "string" },
+          },
+        },
+        upsert_extensions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+              description: { type: "string" },
+              slot: { type: "string", enum: ["sidebar", "panel", "topbar", "overlay", "app", "theme"] },
+              enabled: { type: "boolean" },
+              html: { type: "string" },
+              css: { type: "string" },
+              js: { type: "string" },
+              tool_name: { type: "string" },
+              tool_description: { type: "string" },
+              tool_schema: { type: "object" },
+              tool_code: { type: "string" },
+            },
+            required: ["id"],
+          },
+        },
+        remove_extensions: { type: "array", items: { type: "string" } },
+        toggle_extensions: { type: "object" },
+        kv_set: { type: "object" },
+        kv_delete: { type: "array", items: { type: "string" } },
+        clear_errors: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "liquid_rollback",
+    description: "Atomically roll back the live UI and extensions to the previous revision (or a specific to_revision).",
+    parameters: {
+      type: "object",
+      properties: {
+        to_revision: { type: "number", description: "Optional target revision number (e.g. 0 to reset)." },
+      },
+    },
+  },
+  {
+    name: "liquid_state",
+    description: "Read or mutate shared reactive KV state synced two-way with live browser widgets (window.nc.state).",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["get", "set", "delete", "list"] },
+        key: { type: "string" },
+        value: {},
+        entries: { type: "object" },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
-const EXTERNAL_TOOLS = new Set(["exec", "Write", "Edit", "Bash"]);
+const EXTERNAL_TOOLS = new Set(["exec", "Write", "Edit", "Bash", "liquid_apply", "liquid_rollback"]);
+
+function buildToolSpecs(liquid: LiquidStore): ToolSpec[] {
+  const dyn = liquid.getDynamicTools();
+  if (dyn.length === 0) return BASE_TOOL_SPECS;
+  const seen = new Set(BASE_TOOL_SPECS.map((t) => t.name));
+  const extra: ToolSpec[] = [];
+  for (const d of dyn) {
+    if (seen.has(d.name)) continue;
+    seen.add(d.name);
+    extra.push({ name: d.name, description: d.description, parameters: d.parameters });
+  }
+  return [...BASE_TOOL_SPECS, ...extra];
+}
 
 interface ToolCall {
   id: string;
@@ -143,6 +279,8 @@ async function executeRealTool(
   ctx: {
     wasm: NanocodeWasm;
     sql: SqlHost;
+    liquid: LiquidStore;
+    emit: SseEmit;
     loader?: WorkerLoaderLike;
     sessionId: string;
     epoch: number;
@@ -151,7 +289,9 @@ async function executeRealTool(
 ): Promise<{ output: string; isError: boolean; gatesCommitted: number }> {
   let gatesCommitted = 0;
 
-  if (EXTERNAL_TOOLS.has(tool.name)) {
+  const dynTool = ctx.liquid.getDynamicTools().find((d) => d.name === tool.name);
+
+  if (EXTERNAL_TOOLS.has(tool.name) || dynTool) {
     ctx.seqRef.seq++;
     writeGateWithSpill(ctx.sql, {
       seq: ctx.seqRef.seq,
@@ -179,6 +319,58 @@ async function executeRealTool(
   });
 
   const runDirect = async (name: string, args: Record<string, unknown>): Promise<string> => {
+    if (name === "liquid_inspect") {
+      const st = ctx.liquid.getState();
+      return JSON.stringify(
+        {
+          revision: st.revision,
+          shell: st.shell,
+          extensions: st.extensions.map((e) => ({
+            id: e.id,
+            name: e.name,
+            slot: e.slot,
+            enabled: e.enabled,
+            version: e.version,
+            tool_name: e.tool_name,
+          })),
+          kv_keys: Object.keys(st.kv),
+          errors: st.errors,
+        },
+        null,
+        2,
+      );
+    }
+    if (name === "liquid_apply") {
+      const next = ctx.liquid.apply(args as unknown as LiquidPatch);
+      ctx.emit("liquid", next);
+      return JSON.stringify({
+        ok: true,
+        revision: next.revision,
+        layout_mode: next.shell.layout_mode ?? "chat",
+        extensions: next.extensions.map((e) => ({ id: e.id, slot: e.slot, enabled: e.enabled, version: e.version })),
+      });
+    }
+    if (name === "liquid_rollback") {
+      const toRev = typeof args.to_revision === "number" ? args.to_revision : undefined;
+      const res = ctx.liquid.rollback(toRev);
+      if (!res.ok) throw new Error(res.error || "Rollback failed");
+      ctx.emit("liquid", res.state);
+      return JSON.stringify({ ok: true, revision: res.state.revision, rolled_back_to: res.rolled_back_to });
+    }
+    if (name === "liquid_state") {
+      const res = ctx.liquid.kvOp(
+        args as {
+          action?: "get" | "set" | "delete" | "list";
+          key?: string;
+          value?: unknown;
+          entries?: Record<string, unknown>;
+        },
+      );
+      if (args.action === "set" || args.action === "delete") {
+        ctx.emit("liquid", res.state);
+      }
+      return JSON.stringify({ ok: true, value: res.value, keys: res.keys });
+    }
     if (name === "Read") {
       const fp = normalizePath(String(args.file_path ?? args.path ?? ""));
       const r = await vfsFs.read(fp);
@@ -224,8 +416,10 @@ async function executeRealTool(
   };
 
   try {
-    if (tool.name === "exec") {
-      const code = String(tool.args.code ?? "");
+    if (tool.name === "exec" || dynTool) {
+      const code = dynTool
+        ? "const args = " + JSON.stringify(tool.args ?? {}) + ";\n" + dynTool.code
+        : String(tool.args.code ?? "");
       const cellRes = await runCodeModeCell({
         cellId: tool.id,
         code,
@@ -311,11 +505,13 @@ function safeParseJson(str: string): Record<string, unknown> {
 async function streamWorkersAi(
   ai: AiBindingLike,
   model: string,
+  systemPrompt: string,
+  toolSpecs: ToolSpec[],
   messages: ConvMessage[],
   emit: SseEmit,
   stepIdx: number,
 ): Promise<ModelStepResult> {
-  const openAiMsgs: Array<Record<string, unknown>> = [{ role: "system", content: SYSTEM_PROMPT }];
+  const openAiMsgs: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
   for (const m of messages) {
     if (m.role === "user") {
       openAiMsgs.push({ role: "user", content: m.content });
@@ -338,7 +534,7 @@ async function streamWorkersAi(
     }
   }
 
-  const tools = TOOL_SPECS.map((t) => ({
+  const tools = toolSpecs.map((t) => ({
     type: "function",
     function: { name: t.name, description: t.description, parameters: t.parameters },
   }));
@@ -441,6 +637,8 @@ async function streamWorkersAi(
 async function streamCodexPlan(
   account: Plans.Account,
   model: string,
+  systemPrompt: string,
+  toolSpecs: ToolSpec[],
   messages: ConvMessage[],
   emit: SseEmit,
   stepIdx: number,
@@ -472,9 +670,9 @@ async function streamCodexPlan(
     body: new TextEncoder().encode(
       JSON.stringify({
         model,
-        instructions: SYSTEM_PROMPT,
+        instructions: systemPrompt,
         input,
-        tools: TOOL_SPECS.map((t) => ({
+        tools: toolSpecs.map((t) => ({
           type: "function",
           name: t.name,
           description: t.description,
@@ -549,6 +747,8 @@ async function streamCodexPlan(
 async function streamClaudePlan(
   account: Plans.Account,
   model: string,
+  systemPrompt: string,
+  toolSpecs: ToolSpec[],
   messages: ConvMessage[],
   emit: SseEmit,
   stepIdx: number,
@@ -596,10 +796,10 @@ async function streamClaudePlan(
         max_tokens: 4096,
         system: [
           { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
-          { type: "text", text: SYSTEM_PROMPT },
+          { type: "text", text: systemPrompt },
         ],
         messages: anthMsgs,
-        tools: TOOL_SPECS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
+        tools: toolSpecs.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
         stream: true,
       }),
     ),
@@ -658,6 +858,8 @@ async function streamClaudePlan(
 async function streamAntigravityPlan(
   account: Plans.Account,
   model: string,
+  systemPrompt: string,
+  toolSpecs: ToolSpec[],
   messages: ConvMessage[],
   emit: SseEmit,
   stepIdx: number,
@@ -693,11 +895,11 @@ async function streamAntigravityPlan(
       JSON.stringify({
         model,
         request: {
-          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
           tools: [
             {
-              functionDeclarations: TOOL_SPECS.map((t) => ({
+              functionDeclarations: toolSpecs.map((t) => ({
                 name: t.name,
                 description: t.description,
                 parameters: t.parameters,
@@ -756,13 +958,14 @@ export function runRealChatStream(opts: {
   req: RealChatRequest;
   wasm: NanocodeWasm;
   sql: SqlHost;
+  liquid: LiquidStore;
   epoch: number;
   ai?: AiBindingLike;
   loader?: WorkerLoaderLike;
   planAccount?: Plans.Account;
 }): Response {
   const enc = new TextEncoder();
-  const { sessionId, req, wasm, sql, epoch, ai, loader } = opts;
+  const { sessionId, req, wasm, sql, liquid, epoch, ai, loader } = opts;
   const planAccount = opts.planAccount ?? createPlanAccount(sql, req.visitorId);
 
   const stream = new ReadableStream({
@@ -803,15 +1006,17 @@ export function runRealChatStream(opts: {
         ];
 
         for (let step = 0; step < 8; step++) {
+          const systemPrompt = buildSystemPrompt(liquid.getState());
+          const toolSpecs = buildToolSpecs(liquid);
           let result: ModelStepResult;
           if (req.provider === "workers-ai") {
-            result = await streamWorkersAi(ai!, req.model, conv, emit, step);
+            result = await streamWorkersAi(ai!, req.model, systemPrompt, toolSpecs, conv, emit, step);
           } else if (req.provider === "codex") {
-            result = await streamCodexPlan(planAccount, req.model, conv, emit, step);
+            result = await streamCodexPlan(planAccount, req.model, systemPrompt, toolSpecs, conv, emit, step);
           } else if (req.provider === "claude") {
-            result = await streamClaudePlan(planAccount, req.model, conv, emit, step);
+            result = await streamClaudePlan(planAccount, req.model, systemPrompt, toolSpecs, conv, emit, step);
           } else {
-            result = await streamAntigravityPlan(planAccount, req.model, conv, emit, step);
+            result = await streamAntigravityPlan(planAccount, req.model, systemPrompt, toolSpecs, conv, emit, step);
           }
 
           conv.push({
@@ -825,7 +1030,7 @@ export function runRealChatStream(opts: {
           for (const tc of result.toolCalls) {
             emit("tool_start", { call_id: tc.id, name: tc.name, args: tc.args });
             const t0 = performance.now();
-            const res = await executeRealTool(tc, { wasm, sql, loader, sessionId, epoch, seqRef });
+            const res = await executeRealTool(tc, { wasm, sql, liquid, emit, loader, sessionId, epoch, seqRef });
             const durNs = Math.max(1000, Math.round((performance.now() - t0) * 1e6));
             totalGates += res.gatesCommitted;
             emit("tool_end", {
