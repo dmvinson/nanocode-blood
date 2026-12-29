@@ -105,8 +105,85 @@ aside > a,
   font-size: 14px;
   color: var(--muted);
 }
-#approvals {
+#actions {
+  display: flex;
+  align-items: center;
   justify-self: end;
+}
+#settings {
+  color: var(--muted);
+  font-size: 14px;
+  padding: 9px;
+}
+#preferences {
+  width: min(380px, 94vw);
+  padding: 0 8px 10px;
+  overflow: auto;
+}
+#preferences > a, #preferences summary {
+  cursor: pointer;
+  padding: 12px 16px;
+}
+#preferences details {
+  border-top: var(--line);
+  color: var(--muted);
+  margin-top: 8px;
+}
+#diagnostics { margin-left: 18px; }
+dialog {
+  background: #141414;
+  color: inherit;
+  border: var(--line);
+  border-radius: 16px;
+  padding: 0;
+  width: min(620px, 96vw);
+  max-height: 85dvh;
+}
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog::backdrop {
+  background: #000a;
+}
+dialog p,
+#events {
+  padding: 0 18px;
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+#diagnosticStatus:empty {
+  display: none;
+}
+#diagnosticRun {
+  margin: 0 18px 12px;
+  width: auto;
+}
+#events {
+  overflow: auto;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+#events > div {
+  padding: 12px 0;
+  border-top: var(--line);
+}
+#events b {
+  display: block;
+  color: white;
+}
+#events code {
+  display: inline-block;
+  margin-left: 10px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+#events .hint {
+  color: #ffca89;
+}
+dialog .bar button {
+  padding: 8px;
 }
 a:hover,
 button:hover,

@@ -1,0 +1,37 @@
+namespace relay.scenarios
+
+priv fn size() -> u32 { 3 * 4 * 5 }
+
+@export("scenario_count")
+pub fn scenario_count() -> u32 { size() }
+
+priv fn slot(seed: u32, index: u32) -> u32 {
+    let count = size()
+    // All four strides (7, 17, 37, 47) are coprime to 60.
+    let order = seed / count
+    let stride = 7 + 10 * (order % 2) + 30 * ((order / 2) % 2)
+    (seed % count + (index % count) * stride) % count
+}
+
+@export("scenario_provider")
+pub fn scenario_provider(seed: u32, index: u32) -> u32 { slot(seed, index) % 3 }
+
+@export("scenario_split")
+pub fn scenario_split(seed: u32, index: u32) -> u32 { slot(seed, index) / 3 % 4 }
+
+@export("scenario_fault")
+pub fn scenario_fault(seed: u32, index: u32) -> u32 { slot(seed, index) / 12 }
+
+@export("scenario_check")
+pub fn scenario_check(seed: u32) -> u32 {
+    loop (i: u32 = 0, seen: u64 = 0) {
+        if i == scenario_count() { break 1 }
+        let provider = scenario_provider(seed, i)
+        let split = scenario_split(seed, i)
+        let fault = scenario_fault(seed, i)
+        if provider >= 3 || split >= 4 || fault >= 5 { break 0 }
+        let bit: u64 = 1 << (provider + 3 * split + 12 * fault).to_u64()
+        if (seen & bit) != 0 { break 0 }
+        continue(i + 1, seen | bit)
+    }
+}

@@ -24,9 +24,33 @@ Open Apps → Connections and add the sample server. Set Scout's `weather` to Au
 
 In a live workspace use the web client to add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
 
-Each tool starts off for every bot. Only give Auto to trusted servers: the server supplies its own read-only hint. Other tools require a decision on every call. Refreshing a changed tool removes its grant. Chat can request one tool per turn in a bot's own DM; groups inherit no grants. A tool result is displayed directly, without another model turn. If delivery is uncertain, check the remote service before repeating the action.
+Each tool starts off for every bot. Only give Auto to trusted servers: the server supplies its own read-only hint. Other tools require a decision on every call. Refreshing a changed tool removes its grant. A bot can make up to six sequential MCP calls in its own DM. Groups inherit no MCP grants. Relay returns results to the selected provider, including after approval. If delivery is uncertain, check the remote service before repeating the action.
+
+## Accounts and conversation history
+
+Choose a [workspace account](provider/README.md) per bot. Each device authenticates separately to the workspace. Claude and Zen keys persist across Worker restarts. A managed ChatGPT session is shared only while the credential object stays in memory.
+
+Relay sends the provider recent complete turns and hierarchical excerpts of earlier turns, within a 64 kB serialized history budget. The current prompt, attachment and shared facts are separate. Up to twelve history reads per turn can search, zoom or look up UTC dates. These reads require no MCP grant and operate only on authorized history. A nonmember receiving a reassigned prompt gets no history. Revoking a fact invalidates pending tool requests that depend on it. It cannot recall data a provider already received.
+
+The first write to an older workspace converts its inline transcript into separate message and run records. Back up the workspace before rollout: older Workers cannot read the new layout. Full sync and history selection still read the whole transcript. `node runtime/history.sim.mjs 42` exercises conversion, restart, replay, exact recall and revocation with synthetic conversations.
+
+## Trace a send privately
+
+Open Settings → Debug → Message diagnostics on web, iPhone or Mac. Refresh to fetch recent server events. Select a run on web or match its short ID across devices. A retry or approval resume keeps the run and starts another attempt. A repeated receipt has no attempt because the original attempt may already have ended.
+
+Read from the bottom up. Auth measures the Worker’s successful owner check. Dispatch is the enqueue response; claim measures time from queueing to the Run starting. First delta and provider duration both start at the stream call and include any intervening tool work. The Run sends those timings with its result, so they can be absent during a stall. Pending means check Approvals; uncertain means verify the remote action before retrying. Publish completed means the Workspace saved the result. Check device sync and Blood render next. Render measures view generation, not pixels appearing on screen. Notification OK means APNs accepted the request, not that a phone displayed it.
+
+`GET /api/diagnostics` requires owner access and returns only event names, outcomes, timestamps, durations and opaque run/attempt IDs. No client events are uploaded. Each client keeps up to 128 events in memory. The Workspace keeps one bounded snapshot of 128 events, at most eight unrelated to a run. Events expire from view after 24 hours; old snapshot bytes are replaced at the next checkpoint, not by a scheduled purge. Claims, publication, cancellation and attempted push delivery checkpoint the buffer. Eviction can lose later events. Diagnostics never change the conversation revision. Automatic Worker logs and tracing are disabled to keep request URLs out of telemetry.
 
 ## What the checks cover
+
+`npm run verify` checks the production Blood transition function against an independent protocol for all 140 combinations of state, event and attempt validity. Every reachable state has a path to completion. This assumes the host reports attempt validity correctly and preserves state on rejection. It does not guarantee fair scheduling or eventual delivery.
+
+The same command samples 64 Blood `std.Tape` schedules of 64 plugin commands. After each command it checks draft approvals, simulated receipts and private recall. An edit must invalidate approval even when a later edit restores the original text. From `plugins/`, use `blood test --offline --seed 7 domain/scenario_tests.blood` or replace `--seed 7` with `--replay` and the failing tape token.
+
+After `npm run build`, `npm run simulate` runs 16 schedules twice through the Worker objects, Blood kernel and shared Wasm chat view. Replay one with `RELAY_SEED=7 npm run simulate`. The host controls time, IDs, alarm order, restarts and provider faults. It checks prompt/reply ordering, retries, duplicate deliveries and stale streams against synthetic owner data. These are sampled schedules. Real Cloudflare persistence, network behavior and native rendering need separate checks.
+
+After `npm run build`, run `node runtime/replay-diagnostics.mjs 42` with any unsigned 32-bit seed. It drives Worker routing, Workspace and Run, the fixture MCP manager and the Blood view twice with a controlled clock, IDs, storage, alarms and provider. It checks trace equality, retry and approval correlation, recovery from lost RPCs, timing, privacy and retention. The separate exhaustive check covers every reachable size, ambient count, oldest ambient index and incoming event class in the compiled Blood eviction policy. It does not prove the host, network or provider correct.
 
 `node acceptance.mjs` uses a separate local Wrangler workspace and restarts the Worker against the same SQLite storage. It exercises signed-out access, parallel runs, reconnection, app state, sharing, revocation, editing an approved draft and retrying simulated delivery. Run it after building the client and both Worker modules.
 

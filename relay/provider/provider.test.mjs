@@ -99,6 +99,7 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
       if (req.url === 'https://auth.openai.com/.well-known/jwks.json') {
         return Response.json({ keys: [{ ...await exportJWK(publicKey), kid: 'fixture' }] })
       }
+      if (req.url === 'https://auth.openai.com/api/accounts/oauth/revoke') return new Response(null)
       if (req.url === 'https://auth.openai.com/api/accounts/oauth/token') {
         const fields = new URLSearchParams(await req.text())
         assert.equal(fields.get('client_id'), 'issued')
@@ -136,14 +137,15 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
       const body = await req.json()
       assert.equal(body.store, false)
       assert.equal(body.stream, true)
-      assert.equal(body.tools[0].name, 'create_pack_list')
-      assert.equal(body.tools[0].strict, true)
-      assert.deepEqual(body.tools[0].parameters.required, ['items'])
+      const tools = body.tools[0].tools
+      assert.equal(tools[0].name, 'create_pack_list')
+      assert.equal(tools[0].strict, true)
+      assert.deepEqual(tools[0].parameters.required, ['items'])
       const item = { type: 'function_call', call_id: 'c1', name: 'create_pack_list', arguments: '{"items":["Coastal windbreaker"]}' }
-      if (body.tools.length > 1) {
+      if (tools.length > 1) {
         assert.equal(body.parallel_tool_calls, false)
-        assert.notEqual(body.tools[1].name, body.tools[2].name)
-        item.name = body.tools[2].name
+        assert.notEqual(tools[1].name, tools[2].name)
+        item.name = tools[2].name
         item.arguments = JSON.stringify({ text: 'Meet at noon' })
       }
       const frames = [
@@ -198,7 +200,7 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
   assert.deepEqual(partial.events.map(e => e.type), ['delta', 'delta'])
   await get(credential, 'DELETE')
   assert.equal((await get('/chat')).status, 502)
-  assert.equal(requests, 10)
+  assert.equal(requests, 11)
 })
 
 test('Responses replays auto and approved calls, without executing a pending action twice', async t => {
@@ -250,7 +252,7 @@ test('Responses replays auto and approved calls, without executing a pending act
     assert.deepEqual(await chat({ attachment, continuation, toolResult, tools: [...tools].reverse() }),
       [{ type: 'delta', text: `**${toolResult}**` }])
     assert.deepEqual(bodies.at(-1).input, [...bodies[1].input, note, { type: 'function_call_output', call_id: 'b', output: toolResult }])
-    assert.match(bodies.at(-1).tools[2].description, /post_note/)
+    assert.match(bodies.at(-1).tools[0].tools[2].description, /post_note/)
   }
   for (const [next, error] of [
     [[weather], 'Duplicate call ID'],

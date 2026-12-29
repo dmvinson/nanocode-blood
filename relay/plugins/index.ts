@@ -1,4 +1,5 @@
 import type { AppCommand, Plugin, State } from '../contract.ts'
+import { historyFor, visibleTurns } from '../runtime/history.ts'
 import module from './dist/plugins.wasm'
 
 export const plugins: Plugin[] = [
@@ -84,7 +85,9 @@ export function searchFor(state: State, threadId: string, botId: string, query: 
 }
 
 export function summaryFor(state: State, threadId: string, botId: string): string {
-  return searchFor(state, threadId, botId, '').slice(-5).join('\n')
+  const { memories, canRead } = botContext(state, threadId, botId)
+  const history = historyFor(state, visibleTurns(state, canRead))
+  return [...memories, ...history.map(m => m.text)].join('\n')
 }
 
 export function initialState(fixtures: boolean): State {

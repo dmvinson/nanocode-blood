@@ -7,7 +7,11 @@ import { servers } from '../mcp/stdio/index'
 import { applyCommand, botContext, initialState, plugins } from '../plugins/index'
 import { readExecutor, providerFor } from '../provider/index'
 import type { Env } from './index'
+import { Diagnostics } from './diagnostics'
 import { notificationRequest, notifyCompletion } from './notifications'
+import { historyFor, visibleTurns } from './history'
+import { historyTools, retrieve } from './retrieval'
+import { loadState, saveState } from './transcript'
 import kernel from './dist/kernel.wasm'
 
 type Task = State['runs'][number]
@@ -15,6 +19,7 @@ type Assignment = { id: string; attempt: string; messageId: string; ledger?: str
 type Receipt = { runId: string; botId?: string } | { type: 'pack.add' | 'expense.add'; label: string; cost?: number }
 type Checkpoint = { continuation: string; toolResult?: string }
 type Output = { text: string; pack: boolean; items?: string[]; failed: boolean; code?: 'connect'
+  timing?: { start: number; end: number; first?: number; lostProgress?: boolean; connect?: boolean }
   approval?: { requestId: string; continuation: string; step: number } }
 const statuses: Task['status'][] = ['queued', 'running', 'completed', 'cancelled', 'failed', 'waiting']
 const events = ['submit', 'start', 'cancel', 'reassign', 'progress', 'complete', 'fail', 'wait', 'resume', 'retry'] as const
@@ -37,6 +42,7 @@ function validAttachment(file: Attachment) {
 }
 
 export class Workspace extends DurableObject<Env> {
+  private diagnostics = new Diagnostics(this.ctx.storage.kv)
   private deciding = new Set<string>()
   private mcp = new Manager(this.ctx, transport(this.env), {
     fixtures: this.env.RELAY_FIXTURES === '1', servers: servers(this.env),
@@ -55,7 +61,7 @@ export class Workspace extends DurableObject<Env> {
 
   // SQLite's synchronous KV API keeps each read/modify/write in one input gate.
   private state(): State {
-    const state = this.ctx.storage.kv.get<State>('state') ?? initialState(this.env.RELAY_FIXTURES === '1')
+    const state = loadState(this.ctx.storage.kv) ?? initialState(this.env.RELAY_FIXTURES === '1')
     for (const run of state.runs) run.messageId ??= this.ctx.storage.kv.get<Assignment>(run.id)?.messageId
     return state
   }
@@ -66,7 +72,7 @@ export class Workspace extends DurableObject<Env> {
 
   private save(state: State) {
     state.revision++
-    this.ctx.storage.kv.put('state', state)
+    saveState(this.ctx.storage.kv, state)
     for (const socket of this.ctx.getWebSockets()) {
       try { socket.send(JSON.stringify({ revision: state.revision })) } catch { /* disconnected */ }
     }
@@ -74,6 +80,12 @@ export class Workspace extends DurableObject<Env> {
 
   override async fetch(request: Request) {
     const url = new URL(request.url)
+    const started = Date.now()
+    if (url.pathname === '/api/diagnostics') return this.diagnostics.response()
+    const authenticated = (a: Assignment) => {
+      if (request.headers.has('X-Relay-Auth-Ms'))
+        this.diagnostics.record('auth', 'ok', a, Number(request.headers.get('X-Relay-Auth-Ms')), started)
+    }
     if (url.pathname === '/api/notifications') return notificationRequest(request, this.ctx, this.env)
     const error = (status: number, error: string) => Response.json({ error }, { status })
     if (url.pathname === '/api/events') {
@@ -81,20 +93,32 @@ export class Workspace extends DurableObject<Env> {
       const [client, server] = Object.values(new WebSocketPair())
       this.ctx.acceptWebSocket(server)
       server.send(JSON.stringify({ revision: this.state().revision }))
+      this.diagnostics.record('socket', 'ok')
       return new Response(null, { status: 101, webSocket: client })
     }
     if (url.pathname === '/api/mcp') {
       const command = await request.json<McpCommand>().catch(() => null)
       if (!command || typeof command.type !== 'string') return error(400, 'Invalid command')
-      const bots = this.state().bots.map(b => b.id)
+      const state = this.state()
+      const bots = state.bots.map(b => b.id)
       if (command.type === 'decide') {
         if (this.deciding.has(command.requestId)) return error(400, 'Decision in progress')
         this.deciding.add(command.requestId)
       }
       try {
+        // Secure a wakeup before allowing a non-repeatable write. Retry only
+        // the alarm, never the decision; an outage leaves approval pending.
+        if (command.type === 'decide' && state.runs.some(r => r.status === 'waiting' && r.requestId === command.requestId)) {
+          for (let tries = 0; ; tries++) {
+            try { await this.ctx.storage.setAlarm(Date.now()); break }
+            catch { if (tries === 2) return error(503, 'Could not schedule approval. Try again.') }
+          }
+        }
         const reply = await this.mcp.execute(command, bots, url.origin + '/mcp-callback')
+        this.diagnostics.record('mcp', reply.request?.status ?? 'ok', undefined, Date.now() - started)
         return Response.json(reply, { headers: { 'cache-control': 'no-store' } })
       } catch (e) {
+        this.diagnostics.record('mcp', 'failed', undefined, Date.now() - started)
         return error(400, e instanceof Error ? e.message : 'Connection failed')
       } finally {
         if (command.type === 'decide') this.deciding.delete(command.requestId)
@@ -102,6 +126,7 @@ export class Workspace extends DurableObject<Env> {
     }
     if (request.method === 'GET') {
       const state = this.state()
+      if (url.searchParams.get('since') !== String(state.revision)) this.diagnostics.record('sync', 'ok')
       return url.searchParams.get('since') === String(state.revision)
         ? new Response(null, { status: 204 }) : this.ownerView(state)
     }
@@ -128,7 +153,11 @@ export class Workspace extends DurableObject<Env> {
             (cmd.attachment === undefined || validAttachment(cmd.attachment)) &&
             message.attachment?.name === cmd.attachment?.name && message.attachment?.type === cmd.attachment?.type &&
             (!message.attachment || kv.get('file:' + message.id) === cmd.attachment?.data)
-        return matches ? this.ownerView(state) : error(409, 'clientId already used')
+        // A late receipt can refer to an older attempt than the current assignment.
+        if (!matches) return error(409, 'clientId already used')
+        this.diagnostics.record(cmd.type === 'run.retry' ? 'retry' : 'send', 'replay', { id: receipt.runId })
+        if (state.runs.some(r => r.id === receipt.runId && r.status === 'queued')) await this.ctx.storage.setAlarm(Date.now())
+        return this.ownerView(state)
       }
     }
     switch (cmd.type) {
@@ -141,12 +170,15 @@ export class Workspace extends DurableObject<Env> {
         }
         const id = crypto.randomUUID()
         const messageId = crypto.randomUUID()
-        // Keep binaries out of the single bounded state row rewritten on every delta.
+        // Keep binaries out of the transcript and the owner response.
         if (attachment) kv.put('file:' + messageId, attachment.data)
-        state.messages.push({ id: messageId, threadId, author: 'user', text, clientId,
+        state.messages.push({ id: messageId, threadId, author: 'user', text, clientId, createdAt: Date.now(),
           attachment: attachment && { name: attachment.name, type: attachment.type, data: '' } })
         state.runs.push({ id, messageId, threadId, botId, text: '', status: next(undefined, 'submit') })
-        kv.put(id, { id, messageId, attempt: crypto.randomUUID() })
+        const assignment = { id, messageId, attempt: crypto.randomUUID() }
+        kv.put(id, assignment)
+        authenticated(assignment)
+        this.diagnostics.record('send', 'queued', assignment)
         if (clientId) kv.put('client:' + clientId, { runId: id, botId })
         dispatch = true
         break
@@ -176,9 +208,15 @@ export class Workspace extends DurableObject<Env> {
         }
         if (cmd.type !== 'run.cancel') {
           assignment.ledger ??= assignment.attempt
-          kv.put(task.id, { ...assignment, attempt: crypto.randomUUID() })
+          assignment.attempt = crypto.randomUUID()
+          kv.put(task.id, assignment)
           dispatch = true
         }
+        authenticated(assignment)
+        if (cmd.type === 'run.cancel') {
+          this.diagnostics.record('cancel', 'cancelled', assignment)
+          this.diagnostics.checkpoint()
+        } else this.diagnostics.record(cmd.type === 'run.retry' ? 'retry' : 'reassign', 'queued', assignment)
         delete task.code
         delete task.requestId
         task.status = status
@@ -193,7 +231,7 @@ export class Workspace extends DurableObject<Env> {
         const text = await readExecutor(this.env).catch(() => null)
         if (!text) return error(502, 'Executor read unavailable')
         state = this.state() // Do not overwrite commands received during the read.
-        state.messages.push({ id: crypto.randomUUID(), author: thread.id, threadId: thread.id, text })
+        state.messages.push({ id: crypto.randomUUID(), author: thread.id, threadId: thread.id, text, createdAt: Date.now() })
         break
       }
       default:
@@ -205,13 +243,19 @@ export class Workspace extends DurableObject<Env> {
             cost: cmd.type === 'expense.add' ? cmd.cost : undefined })
         }
         if (cmd.type === 'memory.share' || cmd.type === 'memory.revoke') {
+          if (cmd.type === 'memory.revoke') {
+            // A provider may disconnect after requesting approval but before
+            // saving its checkpoint. Invalidate by request, not waiting run.
+            this.mcp.invalidate(r => r.botId === cmd.botId && (!r.memoryIds || r.memoryIds.includes(cmd.memoryId)))
+            dispatch = state.runs.some(r => r.status === 'waiting')
+          }
           const fact = state.memories.find(m => m.id === cmd.memoryId)!
           const source = state.bots.find(b => b.id === fact.botId)!
           // History survives revocation, so record the handoff without copying the fact.
           const text = cmd.type === 'memory.share'
             ? `I can now use a memory from ${source.name} in this conversation.`
             : `You revoked access to a memory from ${source.name}.`
-          state.messages.push({ id: crypto.randomUUID(), threadId: cmd.botId, author: cmd.botId, text })
+          state.messages.push({ id: crypto.randomUUID(), threadId: cmd.botId, author: cmd.botId, text, createdAt: Date.now() })
         }
     }
     this.save(state)
@@ -229,20 +273,24 @@ export class Workspace extends DurableObject<Env> {
     let deciding = false
     for (const task of waiting) {
       const request = requests.find(r => r.id === task.requestId)
-      if (!request || request.status === 'pending' || request.status === 'running') continue
+      if (!request) continue
       // MCP marks a write uncertain before network I/O. Only after a restart
       // with no live decision is that marker itself the final result.
       if (this.deciding.has(request.id)) {
         deciding = true
         continue
       }
+      if (request.status === 'pending' || request.status === 'running') continue
       const pending = kv.get<NonNullable<Output['approval']>>('pending:' + task.id)!
       const toolResult = toolOutput(request.tool, request)
       kv.put('resume:' + task.id, { continuation: pending.continuation, toolResult })
       kv.delete('pending:' + task.id)
       const assignment = kv.get<Assignment>(task.id)!
+      this.diagnostics.record('approval', request.status, assignment)
       assignment.ledger ??= assignment.attempt
-      kv.put(task.id, { ...assignment, attempt: crypto.randomUUID(), step: pending.step })
+      const resumedAttempt = { ...assignment, attempt: crypto.randomUUID(), step: pending.step }
+      kv.put(task.id, resumedAttempt)
+      this.diagnostics.record('resume', 'queued', resumedAttempt)
       task.status = next(task, 'resume')
       delete task.requestId
       resumed = true
@@ -253,7 +301,15 @@ export class Workspace extends DurableObject<Env> {
     // Keep retrying dispatch until a Run claims its assignment, even if the
     // first delivery or the response to it is lost.
     await this.ctx.storage.setAlarm(Date.now() + 5000)
-    await Promise.allSettled(queued.map(a => this.env.RUNS.getByName(a.attempt).enqueue(a)))
+    await Promise.allSettled(queued.map(async a => {
+      const start = Date.now()
+      try {
+        await this.env.RUNS.getByName(a.attempt).enqueue(a)
+        this.diagnostics.record('dispatch', 'ok', a, Date.now() - start)
+      } catch {
+        this.diagnostics.record('dispatch', 'uncertain', a, Date.now() - start)
+      }
+    }))
   }
 
   private advance(state: State, a: Assignment, event: typeof events[number]) {
@@ -267,29 +323,26 @@ export class Workspace extends DurableObject<Env> {
 
   claim(a: Assignment): ProviderInput | null {
     const state = this.state()
+    const recovering = state.runs.some(r => r.id === a.id && r.status === 'running')
     const task = this.advance(state, a, 'start')
+    this.diagnostics.record('claim', !task ? 'stale' : recovering ? 'recovered' : 'started', a)
     if (!task) return null
+    this.diagnostics.checkpoint()
     const origin = state.messages.findIndex(m => m.id === task.messageId)
     const { text: prompt, attachment } = state.messages[origin]
     // Reassignment grants the originating prompt only, never the original DM.
     const { member, memories, grants, canRead } = botContext(state, task.threadId, task.botId)
     const resume = member ? this.ctx.storage.kv.get<Checkpoint>('resume:' + task.id) : undefined
-    // A resumed turn also depends on the context supplied before approval.
-    task.memoryIds = resume ? [...new Set([...task.memoryIds ?? [], ...grants])] : [...grants]
-    let history: ProviderInput['history'] = []
-    if (member) {
-      // Replies append on completion, even after this prompt. Only earlier
-      // turns can contribute replies, including when retrying an old prompt.
-      const turns = new Map<string, State['messages']>()
-      for (const [index, message] of state.messages.entries()) {
-        if (!canRead(message)) continue
-        if (message.replyTo) turns.get(message.replyTo)?.push(message)
-        else if (index < origin) turns.set(message.id, [message])
-      }
-      history = [...turns.values()].flat().slice(-20).map(({ author, text }) => author === 'user'
-        ? { role: 'user', text }
-        : { role: 'assistant', bot: state.bots.find(b => b.id === author)?.name ?? author, text })
+    // A continuation can quote a history tool result. Never replay one after
+    // revocation or silently repeat a write that was already approved.
+    if (resume && task.memoryIds?.some(id => !grants.has(id))) {
+      task.status = next(task, 'fail')
+      task.text = 'Memory access changed during approval. Start a new message.'
+      this.save(state)
+      return null
     }
+    task.memoryIds = [...grants]
+    const history = member ? historyFor(state, visibleTurns(state, canRead, origin)) : []
     task.text = ''
     this.save(state)
     const bot = state.bots.find(b => b.id === task.botId)!
@@ -297,9 +350,23 @@ export class Workspace extends DurableObject<Env> {
     const tools = task.threadId === bot.id ? this.mcp.snapshot().connections.flatMap(c =>
       c.tools.filter(t => c.grants.some(g => g.botId === bot.id && g.tool === t.name))
         .map(t => ({ ...t, connectionId: c.id, connection: c.name }))) : []
+    if (member && history.length) tools.push(...historyTools)
     if (member && attachment) attachment.data = this.ctx.storage.kv.get<string>('file:' + task.messageId)!
     return { bot: bot.name, instructions: bot.instructions, model: bot.model, prompt, memories, history, tools,
       ...(member ? { attachment, ...resume } : {}) }
+  }
+
+  recall(a: Assignment, name: string, args: Args) {
+    const state = this.state()
+    const task = this.advance(state, a, 'progress')
+    if (!task) throw new Error('Inactive assignment')
+    const { member, canRead } = botContext(state, task.threadId, task.botId)
+    if (!member) throw new Error('History unavailable')
+    // Recheck current grants and restrict new shares to the next claim. Only
+    // claim-time grants are recorded as dependencies on the eventual reply.
+    const origin = state.messages.findIndex(m => m.id === task.messageId)
+    const turns = visibleTurns(state, m => canRead(m) && !m.memoryIds?.some(id => !task.memoryIds?.includes(id)), origin)
+    return { id: name, status: 'completed' as const, result: retrieve(turns, name, args) }
   }
 
   async invoke(a: Assignment, step: number, connectionId: string, tool: string, args: Args) {
@@ -313,12 +380,23 @@ export class Workspace extends DurableObject<Env> {
     const { kv } = this.ctx.storage
     kv.put(lock, true)
     let pending = false
+    const started = Date.now()
     try {
       const { request } = await this.mcp.execute({ type: 'call', connectionId, botId: task.botId, tool, args },
-        state.bots.map(b => b.id), '', `${a.ledger ?? a.attempt}:${step}`)
+        state.bots.map(b => b.id), '', `${a.ledger ?? a.attempt}:${step}`, () => {
+          // Recheck after waiting for the connection queue, before dispatch.
+          if (!task.memoryIds?.length) return []
+          const { grants } = botContext(this.state(), task.threadId, task.botId)
+          if (task.memoryIds.some(id => !grants.has(id))) throw new Error('Memory access changed')
+          return task.memoryIds
+        })
       if (!request) throw new Error('Missing tool response')
       pending = request.status === 'pending'
+      this.diagnostics.record('tool', request.status, a, Date.now() - started)
       return { id: request.id, status: request.status, result: request.result }
+    } catch (error) {
+      this.diagnostics.record('tool', 'failed', a, Date.now() - started)
+      throw error
     } finally {
       if (!pending) kv.delete(lock)
     }
@@ -333,30 +411,60 @@ export class Workspace extends DurableObject<Env> {
     return true
   }
 
-  async finish(a: Assignment, output: Output) {
+  async finish(a: Assignment, output: Output, recovered = false) {
     const state = this.state()
-    const task = this.advance(state, a, output.approval ? 'wait' : output.failed ? 'fail' : 'complete')
-    if (!task) return
+    const task = this.advance(state, a, 'progress')
+    if (!task) {
+      this.diagnostics.record('publish', 'stale', a)
+      // A prior wait publication may have committed before its alarm failed.
+      if (output.approval && state.runs.some(r => r.id === a.id && r.status === 'waiting' && r.requestId === output.approval?.requestId)) {
+        await this.ctx.storage.setAlarm(Date.now())
+      }
+      return
+    }
+    if (recovered) this.diagnostics.record('publish', 'recovered', a)
+    if (output.timing) {
+      const { start, end, first, lostProgress, connect } = output.timing
+      if (first !== undefined) this.diagnostics.record('firstDelta', 'ok', a, first - start, first)
+      if (lostProgress) this.diagnostics.record('progress', 'uncertain', a)
+      this.diagnostics.record('provider', connect ? 'connect' : output.failed ? 'failed' : output.approval ? 'waiting' : 'completed', a, end - start, end)
+    }
     this.ctx.storage.kv.delete('invoking:' + task.id)
+    if (!output.approval && !output.failed && output.pack) {
+      // Plugin rejection is deterministic, even for a recovered checkpoint.
+      // Leave storage and RPC errors outside this catch so publication retries.
+      try { applyCommand(state, { type: 'pack.create', items: output.items }) }
+      catch { output = { failed: true, pack: false, text: 'Could not create the packing list. Try again.' } }
+    }
+    task.status = next(task, output.approval ? 'wait' : output.failed ? 'fail' : 'complete')
     task.text = output.text
     if (output.approval) {
       task.requestId = output.approval.requestId
       this.ctx.storage.kv.put('pending:' + task.id, output.approval)
       this.save(state)
+      this.diagnostics.record('publish', 'waiting', a)
+      this.diagnostics.checkpoint()
       // The decision may already have arrived between invoke and publication.
       return this.ctx.storage.setAlarm(Date.now())
     }
     task.code = output.code
     if (!output.failed) {
-      if (output.pack) applyCommand(state, { type: 'pack.create', items: output.items })
       this.ctx.storage.kv.delete('resume:' + task.id)
-      state.messages.push({ id: crypto.randomUUID(), replyTo: task.messageId, threadId: task.threadId, author: task.botId,
+      state.messages.push({ id: crypto.randomUUID(), replyTo: task.messageId, threadId: task.threadId, author: task.botId, createdAt: Date.now(),
         text: task.text, ...(task.memoryIds?.length ? { memoryIds: task.memoryIds } : {}),
         ...(output.pack ? { app: 'pack' as const } : {}) })
       delete task.memoryIds
     }
     this.save(state)
-    if (!output.failed) this.ctx.waitUntil(notifyCompletion(this.ctx, this.env, task.threadId))
+    this.diagnostics.record('publish', output.failed ? 'failed' : 'completed', a)
+    this.diagnostics.checkpoint()
+    if (!output.failed) {
+      const started = Date.now()
+      this.ctx.waitUntil(notifyCompletion(this.ctx, this.env, task.threadId).catch(() => 'failed' as const).then(outcome => {
+        this.diagnostics.record('notification', outcome, a, Date.now() - started)
+        if (outcome !== 'skipped') this.diagnostics.checkpoint()
+      }))
+    }
   }
 }
 
@@ -386,17 +494,20 @@ export class Run extends DurableObject<Env> {
     // object; retry publication from the checkpoint without rerunning tools.
     await storage.setAlarm(Date.now() + 15000)
     let output = storage.kv.get<Output>('output')
+    const recovered = !!output
     if (!output) {
       this.controller = new AbortController()
       const input = await workspace.claim(a)
       if (!input) return storage.deleteAlarm()
       output = { text: '', pack: false, failed: false }
+      const timing: NonNullable<Output['timing']> = { start: Date.now(), end: 0 }
       let lastUpdate = 0
       try {
         const provider = providerFor(this.env)
         let step = a.step ?? 0
         let pending: string | undefined
         const stream = provider.stream(input, this.env, this.controller.signal, async (target, args) => {
+          if (target.connectionId === 'relay:history') return workspace.recall(a, target.name, args)
           const request = await workspace.invoke(a, step++, target.connectionId, target.name, args)
           if (request.status === 'pending') pending = request.id
           return request
@@ -411,24 +522,31 @@ export class Run extends DurableObject<Env> {
           if (event.type === 'pack.create') {
             output.pack = true
             output.items = event.items
-          } else output.text += event.text
+          } else {
+            timing.first ??= Date.now()
+            output.text += event.text
+          }
           if (Date.now() - lastUpdate >= 200) {
             // Progress is advisory. A lost RPC must not fail the provider turn
             // or drop an approval event that follows this partial delta.
             try {
               if (!await workspace.progress(a, output.text)) return storage.deleteAlarm()
-            } catch { /* finish publishes the full result */ }
+            } catch { timing.lostProgress = true }
             lastUpdate = Date.now()
           }
         }
       } catch (e) {
-        output = e instanceof Error && e.message === 'Connect ChatGPT to continue'
-          ? { text: e.message, code: 'connect', failed: true, pack: false }
+        const message = e instanceof Error ? e.message : ''
+        timing.connect = ['Connect ChatGPT to continue', 'Connect Claude to continue', 'Connect OpenCode Zen to continue'].includes(message)
+        output = timing.connect
+          ? { text: message, code: message === 'Connect ChatGPT to continue' ? 'connect' : undefined, failed: true, pack: false }
           : { text: 'Could not finish the reply. Check provider sign-in and try again.', failed: true, pack: false }
       }
+      timing.end = Date.now()
+      output.timing = timing
       storage.kv.put('output', output)
     }
-    await workspace.finish(a, output)
+    await workspace.finish(a, output, recovered)
     storage.kv.put('done', true)
     storage.kv.delete('output')
     await storage.deleteAlarm()

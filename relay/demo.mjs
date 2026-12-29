@@ -9,7 +9,7 @@ createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     const command = req.method === 'POST' && ['/api/command', '/api/mcp'].includes(url.pathname)
     if (url.origin !== 'http://localhost' || (!command && req.method !== 'GET') ||
-        (url.pathname.startsWith('/api/') && !command && url.pathname !== '/api/state')) {
+        (url.pathname.startsWith('/api/') && !command && !['/api/state', '/api/diagnostics'].includes(url.pathname))) {
       return res.writeHead(404).end()
     }
     const headers = { authorization: `Bearer ${token}` }

@@ -1,0 +1,51 @@
+namespace relay.kernel
+
+// Independent run protocol in the ABI order of tasks.ts. Rows are sources;
+// entries are destinations. -1 as a result means reject (no state change),
+// distinct from an accepted self-loop such as recovering a running attempt.
+test "run protocol: exhaustive conformance and recoverability" {
+    // submit, start, cancel, reassign, progress, complete, fail, wait, resume, retry
+    let protocol: [[i32; 10]; 7] = [
+        [ 0, -1, -1, -1, -1, -1, -1, -1, -1, -1], // absent
+        [-1,  1,  3,  0, -1, -1, -1, -1, -1, -1], // queued
+        [-1,  1,  3,  0,  1,  2,  4,  5, -1, -1], // running
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1], // completed
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0], // cancelled
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0], // failed
+        [-1, -1, -1, -1, -1, -1, -1, -1,  0, -1]  // waiting
+    ]
+
+    // Status is all kernel memory; attempt identity is observable only through
+    // the current bit. Rejection stutters, so equality on every outgoing label
+    // inductively covers arbitrary traces, including repeated recovery/retry.
+    // Graph indices are status + 1, reserving vertex 0 for absent.
+    let path = Vec.filled<bool>(7 * 7, false)
+    for source in 0..7 {
+        let status = source.to_i32() - 1
+        path[source * 7 + source] = true
+        for event in 0..10 {
+            for current in 0..2 {
+                let expected: i32 = if current == 0 { -1 } else { protocol[source][event] }
+                let actual = relay_transition(status, event.to_i32(), current.to_i32())
+                if actual != expected {
+                    dbg("status=$status event=$event current=$current expected=$expected actual=$actual")
+                    assert actual == expected
+                }
+                if actual != -1 { path[source * 7 + (actual + 1).to_u64()] = true }
+            }
+        }
+    }
+
+    // Warshall closure over actual edges, not the specification.
+    for via in 0..7 {
+        for i in 0..7 {
+            for j in 0..7 {
+                if path[i * 7 + via] && path[via * 7 + j] { path[i * 7 + j] = true }
+            }
+        }
+    }
+    for vertex in 0..7 {
+        assert path[vertex] // reachable from absent
+        assert path[vertex * 7 + 3] // completion possible, not inevitable
+    }
+}

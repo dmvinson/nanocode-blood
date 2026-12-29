@@ -44,7 +44,9 @@ export default {
   async fetch(request, env) {
     const { origin, pathname } = new URL(request.url)
     const reject = (status: number, error: string) => Response.json({ error }, { status })
+    const started = Date.now()
     if (!await owner(request, env)) return reject(401, 'Owner sign-in required')
+    const authMs = Date.now() - started
     if (pathname === '/mcp-callback' && request.method === 'GET') {
       const result = await env.WORKSPACES.getByName('owner').fetch(origin + '/api/mcp', {
         method: 'POST', body: JSON.stringify({ type: 'oauth.callback', url: request.url }),
@@ -66,8 +68,13 @@ export default {
     if (pathname === '/api/credential' || pathname.startsWith('/api/credential/')) {
       return credentialRequest(request, env)
     }
-    if ((method === 'GET' && (pathname === '/api/state' || pathname === '/api/events')) ||
+    if ((method === 'GET' && (pathname === '/api/state' || pathname === '/api/events' || pathname === '/api/diagnostics')) ||
         (method === 'POST' && (pathname === '/api/command' || pathname === '/api/mcp' || pathname === '/api/notifications'))) {
+      if (pathname === '/api/command') {
+        const forwarded = new Request(request)
+        forwarded.headers.set('X-Relay-Auth-Ms', String(authMs))
+        return env.WORKSPACES.getByName('owner').fetch(forwarded)
+      }
       return env.WORKSPACES.getByName('owner').fetch(request)
     }
     return reject(404, 'Unknown endpoint')

@@ -1,0 +1,8 @@
+# Verification
+
+- Do not add unit tests. Exercise production behavior through deterministic system simulations, machine-checked models, and integration or device checks at real boundaries. Retire existing unit cases only when replacement checks catch the same regressions.
+- Put decisions and state transitions in Blood. Use explicit state types, exhaustive matches and capability boundaries. Hosts supply time, IDs, randomness, scheduling, storage and external I/O. A seed and an input trace must reproduce the same observable results without a live service, wall-clock sleeps or production secrets.
+- Use `blood guide testing` for `std.Tape`, `--seeds`, `--replay`, effect providers and `pkg/verify`. Exercise the actual implementation, not a second copy of it. Check invariants after each transition against an independent specification. Include delayed, duplicated, lost and reordered events, cancellation, restart and permission changes where applicable.
+- Keep the smallest failing schedule as a replayable regression. Show that it fails before the fix and passes afterwards. Never write credentials, real conversations or private tool data into a trace.
+- For each proof, state the invariant, domain, assumptions and checked verdict. Fail a proof gate on a counterexample, timeout, unknown or incomplete exploration. Report bounded checks and sampled simulations separately from proofs. Never extend a model's guarantee to an unverified host or provider.
+- For Relay, run `npm run check` from `relay/` with the pinned Blood toolchain. Check real platform behavior separately where the simulator stops.

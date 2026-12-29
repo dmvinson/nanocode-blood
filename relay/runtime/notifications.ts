@@ -49,10 +49,11 @@ export async function notificationRequest(request: Request, ctx: DurableObjectSt
   return new Response(null, { status: 204 })
 }
 
-export async function notifyCompletion(ctx: DurableObjectState, env: NotificationEnv, threadId: string): Promise<void> {
-  if (!devices(ctx).length || !env.APNS_TOPIC) return
-  const jwt = await providerToken(env).catch(() => undefined)
-  if (!jwt) return
+export async function notifyCompletion(ctx: DurableObjectState, env: NotificationEnv, threadId: string): Promise<'ok' | 'failed' | 'partial' | 'skipped'> {
+  if (!devices(ctx).length || !env.APNS_TOPIC) return 'skipped'
+  const jwt = await providerToken(env).catch(() => null)
+  if (jwt === null) return 'failed'
+  if (!jwt) return 'skipped'
   const host = env.APNS_SANDBOX === '1' ? 'api.sandbox.push.apple.com' : 'api.push.apple.com'
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(threadId))
   const collapse = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
@@ -61,7 +62,7 @@ export async function notifyCompletion(ctx: DurableObjectState, env: Notificatio
     'apns-collapse-id': collapse, 'content-type': 'application/json',
   }
   const body = JSON.stringify({ aps: { alert: { title: 'Relay', body: 'A task is complete.' }, sound: 'default' } })
-  await Promise.allSettled(devices(ctx).map(async device => {
+  const results = await Promise.allSettled(devices(ctx).map(async device => {
     const response = await fetch(`https://${host}/3/device/${device.token}`, {
       method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(10_000),
     })
@@ -70,5 +71,10 @@ export async function notifyCompletion(ctx: DurableObjectState, env: Notificatio
       // A newer registration may have arrived while the push was in flight.
       ctx.storage.kv.put('apns', devices(ctx).filter(d => d.registration !== device.registration))
     }
+    return response.ok
   }))
+  if (!results.length) return 'skipped'
+  const accepted = results.filter(result => result.status === 'fulfilled' && result.value).length
+  if (!accepted) return 'failed'
+  return accepted === results.length ? 'ok' : 'partial'
 }

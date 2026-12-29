@@ -1,0 +1,55 @@
+namespace relay.plugins
+
+// Exercise the shared plugin state under reordered and replayed owner commands.
+// The oracle tracks a draft generation, not the text: editing A → B → A must
+// never resurrect permission to send an earlier A.
+test "draft authority and private recall" (seed: u64, mut t: std.Tape) {
+    let r = Records {
+        bots: [Bot { id: "a", name: "A" }, Bot { id: "b", name: "B" }],
+        threads: [], pack: [], camps: [], campId: "", expenses: [], note: "A",
+        memories: [Memory { id: "m", botId: "a", text: "fact", sharedWith: [] }], approvals: [],
+    }
+    let actions = ["note.edit", "send.propose", "approval.decide", "send.simulate", "memory.share", "memory.revoke"]
+    let shared = false
+    let draft = "A"
+    let pending = ""
+    let approved = ""
+    let sent = Set.new<str>()
+    let count = 0u64
+    for _ in 0..64 {
+        let kind = actions[t.pick(6)].clone()
+        let text = if t.pick(2) == 0 { "A" } else { "B" }
+        let id = if count > 0 && t.pick(2) == 0 { "send-${count - 1}" } else { "send-${t.pick(count + 1)}" }
+        let allow = t.pick(3) != 0
+        let c = Command { kind: kind.clone(), name: "", botIds: [], itemId: "", done: .None,
+            campId: "", text: text.clone(), botId: "b", memoryId: "m", approvalId: id.clone(),
+            approve: .Some(allow), label: "", cost: 0.0, expenseId: "", uid: "", items: .None }
+        let ok = apply(mut r, c).is_empty()
+        if kind == "note.edit" {
+            assert ok
+            if draft != text { pending = ""; approved = ""; draft = text.clone() }
+        } else if kind == "send.propose" {
+            assert ok
+            if pending.is_empty() && approved.is_empty() { pending = "send-$count"; count += 1 }
+        } else if kind == "approval.decide" {
+            assert ok == (pending == id)
+            if ok { pending = ""; if allow { approved = id.clone() } }
+        } else if kind == "send.simulate" {
+            assert ok == (approved == id || sent.contains(id))
+            if approved == id { let _ = sent.insert(id.clone()); approved = "" }
+        } else {
+            assert ok
+            shared = kind == "memory.share"
+        }
+        assert r.note == draft
+        assert r.approvals.len() == count
+        for a in r.approvals {
+            assert (a.status == "sent") == sent.contains(a.id)
+            assert (a.status == "approved") == (a.id == approved)
+            assert (a.status == "pending") == (a.id == pending)
+        }
+        assert recall(r, "group", "b").is_empty()
+        assert recall(r, "b", "b").len() == (if shared { 1u64 } else { 0u64 })
+        assert recall(r, "a", "a").len() == 1
+    }
+}

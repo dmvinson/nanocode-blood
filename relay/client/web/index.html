@@ -17,8 +17,35 @@
       ><span>Relay</span></strong
     >
     <nav><a href="#chat" id="messages">Messages</a><a href="#apps" id="apps">Apps</a></nav>
-    <a href="#approvals" id="approvals">Approvals</a>
+    <div id="actions">
+      <button id="settings" aria-haspopup="dialog">Settings</button>
+    </div>
   </header>
+  <dialog id="preferences" aria-labelledby="settingsTitle">
+    <div class="bar">
+      <h2 id="settingsTitle">Settings</h2>
+      <button id="closeSettings" aria-label="Close settings">✕</button>
+    </div>
+    <a href="/connect" id="connection" hidden>Workspace accounts</a>
+    <a href="#approvals" id="approvals">Approvals</a>
+    <a href="#connections">Connections</a>
+    <a href="#memory">Saved facts</a>
+    <details>
+      <summary>Debug</summary>
+      <button id="diagnostics" aria-haspopup="dialog">Message diagnostics</button>
+    </details>
+  </dialog>
+  <dialog aria-labelledby="diagnosticTitle">
+    <div class="bar">
+      <h2 id="diagnosticTitle">Diagnostics</h2>
+      <button id="refreshDiagnostics">Refresh</button>
+      <button id="closeDiagnostics" aria-label="Close diagnostics">✕</button>
+    </div>
+    <p>Last 24 hours, newest first. Browser events stay in this tab.</p>
+    <select id="diagnosticRun" aria-label="Filter by run" hidden></select>
+    <p role="status" id="diagnosticStatus"></p>
+    <div id="events"></div>
+  </dialog>
   <div role="alert" id="notice"></div>
   <div role="status" id="syncError"></div>
   <main hidden>
@@ -35,8 +62,6 @@
       />
       <div id="inbox"></div>
       <a href="#new">Manage bots</a>
-      <a href="/connect" id="connection" hidden>ChatGPT ↗</a>
-      <a href="#memory">Private memory ↗</a>
     </aside>
     <section>
       <div class="bar">
@@ -56,6 +81,22 @@
       <div id="composer"></div>
     </section>
   </main>
+  <template id="modelSettings">
+    <label>Provider and billing
+      <select name="provider">
+        <option value="">ChatGPT · Subscription</option>
+        <option value="zen:">OpenCode Zen · API billing</option>
+        <option value="anthropic:">Claude · Anthropic API billing</option>
+      </select>
+    </label>
+    <label>Model ID
+      <input name="model" autocomplete="off" spellcheck="false" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*"
+        title="Enter a model ID without spaces or a provider prefix." />
+    </label>
+  </template>
+  <datalist id="chatgpt-models"><option value="gpt-6.3-astra"></option></datalist>
+  <datalist id="zen-models"><option value="glm-5.3"></option><option value="kimi-k3"></option></datalist>
+  <datalist id="anthropic-models"><option value="claude-sonnet-5-5"></option><option value="claude-haiku-5-5"></option></datalist>
   <template id="setup">
     <form class="setup" autocomplete="off">
       <h2>Connect a server</h2>

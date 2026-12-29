@@ -1,37 +1,10 @@
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
-import '../plugins/wasm-loader.mjs'
+import { load } from '../client/web/view.mjs'
+import { Workspace, Run, context } from './simulation.mjs'
 
-// Drive alarm delivery and RPC failures deterministically. Use the real Blood
-// kernel, plugins, and fixture MCP manager; only replace the DO host and model.
-const hooks = registerHooks({
-  resolve(id, context, next) {
-    if (id === 'cloudflare:workers' || id === '../provider/index') return { shortCircuit: true, url: `mock:${id}` }
-    return next(/^(?:\.\.?\/)+[\w/-]+$/.test(id) ? `${id}.ts` : id, context)
-  },
-  load(url, context, next) {
-    if (!url.startsWith('mock:')) return next(url, context)
-    return { shortCircuit: true, format: 'module', source: url === 'mock:cloudflare:workers'
-      ? 'export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } }'
-      : 'export const providerFor = env => env.provider, readExecutor = () => null' }
-  },
-})
-const { Workspace, Run } = await import('./tasks.ts')
 const { contextFor, searchFor, summaryFor } = await import('../plugins/index.ts')
-hooks.deregister()
-
-function context() {
-  const data = new Map()
-  let alarm = null
-  return { getWebSockets: () => [], waitUntil() {}, storage: {
-    getAlarm: async () => alarm, setAlarm: async time => { alarm = time }, deleteAlarm: async () => { alarm = null },
-    kv: {
-      get: key => structuredClone(data.get(key)), put: (key, value) => data.set(key, structuredClone(value)),
-      delete: key => data.delete(key), list: ({ prefix }) => structuredClone([...data].filter(([key]) => key.startsWith(prefix))),
-    },
-  } }
-}
 
 function setup(stream) {
   const attempts = new Map()
@@ -40,14 +13,198 @@ function setup(stream) {
       if (!attempts.has(id)) attempts.set(id, new Run(context(), env))
       return attempts.get(id)
     } } }
-  const workspace = new Workspace(context(), env)
+  let workspace = new Workspace(context(), env)
+  function restart() {
+    workspace = new Workspace(workspace.ctx, env)
+    for (const [id, run] of attempts) attempts.set(id, new Run(run.ctx, env))
+  }
   const request = async (body, path = 'command', status = 200) => {
     const response = await workspace.fetch(new Request(`https://relay.test/api/${path}`, body && { method: 'POST', body: JSON.stringify(body) }))
     assert.equal(response.status, status)
     return response.json()
   }
-  return { workspace, request, latest: () => [...attempts.values()].at(-1) }
+  return { get workspace() { return workspace }, request, restart, attempts, latest: () => [...attempts.values()].at(-1) }
 }
+
+test('seeded transcript simulation', async t => {
+  const wasm = await readFile(new URL('../client/dist/view.wasm', import.meta.url))
+  let now, serial
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
+  async function recover(pick, trace) {
+    let calls = 0
+    const recovery = setup(async function* (input, env, signal, invoke) {
+      calls++
+      if (input.continuation) {
+        yield { type: 'delta', text: input.toolResult }
+        yield { type: 'pack.create', items: calls === 2 ? ['Boots', ''] : ['Boots'] }
+      } else {
+        const write = await invoke(input.tools.find(t => t.name === 'post_note'), { text: 'Trip' })
+        yield { type: 'approval', requestId: write.id, continuation: 'resume' }
+      }
+    })
+    const { request } = recovery
+    const storage = recovery.workspace.ctx.storage
+    const setAlarm = storage.setAlarm
+    let failures = 0
+    storage.setAlarm = async time => {
+      if (failures) { failures--; throw Error('setAlarm failed') }
+      await setAlarm(time)
+    }
+    async function deliver(object) {
+      const due = await object.ctx.storage.getAlarm()
+      assert.notEqual(due, null)
+      now = Math.max(now, due) + pick(500)
+      await object.ctx.storage.deleteAlarm()
+      await object.alarm()
+      const state = await request()
+      trace.push(['recovery', now, state.runs, state.messages, state.mcp.requests])
+      return state
+    }
+    await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
+    const connectionId = (await request()).mcp.connections[0].id
+    await request({ type: 'grant', connectionId, botId: 'scout', tool: 'post_note', mode: 'ask' }, 'mcp')
+    const send = { type: 'message.send', threadId: 'scout', botId: 'scout', text: 'Trip', clientId: 'trip' }
+    failures = 1
+    await assert.rejects(request(send), /setAlarm failed/)
+    recovery.restart()
+    const sent = await request(send)
+    assert.equal(sent.runs.length, 1)
+    await deliver(recovery.workspace)
+    failures = 1
+    await assert.rejects(deliver(recovery.latest()), /setAlarm failed/)
+    await deliver(recovery.workspace) // drain the old dispatch watchdog before checkpoint replay
+    recovery.restart()
+    await deliver(recovery.latest())
+    const waiting = await deliver(recovery.workspace)
+    assert.equal(waiting.runs[0].status, 'waiting')
+    assert.equal(await storage.getAlarm(), null)
+    const decide = { type: 'decide', requestId: waiting.runs[0].requestId, approve: true }
+    failures = 3
+    await request(decide, 'mcp', 503)
+    assert.equal((await request()).mcp.requests[0].status, 'pending')
+    failures = 2
+    const decision = await request(decide, 'mcp')
+    assert.equal(decision.request.status, 'completed')
+    recovery.restart()
+    await deliver(recovery.workspace)
+    const failed = await deliver(recovery.latest())
+    assert.equal(failed.runs[0].status, 'failed')
+    assert.deepEqual(failed.messages, sent.messages)
+    assert.deepEqual(failed.pack, sent.pack)
+    assert.equal(recovery.latest().ctx.storage.kv.get('output'), undefined)
+    assert.equal(await recovery.latest().ctx.storage.getAlarm(), null)
+    const retry = { type: 'run.retry', runId: sent.runs[0].id, clientId: 'retry' }
+    await deliver(recovery.workspace) // drain dispatch watchdog
+    failures = 1
+    await assert.rejects(request(retry), /setAlarm failed/)
+    recovery.restart()
+    await request(retry)
+    await deliver(recovery.workspace)
+    assert.equal(recovery.attempts.size, 3)
+    const completed = await deliver(recovery.latest())
+    assert.equal(calls, 3)
+    assert.equal(completed.runs[0].status, 'completed')
+    assert.deepEqual(completed.pack.map(i => i.label), ['Boots'])
+    assert.equal(completed.mcp.requests.length, 1)
+    assert.equal(completed.messages.at(-1).text, 'Simulated note: Trip')
+  }
+  async function simulate(seed) {
+    const view = await load(wasm)
+    now = 1700000000000
+    serial = 0
+    let rng = seed
+    const pick = n => Math.floor(((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n)
+    const trace = [], turns = []
+    const host = setup(async function* ({ prompt, bot }) {
+      yield { type: 'delta', text: 'Reply: ' }
+      const turn = turns.find(turn => turn.text === prompt)
+      turn.calls++
+      if (turn.fault) {
+        const fault = turn.fault
+        delete turn.fault
+        turn.expected = { cancel: 'cancelled', fail: 'failed', reassign: 'queued' }[fault]
+        if (fault === 'fail') throw Error('stream lost')
+        // The old stream still emits after the owner stops or redirects it.
+        await host.request({ type: `run.${fault}`, runId: turn.id, botId: 'writer' })
+        if (fault === 'reassign') turn.author = 'writer'
+      } else turn.expected = 'completed'
+      yield { type: 'delta', text: `${bot}/${prompt}` }
+    })
+    async function check(event) {
+      const state = await host.request()
+      const { rows } = view({ state, page: 'chat', thread: 'scout' })
+      const keys = []
+      assert.equal(state.runs.length, turns.length)
+      for (const turn of turns) {
+        const run = state.runs.find(r => r.id === turn.id)
+        assert.equal(run.status, turn.expected, turn.text)
+        assert.equal(run.botId, turn.author)
+        const prompts = state.messages.filter(m => m.clientId === turn.text)
+        assert.deepEqual(prompts.map(m => m.id), [run.messageId])
+        const replies = state.messages.filter(m => m.replyTo === run.messageId)
+        assert.equal(replies.length, Number(run.status === 'completed'))
+        if (replies.length) {
+          assert.equal(replies[0].author, turn.author)
+          assert.equal(replies[0].text, `Reply: ${turn.author === 'writer' ? 'Writer' : 'Scout'}/${turn.text}`)
+        }
+        keys.push(run.messageId, replies[0]?.id ?? run.id)
+      }
+      assert.deepEqual(rows.filter(r => r.key && r.kind !== 'compose').map(r => r.key), keys)
+      trace.push([event, now, state.revision, state.runs, state.messages, rows])
+      return state
+    }
+    for (const fault of ['cancel', 'reassign', 'fail', null]) {
+      const text = `turn-${turns.length}`
+      const send = { type: 'message.send', clientId: text, text, threadId: 'scout', botId: 'scout' }
+      await host.request(send) // lose acknowledgment, retry after eviction
+      host.restart()
+      const state = await host.request(send)
+      turns.push({ text, id: state.runs.at(-1).id, author: 'scout', fault, expected: 'queued', calls: 0 })
+      await check('resend')
+      if (pick(2)) await host.workspace.alarm()
+    }
+    for (let step = 0; step < 40; step++) {
+      if (pick(2)) host.restart()
+      const pending = []
+      for (const object of [host.workspace, ...host.attempts.values()]) {
+        const due = await object.ctx.storage.getAlarm()
+        if (due !== null) pending.push({ object, due })
+      }
+      if (!pending.length) break
+      const { object, due } = pending[pick(pending.length)]
+      now = Math.max(now, due) + pick(500)
+      await object.ctx.storage.deleteAlarm()
+      await object.alarm()
+      const state = await check('alarm')
+      if (pick(2)) {
+        await object.alarm()
+        await check('duplicate')
+      }
+      for (const run of state.runs.filter(r => ['failed', 'cancelled'].includes(r.status))) {
+        const retry = { type: 'run.retry', runId: run.id, clientId: `retry-${run.id}` }
+        turns.find(turn => turn.id === run.id).expected = 'queued'
+        await host.request(retry)
+        await host.request(retry)
+        await check('retry')
+      }
+    }
+    const final = await check('settled')
+    assert.deepEqual(final.runs.map(r => r.status), Array(4).fill('completed'))
+    assert.deepEqual(turns.map(turn => turn.calls), [2, 2, 2, 1])
+    await recover(pick, trace)
+    return trace
+  }
+  const seeds = process.env.RELAY_SEED === undefined ? Array.from({ length: 16 }, (_, i) => i + 1) : [Number(process.env.RELAY_SEED)]
+  for (const seed of seeds) {
+    assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff)
+    try { assert.deepEqual(await simulate(seed), await simulate(seed)) }
+    catch (error) {
+      t.diagnostic(`Replay: RELAY_SEED=${seed} npm run simulate`)
+      throw error
+    }
+  }
+})
 
 test('partial revoke removes echoed replies from bot reads but not the owner transcript', async () => {
   const inputs = []

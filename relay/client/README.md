@@ -11,6 +11,8 @@ make sim                          # apple/dist/sim/Relay.app
 
 `make web` writes the Worker assets to `dist/`. Only that directory belongs in web deployment. Apple libraries, C headers and ad hoc signed apps stay under `apple/dist/`.
 
+For the private Mac app instead of the local preview, run `xcodegen generate` in `relay/ios`, open `Relay.xcodeproj`, select the **RelayMac** scheme and your signing team, and set `BLOOD` to the absolute compiler path. Archive for Apple silicon. The app uses Cloudflare Access, saves the workspace session in Keychain, and opens the default browser for ChatGPT sign-in. Use Developer ID signing and notarization for distribution outside the Mac App Store.
+
 For an isolated local demo, run `npm ci && npm run build && npm run demo` from `relay/`. Open the demo origin in a browser. Use `#apps`, `#pack`, `#trip`, `#expenses`, `#notes` or `#chat/scout` for direct entry. On Apple platforms, with the same demo reachable on the Mac's localhost and a booted iPhone simulator:
 
 ```sh

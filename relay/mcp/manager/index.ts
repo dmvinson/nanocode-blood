@@ -57,11 +57,10 @@ export class Manager {
     return connection
   }
 
-  private invalidate(id: string, matches: (r: RequestRecord) => boolean) {
-    const preparing = this.preparing.get(id)
-    if (preparing && matches(preparing)) preparing.status = 'invalidated'
+  invalidate(matches: (r: RequestRecord) => boolean) {
+    for (const r of this.preparing.values()) if (matches(r)) r.status = 'invalidated'
     for (const [key, r] of this.kv.list<RequestRecord>({ prefix: requests })) {
-      if (r.connectionId === id && r.status === 'pending' && matches(r)) {
+      if (r.status === 'pending' && matches(r)) {
         this.kv.put(key, { ...r, status: 'invalidated' })
       }
     }
@@ -107,7 +106,8 @@ export class Manager {
     return {}
   }
 
-  async execute(cmd: McpCommand, botIds: string[], redirectUri: string, invocationKey?: string): Promise<McpReply> {
+  async execute(cmd: McpCommand, botIds: string[], redirectUri: string, invocationKey?: string,
+    dependencies?: () => string[]): Promise<McpReply> {
     if (!cmd || typeof cmd.type !== 'string') throw new Error('Invalid MCP command')
     if (cmd.type === 'connect' || cmd.type === 'oauth.callback') {
       try { return await this.connect(cmd, redirectUri) } catch { throw new Error('Could not connect to MCP server') }
@@ -117,7 +117,7 @@ export class Manager {
       if (cmd.type !== 'grant') {
         this.kv.delete(targets + c.id)
         this.kv.delete(connections + c.id)
-        this.invalidate(c.id, () => true)
+        this.invalidate(r => r.connectionId === c.id)
       } else {
         const { botId, tool, mode } = cmd
         const spec = c.tools.find(t => t.name === tool)
@@ -127,7 +127,7 @@ export class Manager {
         if (c.grants.find(matches)?.mode === mode) return {}
         c.grants = c.grants.filter(g => !matches(g))
         if (mode !== 'off') c.grants.push({ botId, tool, mode })
-        this.invalidate(c.id, matches)
+        this.invalidate(r => r.connectionId === c.id && matches(r))
         this.kv.put(connections + c.id, c)
       }
       this.options.changed()
@@ -142,14 +142,14 @@ export class Manager {
       this.check(target)
       try {
         if (cmd.type === 'call' || cmd.type === 'decide') {
-          return await this.invoke(cmd, botIds, target, invocationKey)
+          return await this.invoke(cmd, botIds, target, invocationKey, dependencies?.() ?? [])
         }
         let tools: Tool[]
         try { tools = discover(await this.transport.list(target)) } catch { throw new Error('Tool discovery failed') }
         const c = this.connection(id) // grants may have changed during discovery
         const unchanged = (name: string) => deepCompareStrict(tools.find(t => t.name === name), c.tools.find(t => t.name === name))
         c.grants = c.grants.filter(g => unchanged(g.tool))
-        this.invalidate(id, r => !unchanged(r.tool))
+        this.invalidate(r => r.connectionId === id && !unchanged(r.tool))
         c.tools = tools
         this.kv.put(connections + id, c)
         this.options.changed()
@@ -164,7 +164,7 @@ export class Manager {
   }
 
   private async invoke(cmd: Extract<McpCommand, { type: 'call' | 'decide' }>, botIds: string[], target: Target,
-    invocationKey?: string): Promise<McpReply> {
+    invocationKey: string | undefined, memoryIds: string[]): Promise<McpReply> {
     const key = invocationKey === undefined ? undefined : 'mcp:invocation:' + invocationKey
     let request: RequestRecord
     if (cmd.type === 'decide') {
@@ -173,7 +173,7 @@ export class Manager {
       request = saved
     } else {
       const { connectionId, botId, tool, args } = cmd
-      request = { id: crypto.randomUUID(), connectionId, botId, tool, args, status: 'pending' }
+      request = { id: crypto.randomUUID(), connectionId, botId, tool, args, memoryIds, status: 'pending' }
     }
     const { connectionId, botId, tool, args } = request
     const c = this.connection(connectionId)
@@ -187,6 +187,7 @@ export class Manager {
       if (prior) {
         const saved = this.kv.get<RequestRecord>(requests + prior)!
         if (saved.connectionId !== connectionId || saved.tool !== tool || saved.botId !== botId ||
+            saved.memoryIds?.some(id => !memoryIds.includes(id)) ||
             !deepCompareStrict(saved.args, args)) throw new Error('Invocation changed during recovery')
         return { request: saved }
       }

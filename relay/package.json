@@ -5,7 +5,10 @@
   "scripts": {
     "build": "npm run build:kernel && sh plugins/build.sh && make -C client web",
     "demo": "node demo.mjs",
-    "check": "npm run build && npm run typecheck && sh isolation/check.sh && npm test",
+    "check": "npm run build && npm run verify && npm run typecheck && sh isolation/check.sh && npm test && node runtime/history.sim.mjs 42 && node runtime/replay-diagnostics.mjs 42 && npm run simulate:providers",
+    "simulate:providers": "sh provider/scenarios/build.sh && node provider/stream-sim.mjs 42 && node provider/session-sim.mjs 42 && node provider/session-sim.mjs 42 local",
+    "verify": "export BLOOD_NO_VERDICT_CACHE=1; (cd runtime && blood test --offline --engine native kernel/task_spec.blood) && (cd plugins && blood test --offline --seeds 64 domain/scenario_tests.blood)",
+    "simulate": "node --test --test-name-pattern='seeded transcript simulation' runtime/tasks.test.mjs",
     "test": "(cd client && node --test view.test.mjs) && node --import ./plugins/wasm-loader.mjs --test plugins/plugins.test.mjs && node --test provider/*.test.mjs mcp/*/*.test.mjs runtime/notifications.test.mjs && node acceptance.mjs",
     "build:kernel": "cd runtime && mkdir -p dist && blood build relay.kernel --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/kernel.wasm",
     "dev": "wrangler dev --local",

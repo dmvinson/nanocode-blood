@@ -20,10 +20,26 @@ type Registration = { clientId: string; subject: string }
 type SavedClient = { clientId: string; subject?: string }
 type Pending = { state: string; nonce: string; verifier: string; expires: number; registration?: SavedClient }
 type Grant = Registration & { access: string; refresh: string; expires: number; nonce: string; scopes: string[] }
-type Session = { grant: Grant; verification?: { token: unknown; received: Date }; refreshing?: Promise<string | null> }
+export type Session = { grant: Grant; verification?: { token: unknown; received: Date }; refreshing?: Promise<string | null> }
+type KeyProvider = 'zen' | 'anthropic'
 
 function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+}
+
+async function revoke(grant: Grant) {
+  // Pinned to the issuer's advertised revocation_endpoint. Never follow redirects with a token.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 300))
+    try {
+      const response = await fetch(`${issuer}/api/accounts/oauth/revoke`, {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(4000),
+        body: new URLSearchParams({ client_id: grant.clientId, token: grant.refresh, token_type_hint: 'refresh_token' }),
+      })
+      if (response.status < 500) return response.status === 200
+    } catch { /* A network failure leaves remote sign-out unconfirmed. */ }
+  }
+  return false
 }
 
 async function exchange(clientId: string, fields: Record<string, string>) {
@@ -75,8 +91,13 @@ function subscription(t: Record<string, unknown>, registration: Registration, no
 
 // A single object owns all rotations, including concurrent runs on different Workers.
 export class RelayCredentials extends DurableObject {
-  // SIWC prohibits persisting access/refresh tokens in managed storage. Eviction requires reauthorization.
-  private session?: Session
+  // The deployed class has no token storage path. Only the standalone local host overrides this.
+  protected session?: Session
+  protected readonly local: boolean = false
+
+  protected save(session?: Session) {
+    this.session = session
+  }
 
   constructor(ctx: DurableObjectState, env: ProviderEnv) {
     super(ctx, env)
@@ -89,6 +110,15 @@ export class RelayCredentials extends DurableObject {
       }
       await ctx.storage.delete('grant')
     })
+  }
+
+  async apiKey(provider: KeyProvider): Promise<string | null> {
+    return this.ctx.storage.kv.get<string>(`key:${provider}`) ?? null
+  }
+
+  async rejectKey(provider: KeyProvider, key: string) {
+    const kv = this.ctx.storage.kv
+    if (kv.get(`key:${provider}`) === key) kv.delete(`key:${provider}`)
   }
 
   async accessToken() {
@@ -111,38 +141,69 @@ export class RelayCredentials extends DurableObject {
       if (this.session !== session) return null
       const next = t && subscription(t, grant, grant.nonce, grant.scopes)
       if (!next) {
-        this.session = undefined
+        this.save()
         return null
       }
       // Rotation consumed the old token. Retry only verification during a key outage.
       session.grant = next
       if (t?.id_token !== undefined) session.verification = { token: t.id_token, received: new Date() }
+      this.save(session)
     }
     const { grant, verification } = session
     if (verification) {
       try {
         await identity(verification.token, grant.clientId, grant.nonce, grant.subject, verification.received)
       } catch (error) {
-        if (!(error instanceof KeysUnavailable) && this.session === session) this.session = undefined
+        if (!(error instanceof KeysUnavailable) && this.session === session) this.save()
         return null
       }
+      if (this.session !== session) return null
       session.verification = undefined
+      this.save(session)
     }
     return this.session === session && grant.expires > Date.now() ? grant.access : null
   }
 
   async fetch(request: Request) {
-    const route = `${request.method} ${new URL(request.url).pathname}`
+    const path = new URL(request.url).pathname
+    const route = `${request.method} ${path}`
     const storage = this.ctx.storage
     const reply = (body: object, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
-    if (route === 'GET /api/credential') {
+    const provider = path === '/api/credential/zen' ? 'zen' : path === '/api/credential/anthropic' ? 'anthropic' : null
+    if (provider) {
+      if (request.method === 'DELETE') {
+        storage.kv.delete(`key:${provider}`)
+      } else if (request.method === 'POST') {
+        const bytes = new Uint8Array(4096)
+        let size = 0
+        let key: unknown
+        try {
+          for await (const chunk of request.body ?? []) {
+            if (size + chunk.length > bytes.length) return reply({ error: 'Request too large' }, 413)
+            bytes.set(chunk, size)
+            size += chunk.length
+          }
+          const body = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)))
+          if (Object.keys(body).length === 1) key = body.key
+        } catch {
+          return reply({ error: 'Invalid API key' }, 400)
+        }
+        if (typeof key !== 'string' || !/^[!-~]{1,1024}$/.test(key)) return reply({ error: 'Invalid API key' }, 400)
+        storage.kv.put(`key:${provider}`, key)
+      } else return new Response(null, { status: 404 })
+    }
+    if (route === 'GET /api/credential' || provider) {
       const grant = this.session?.grant
-      return reply({ connected: !!grant, expires: grant?.expires })
+      return reply({ connected: !!grant, expires: grant?.expires, local: this.local,
+        zen: !!storage.kv.get('key:zen'), anthropic: !!storage.kv.get('key:anthropic') })
     }
     if (route === 'DELETE /api/credential') {
-      this.session = undefined
+      const session = this.session
+      const rotating = !!session?.refreshing
+      this.save()
       await storage.delete('pending')
-      return reply({ connected: false })
+      const revoked = session ? await revoke(session.grant) : false
+      return reply({ connected: false, revoked: revoked && !rotating })
     }
     if (route === 'POST /api/credential/login') {
       const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)))
@@ -188,7 +249,7 @@ export class RelayCredentials extends DurableObject {
           const registration = { clientId, subject }
           await storage.put('registration', registration)
           const grant = subscription(t, registration, pending.nonce)
-          this.session = grant ? { grant } : undefined
+          this.save(grant ? { grant } : undefined)
           if (!grant) return reply({ error: 'Missing ChatGPT subscription grant' }, 502)
         } catch {
           return reply({ error: 'ChatGPT authorization failed' }, 502)

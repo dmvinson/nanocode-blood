@@ -4,6 +4,12 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": false,
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false, "invocation_logs": false },
+    "traces": { "enabled": false },
+    "issues": { "enabled": false }
+  },
   "assets": { "directory": "./client/dist", "binding": "ASSETS", "run_worker_first": true },
   "durable_objects": {
     "bindings": [

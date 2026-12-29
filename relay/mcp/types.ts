@@ -26,6 +26,7 @@ export interface Call {
 }
 export interface RequestRecord extends Call {
   id: string
+  memoryIds?: string[]
   status: 'pending' | 'rejected' | 'invalidated' | 'running' | 'completed' | 'failed' | 'uncertain'
   result?: string
 }

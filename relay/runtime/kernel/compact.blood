@@ -1,0 +1,51 @@
+namespace relay.kernel
+
+// Excerpts are data, never a replacement for the original. Keep both ends
+// of each child and only cut between UTF-8 code points.
+priv fn excerpt(text: [u8], limit: u64, mut out: Vec<u8>) {
+    if text.len() <= limit {
+        out.push_bytes(text)
+        return
+    }
+    let left = (limit - 3) * 2 / 3
+    let right = text.len() - (limit - 3 - left)
+    while left > 0 && text[left] >= 128 && text[left] < 192 { left -= 1 }
+    while right < text.len() && text[right] >= 128 && text[right] < 192 { right += 1 }
+    out.push_bytes(text[..left])
+    out.push_bytes("…")
+    out.push_bytes(text[right..])
+}
+
+// The host sends one NUL-separated, permission-filtered span. Fold adjacent
+// turns four at a time, preserving the same partitions used by zoom.
+@export("relay_compact")
+pub fn compact(input: [u8], mut out: [u8]) -> i32 {
+    let nodes = Vec.new<Vec<u8>>()
+    let start: u64 = 0
+    for i in 0..=input.len() {
+        if i == input.len() || input[i] == 0 {
+            let leaf = Vec.new<u8>()
+            excerpt(input[start..i], 512, mut leaf)
+            nodes.push(move leaf)
+            start = i + 1
+        }
+    }
+    while nodes.len() > 1 {
+        let parents = Vec.new<Vec<u8>>()
+        let i: u64 = 0
+        while i < nodes.len() {
+            let node = Vec.new<u8>()
+            let count = if nodes.len() - i < 4 { nodes.len() - i } else { 4 }
+            for j in 0..count {
+                if j > 0 { node.push(10) }
+                excerpt(nodes[i + j], 512 / count - 1, mut node)
+            }
+            parents.push(move node)
+            i += count
+        }
+        nodes = move parents
+    }
+    if nodes[0].len() > out.len() { return -1 }
+    for i in 0..nodes[0].len() { out[i] = nodes[0][i] }
+    nodes[0].len().to_i32()
+}

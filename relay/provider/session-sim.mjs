@@ -1,0 +1,290 @@
+// From relay/: node provider/session-sim.mjs [uint32 seed]. No build or network required.
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { build } from 'esbuild'
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
+
+const seed = Number(process.argv[2] ?? 42)
+const local = process.argv[3] === 'local'
+assert.equal(seed, seed >>> 0, 'expected a uint32 seed')
+let state = seed
+function pick(items) {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+  return items[Math.floor(state / 2 ** 32 * items.length)]
+}
+
+// Keep the production router, owner verification and SQLite DO. Replace only the
+// unrelated Blood workspace with a consumer of the same accessToken RPC as a run.
+const bundle = await build({
+  bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+  plugins: [{ name: 'omit-kernel', setup(build) {
+    build.onLoad({ filter: /runtime[/\\]tasks\.ts$/ }, () => ({ contents: 'export class Workspace {} export class Run {}' }))
+  } }],
+  define: { Date: 'Clock' },
+  banner: { js: `let now; class Clock extends Date {
+    static now() { return now }
+    constructor(...args) { super(...(args.length ? args : [now])) }
+  }` },
+  stdin: { resolveDir: import.meta.dirname, contents: `
+    import router, { RelayCredentials as Credentials } from '${local ? './local.ts' : '../runtime/index.ts'}'
+    export class RelayCredentials extends Credentials {
+      async tick(time, callers) {
+        now = time
+        this.remaining = callers
+        return Object.fromEntries(await this.ctx.storage.list())
+      }
+      async accessToken() {
+        const result = super.accessToken()
+        if (this.remaining && --this.remaining === 0) await fetch('https://sim.test/joined')
+        return result
+      }
+    }
+    export default { async fetch(request, env) {
+      const credentials = env.CREDENTIALS.getByName('chatgpt')
+      if (new URL(request.url).pathname === '/clock') {
+        const { time, callers } = await request.json()
+        now = time
+        return Response.json(await credentials.tick(time, callers))
+      }
+      const WORKSPACES = { getByName: () => ({
+        async fetch() { return Response.json(await credentials.accessToken()) }
+      }) }
+      return router.fetch(request, { ...env, WORKSPACES })
+    } }
+  ` },
+})
+
+const origin = 'https://relay.test'
+const access = 'https://sim.cloudflareaccess.com'
+const issuer = 'https://auth.openai.com'
+const redirect = 'http://127.0.0.1:1455/auth/callback'
+const owner = 'owner@example.test'
+let now = Date.UTC(2030, 0, 1)
+async function authority(iss, aud) {
+  const { publicKey, privateKey } = await generateKeyPair('RS256')
+  const key = await exportJWK(publicKey)
+  return {
+    keys: kid => Response.json({ keys: [{ ...key, kid, alg: 'RS256' }] }),
+    sign: (claims, kid = 'one') => new SignJWT({ iss, aud, sub: 'subscriber', iat: now / 1000,
+      exp: now / 1000 + 86400, ...claims }).setProtectedHeader({ alg: 'RS256', kid }).sign(privateKey),
+  }
+}
+const gate = await authority(access, 'relay')
+const siwc = await authority(issuer, 'issued')
+const clients = await Promise.all(['web', 'phone', 'mac'].map(sub => gate.sign({ email: owner, sub })))
+const stranger = await gate.sign({ email: 'other@example.test' })
+const expired = await gate.sign({ email: owner, exp: now / 1000 })
+let attempt, device, fault, blocked, ioError
+let version = 0, exchanges = 0, rotations = 0
+const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
+async function outboundService(req) {
+  try {
+    if (req.url === 'https://sim.test/joined') {
+      blocked.release.resolve()
+      return new Response(null)
+    }
+    if (req.url === `${access}/cdn-cgi/access/certs`) return gate.keys('one')
+    if (req.url === `${issuer}/.well-known/jwks.json`) {
+      if (fault === 'keys') return Response.json({}, { status: 503 })
+      return siwc.keys(String(version))
+    }
+    if (req.url === `${issuer}/api/accounts/oauth/revoke`) {
+      assert.equal(req.method, 'POST')
+      assert.deepEqual(Object.fromEntries(new URLSearchParams(await req.text())), {
+        client_id: 'issued', token_type_hint: 'refresh_token', token: `refresh-${version}`,
+      })
+      return new Response(null, { status: fault === 'revoke-outage' ? 503 : 200 })
+    }
+    assert.equal(req.url, `${issuer}/api/accounts/oauth/token`)
+    const form = new URLSearchParams(await req.text())
+    assert.equal(form.get('resource'), 'https://api.openai.com/v1')
+    assert.equal(form.get('client_id'), 'issued')
+    if (form.get('grant_type') === 'authorization_code') {
+      exchanges++
+      assert.equal(form.get('redirect_uri'), redirect)
+      assert.equal(form.get('code'), 'sim')
+      assert.equal(createHash('sha256').update(form.get('code_verifier')).digest('base64url'), attempt.get('code_challenge'))
+    } else {
+      rotations++
+      assert.equal(form.get('grant_type'), 'refresh_token')
+      assert.equal(form.get('refresh_token'), `refresh-${version}`)
+      if (blocked) {
+        blocked.started.resolve()
+        await blocked.release.promise
+      }
+      if (fault === 'outage') return Response.json({}, { status: 503 })
+      if (fault === 'revoked') return Response.json({ error: 'invalid_grant' }, { status: 400 })
+    }
+    version++
+    const id_token = await siwc.sign({ nonce: attempt.get('nonce'), sub: fault === 'switch' ? 'other' : 'subscriber' }, String(version))
+    return Response.json({ token_type: 'Bearer', access_token: `access-${version}`,
+      refresh_token: `refresh-${version}`, expires_in: 600, scope, id_token })
+  } catch (error) {
+    ioError ??= error // A transport exception can otherwise look like an expected outage.
+    return Response.json({}, { status: 500 })
+  }
+}
+
+const store = await mkdtemp(join(tmpdir(), 'relay-session-'))
+let mf
+async function advance(seconds, callers = 0) {
+  now += seconds * 1000
+  const response = await mf.dispatchFetch(origin + '/clock', { method: 'POST', body: JSON.stringify({ time: now, callers }) })
+  return response.json()
+}
+async function boot() {
+  mf = new Miniflare(convertV4MiniflareOptions({
+    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    bindings: { ACCESS_TEAM: 'sim', ACCESS_AUD: 'relay', OWNER_EMAIL: owner, WORKSPACE_ORIGIN: origin },
+    durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
+    resourcePersistencePath: store, outboundService,
+  }))
+  return advance(0)
+}
+async function request(path, method = 'GET', client = pick(clients), status = 200, url, source = origin) {
+  const response = await mf.dispatchFetch(`${origin}/api/${path}`, {
+    method, body: url && JSON.stringify(typeof url === 'string' ? { url } : url),
+    headers: { origin: source, 'content-type': 'application/json', 'cf-access-jwt-assertion': client },
+  })
+  const data = await response.json()
+  if (ioError) throw ioError
+  assert.equal(response.status, status, `${method} ${path}: expected ${status}, received ${response.status}`)
+  return data
+}
+async function login(registered = true) {
+  const { url } = await request('credential/login', 'POST')
+  attempt = new URL(url).searchParams
+  assert.equal(attempt.get('client_id'), registered ? 'issued' : 'dynamic_agent_client')
+  device ??= attempt.get('ext_agent_host_id')
+  assert.match(device, /^urn:uuid:/)
+  assert.equal(attempt.get('ext_agent_host_id'), device)
+  return `${redirect}?state=${attempt.get('state')}&code=sim${registered ? '' : '&client_id=issued'}`
+}
+const finish = (url, status, client) => request('credential/callback', 'POST', client, status, url)
+async function burst(expected, hold = false) {
+  const callers = [...clients, ...Array.from({ length: pick([0, 2, 5]) }, () => pick(clients))]
+  // Keep the issuer blocked until every caller has entered the real RPC, without sleeps.
+  if (hold) {
+    blocked = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+    await advance(0, callers.length)
+  }
+  const results = await Promise.all(callers.map(client => request('state', 'GET', client)))
+  blocked = undefined
+  assert.deepEqual(results, callers.map(() => expected))
+}
+
+console.log(`session-sim seed=${seed} local=${local}`)
+try {
+  await boot()
+  const stale = await login(false)
+  const current = await login(false)
+  await finish(stale, 400)
+  await advance(600)
+  await finish(current, 400)
+  const valid = await login(false)
+  await finish(valid, 401, stranger)
+  await finish(valid, 200)
+  await finish(valid, 400)
+  assert.equal(exchanges, 1)
+  for (const client of ['', stranger, expired]) {
+    await request('credential', 'GET', client, 401)
+    await request('state', 'GET', client, 401)
+    await request('credential', 'DELETE', client, 401)
+  }
+  await request('credential', 'DELETE', clients[0], 403, undefined, 'https://other.test')
+  for (const name of ['zen', 'anthropic']) {
+    const path = `credential/${name}`
+    await request(path, 'POST', stranger, 401, { key: 'foreign' })
+    await request(path, 'POST', clients[0], 403, { key: 'foreign' }, 'https://other.test')
+    await request(path, 'POST', clients[1], 400, { key: 'wrong\nheader' })
+    for (const key of ['first', `new-${name}`]) {
+      const status = await request(path, 'POST', clients[1], 200, { key })
+      assert.equal(status[name], true)
+      assert.ok(!JSON.stringify(status).includes(key))
+    }
+  }
+  const accounts = { local, zen: true, anthropic: true }
+  for (const client of clients) assert.deepEqual(await request('credential', 'GET', client),
+    { ...accounts, connected: true, expires: now + 600000 })
+  await advance(419)
+  await burst('access-1')
+  assert.equal(rotations, 0)
+  await advance(1)
+  await burst('access-2', true)
+  assert.equal(rotations, 1)
+
+  const events = ['keys', 'outage', 'revoked', 'disconnect', 'evict']
+  while (events.length) {
+    const event = pick(events)
+    events.splice(events.indexOf(event), 1)
+    console.log(`${event} grant=${version}`)
+    const before = rotations
+    const next = version + 1
+    if (event === 'evict') {
+      const saved = await advance(0)
+      const { ['local-session']: session, ...metadata } = saved
+      assert.deepEqual(metadata, { device: device.slice('urn:uuid:'.length), registration: { clientId: 'issued', subject: 'subscriber' },
+        'key:zen': 'new-zen', 'key:anthropic': 'new-anthropic' })
+      assert.equal(!!session, local)
+      await mf.dispose()
+      assert.deepEqual(await boot(), saved)
+      for (const client of clients) assert.deepEqual(await request('credential', 'GET', client),
+        { ...accounts, connected: local, ...(local && { expires: session.grant.expires }) })
+      console.log(`restart: phone, web and Mac agree: zen=true anthropic=true chatgpt=${local}`)
+      if (local) {
+        await burst(`access-${version}`)
+        assert.equal((await request('credential', 'DELETE')).revoked, true)
+        await mf.dispose()
+        await boot()
+      }
+      await burst(null)
+      assert.equal(rotations, before)
+      fault = 'switch'
+      await finish(await login(), 502)
+      fault = undefined
+    } else {
+      await advance(pick([600, 601, 900]))
+      if (event === 'disconnect') {
+        blocked = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+        const pending = request('state')
+        await Promise.race([blocked.started.promise, pending.then(() => assert.fail('refresh never started'))])
+        assert.equal((await request('credential', 'DELETE')).revoked, false)
+        blocked.release.resolve()
+        assert.equal(await pending, null)
+        blocked = undefined
+      } else {
+        fault = event
+        await burst(null, true)
+        fault = undefined
+      }
+      assert.equal(rotations, before + 1)
+      if (event === 'outage' || event === 'keys') {
+        assert.equal((await request('credential')).connected, true)
+        if (local) { await mf.dispose(); await boot() }
+        await burst(`access-${next}`)
+        assert.equal(rotations, before + (event === 'keys' ? 1 : 2))
+        continue
+      }
+    }
+    assert.deepEqual(await request('credential'), { ...accounts, connected: false })
+    await burst(null)
+    await finish(await login(), 200)
+    await burst(`access-${version}`)
+  }
+  for (const name of ['zen', 'anthropic']) {
+    await request(`credential/${name}`, 'DELETE', clients[2])
+    assert.equal((await request('credential', 'GET', clients[0]))[name], false)
+  }
+  fault = 'revoke-outage'
+  assert.deepEqual(await request('credential', 'DELETE'), { connected: false, revoked: false })
+  await burst(null)
+  console.log(`ok: ${clients.length} clients, ${exchanges} exchanges, ${rotations} refresh requests`)
+} finally {
+  blocked?.release.resolve()
+  await mf?.dispose()
+  await rm(store, { recursive: true, force: true })
+}

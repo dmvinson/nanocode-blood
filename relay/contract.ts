@@ -16,7 +16,7 @@ export interface State {
   revision: number
   bots: { id: string; name: string; instructions?: string; model?: string }[]
   threads: { id: string; name: string; botIds: string[] }[]
-  messages: { id: string; threadId: string; author: string; text: string; app?: App; clientId?: string; replyTo?: string; attachment?: Attachment; memoryIds?: string[] }[]
+  messages: { id: string; threadId: string; author: string; text: string; createdAt?: number; app?: App; clientId?: string; replyTo?: string; attachment?: Attachment; memoryIds?: string[] }[]
   runs: {
     id: string; threadId: string; botId: string; messageId?: string; requestId?: string; retryClientId?: string
     status: 'queued' | 'running' | 'waiting' | 'completed' | 'cancelled' | 'failed'

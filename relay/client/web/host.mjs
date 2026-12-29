@@ -1,4 +1,5 @@
 import { load } from './view.mjs'
+import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
 
 const $ = (selector) => document.querySelector(selector)
 const drafts = new Map()
@@ -150,7 +151,7 @@ function profile(bot) {
   const draft = drafts.get(key)
   node.open = !!draft
   const editor = el('form', 'setup')
-  for (const name of ['name', 'instructions', 'model']) {
+  for (const name of ['name', 'instructions']) {
     const label = el('label', '', name[0].toUpperCase() + name.slice(1))
     const field = el(name === 'instructions' ? 'textarea' : 'input', '')
     field.name = name
@@ -159,12 +160,31 @@ function profile(bot) {
     label.append(field)
     editor.append(label)
   }
+  editor.append($('#modelSettings').content.cloneNode(true))
+  const { provider, model } = editor.elements
+  const saved = bot.model ?? ''
+  provider.value = draft?.provider ?? saved.match(/^(zen:|anthropic:)/)?.[0] ?? ''
+  model.value = draft?.model ?? saved.slice(provider.value.length)
+  function selectModels() {
+    const id = provider.value.slice(0, -1) || 'chatgpt'
+    const list = $(`#${id}-models`)
+    model.setAttribute('list', list.id)
+    model.required = !!provider.value
+    model.maxLength = 128 - provider.value.length
+    model.placeholder = model.required ? `e.g. ${list.options[0].value}` : 'Default model'
+  }
+  selectModels()
   editor.oninput = () => drafts.set(key, Object.fromEntries(new FormData(editor)))
+  provider.onchange = () => {
+    model.value = ''
+    selectModels()
+    editor.oninput()
+  }
   editor.onsubmit = async (event) => {
     event.preventDefault()
     const sent = drafts.get(key)
-    const fields = Object.fromEntries(new FormData(editor))
-    if (await request({ type: 'bot.update', botId: bot.id, ...fields })) {
+    const { provider, model, ...fields } = Object.fromEntries(new FormData(editor))
+    if (await request({ type: 'bot.update', botId: bot.id, ...fields, model: provider + model })) {
       if (drafts.get(key) !== sent) return
       drafts.delete(key)
       node.open = false
@@ -462,7 +482,7 @@ function filter() {
   }
 }
 
-function render() {
+function render(trace) {
   if (!state) return
   let [route, id, tool] = location.hash.slice(1).split('/')
   if (route === 'apps' && id) route = id
@@ -470,13 +490,19 @@ function render() {
   page = route || 'chat'
   const chat = page === 'chat' || page === 'inbox'
   const library = ['apps', 'trip', 'expenses', 'pack', 'notes', 'connections', 'inspect'].includes(page)
-  const screen = view({
-    state,
-    page,
-    thread,
-    connection: decodeURIComponent(id ?? ''),
-    tool: decodeURIComponent(tool ?? ''),
-  })
+  const start = performance.now()
+  let screen
+  try {
+    screen = view({
+      state,
+      page,
+      thread,
+      connection: decodeURIComponent(id ?? ''),
+      tool: decodeURIComponent(tool ?? ''),
+    })
+  } finally {
+    record('Blood render', start, screen ? 'ok' : 'failed', trace)
+  }
   const scroll = $('#scroll')
   const changed = lastRoute !== location.hash
   const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
@@ -491,6 +517,7 @@ function render() {
   $('#messages').ariaCurrent = String(chat)
   $('#messages').href = '#chat/' + encodeURIComponent(thread)
   $('#approvals').textContent = 'Approvals' + (screen.pending ? ` (${screen.pending})` : '')
+  $('#settings').textContent = screen.pending ? `Settings (${screen.pending})` : 'Settings'
   $('#back').href = library ? '#apps' : '#inbox'
   $('h1').textContent = screen.title
   $('#find').hidden = page !== 'apps'
@@ -540,6 +567,10 @@ function confirmed({ command }) {
 }
 
 function finishSend(key, entry) {
+  if (entry.trace && !entry.trace.run) {
+    const message = state.messages.find((m) => m.clientId === entry.command.clientId)
+    if (message) entry.trace.run = uuid(state.runs.find((r) => r.messageId === message.id)?.id)
+  }
   outbox.delete(key)
   // A revision can confirm delivery after a lost POST response. Only remove
   // the draft we restored, never text typed while the request was in flight.
@@ -577,7 +608,10 @@ async function send(action, draftKey, input) {
   saveChat()
   renderOutbox()
   if (action.type === 'message.send') $('#scroll').scrollTop = $('#scroll').scrollHeight
-  const ok = await request(entry.command)
+  const start = performance.now()
+  entry.trace ??= { run: uuid(entry.command.runId) }
+  const ok = await request(entry.command, false, entry.trace)
+  if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
   if (!outbox.has(key)) return
   if (ok) {
     finishSend(key, entry)
@@ -594,9 +628,11 @@ async function send(action, draftKey, input) {
   renderOutbox()
 }
 
-async function request(command, mcp = false) {
+async function request(command, mcp = false, trace = {}) {
   if (command && saving()) return false
   if (command) busy = true
+  const start = performance.now()
+  let synced = false, unchanged = false
   try {
     const response = await fetch(
       mcp
@@ -617,6 +653,7 @@ async function request(command, mcp = false) {
     )
     if (response.status === 401 || (!command && response.status === 403)) {
       signedOut = true
+      clearDiagnostics()
       socket?.close()
       state = null
       drafts.clear()
@@ -630,7 +667,10 @@ async function request(command, mcp = false) {
       return false
     }
     if (!command && response.ok) $('#syncError').textContent = ''
-    if (response.status === 204) return true
+    if (response.status === 204) {
+      unchanged = true
+      return true
+    }
     const next = await response.json()
     if (signedOut) return false
     if (!response.ok)
@@ -653,11 +693,21 @@ async function request(command, mcp = false) {
       return true
     }
     if (!state || next.revision > state.revision) {
+      if (!command && state) {
+        const previous = new Map(state.runs.map((r) => [r.id, r]))
+        const changed = next.runs.filter((r) => {
+          const old = previous.get(r.id)
+          return !old || old.status !== r.status || old.text !== r.text || old.retryClientId !== r.retryClientId
+        })
+        if (changed.length === 1) trace.run = uuid(changed[0].id)
+      }
       state = next
       for (const [key, entry] of outbox)
         if (confirmed(entry)) finishSend(key, entry)
-      render()
+      synced = true
+      render(trace)
     }
+    synced = true
     return true
   } catch (error) {
     if (signedOut) return false
@@ -671,6 +721,7 @@ async function request(command, mcp = false) {
     return false
   } finally {
     if (command) busy = false
+    else if (!signedOut && !unchanged) record('sync', start, synced ? 'ok' : 'failed', trace)
   }
 }
 
@@ -714,22 +765,33 @@ function subscribe() {
   }
 }
 $('#search').oninput = $('#find').oninput = filter
-onhashchange = render
+onhashchange = () => render()
+const preferences = $('#preferences')
+$('#settings').onclick = () => preferences.showModal()
+$('#closeSettings').onclick = () => preferences.close()
+preferences.onclick = event => {
+  if (event.target.closest('a')) preferences.close()
+}
+preferences.onclose = () => { preferences.querySelector('details').open = false }
+const authStart = performance.now()
 fetch('/api/credential', { redirect: 'error', cache: 'no-store' })
   .then(async (response) => {
-    if (!response.ok) return
-    const { connected } = await response.json()
-    $('#connection').textContent = connected ? 'ChatGPT settings ↗' : 'Connect ChatGPT ↗'
+    if (!response.ok) return record('Provider account', authStart, response.status === 404 ? 'skipped' : 'failed')
+    const { connected, zen, anthropic } = await response.json()
+    record('Provider account', authStart, connected || zen || anthropic ? 'ok' : 'connect')
     $('#connection').hidden = false
   })
   .catch(() => {
-    /* The local demo has no credential service. */
+    record('Provider account', authStart, 'failed')
   })
+const loadStart = performance.now()
 try {
   view = await load(await (await fetch('/view.wasm')).arrayBuffer())
+  record('Blood load', loadStart, 'ok')
   subscribe()
   refresh()
   window.addEventListener('online', refresh)
 } catch (error) {
+  record('Blood load', loadStart, 'failed')
   $('#notice').textContent = error.message
 }

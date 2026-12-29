@@ -1,46 +1,154 @@
 import Network
-import SafariServices
+#if os(iOS)
+  import SafariServices
+#endif
 import SwiftUI
 
 extension Model {
   func connectChatGPT() { access.connecting = true }
 }
 
-struct ChatGPTAccount<Label: View>: View {
+struct WorkspaceAccounts: View {
   let model: Model
-  @ViewBuilder let label: () -> Label
-  @State private var confirming = false
-  @State private var failed = false
+  @Environment(\.dismiss) private var dismiss
+  @State private var loading = true
+  @State private var saving = false
 
   var body: some View {
-    Button {
-      if model.chatGPTConnected == true { confirming = true }
-      else { model.connectChatGPT() }
-    } label: {
-      label()
-    }.confirmationDialog("Disconnect ChatGPT for all Relay devices?", isPresented: $confirming, titleVisibility: .visible) {
-      Button("Disconnect ChatGPT", role: .destructive) {
-        Task {
-          var request = URLRequest(url: model.access.origin.appending(path: "api/credential"))
-          request.httpMethod = "DELETE"
-          let response = try? await model.access.data(for: request).1
-          if (response as? HTTPURLResponse)?.statusCode == 200 { model.chatGPTConnected = false }
-          else { failed = true }
+    NavigationStack {
+      Form {
+        if let status = model.credentials {
+          AccountSection(model: model, provider: .chatGPT, connected: status.connected, saving: $saving)
+          AccountSection(model: model, provider: .zen, connected: status.zen, saving: $saving)
+          AccountSection(model: model, provider: .anthropic, connected: status.anthropic, saving: $saving)
+          Text("API keys are stored in this workspace, not on this device. Changes affect all workspace devices.")
+            .font(.footnote).foregroundStyle(.secondary)
+        } else if loading {
+          ProgressView("Checking accounts…")
+        } else {
+          Text("Couldn’t check workspace accounts.")
+          Button("Try again") { Task { await refresh() } }
         }
+      }.formStyle(.grouped).disabled(saving).navigationTitle("Workspace accounts")
+        #if os(iOS)
+          .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+          ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(saving) }
+        }
+    }.buttonStyle(.automatic).interactiveDismissDisabled(saving).task { await refresh() }
+    #if os(macOS)
+      .frame(width: 480, height: 650)
+    #endif
+  }
+
+  private func refresh() async {
+    loading = true
+    await model.refreshCredential()
+    loading = false
+  }
+}
+
+private struct AccountSection: View {
+  let model: Model
+  let provider: Provider
+  let connected: Bool
+  @Binding var saving: Bool
+  @State private var key = ""
+  @State private var editingKey = false
+  @FocusState private var focused: Bool
+  @State private var login = false
+  @State private var confirming = false
+  @State private var failed = false
+  @State private var unconfirmed = false
+
+  var body: some View {
+    Section {
+      LabeledContent(provider.rawValue, value: connected ? (provider == .chatGPT ? "Connected" : "Key saved") : "Not connected")
+      if provider == .chatGPT {
+        if !connected {
+          Button("Connect ChatGPT") { login = true }
+            .sheet(isPresented: $login) { ChatGPTLogin(model: model) }
+        }
+      } else if editingKey {
+        SecureField("\(provider.rawValue) API key", text: $key).autocorrectionDisabled()
+          .focused($focused).onAppear { focused = true }
+          #if os(iOS)
+            .textInputAutocapitalization(.never)
+          #endif
+        Button("Save key") {
+          update(key.trimmingCharacters(in: .whitespacesAndNewlines))
+        }.disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        Button("Cancel") { key = ""; editingKey = false }
+      } else {
+        Button(connected ? "Replace key" : "Add key") { editingKey = true }
       }
-    }.alert("Couldn’t confirm disconnection", isPresented: $failed) {
+      if connected && !editingKey {
+        Button("Disconnect \(provider.rawValue)", role: .destructive) { confirming = true }
+          .confirmationDialog("Disconnect \(provider.rawValue) for all workspace devices?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { update(nil) }
+          }
+      }
+    } footer: {
+      if provider == .chatGPT {
+        let retention = model.credentials?.local == true ? "Your local host saves this login on disk." : "Sign in again if the workspace restarts."
+        Text("\(provider.billing) \(retention)")
+      } else { Text(provider.billing) }
+    }.alert("Couldn’t confirm the account change", isPresented: $failed) {
       Button("Check again") { Task { await model.refreshCredential() } }
+    }.alert("Disconnected from Relay", isPresented: $unconfirmed) {
+      Button("OK") {}
+    } message: {
+      Text("Revocation was not confirmed. Disconnect Relay in ChatGPT Settings.")
+    }
+  }
+
+  private func update(_ value: String?) {
+    key = ""
+    editingKey = false
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        var url = model.access.origin.appending(path: "api/credential")
+        if provider != .chatGPT { url.append(path: String(provider.prefix.dropLast())) }
+        var request = URLRequest(url: url)
+        request.httpMethod = value == nil ? "DELETE" : "POST"
+        if let value {
+          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+          request.httpBody = try JSONEncoder().encode(["key": value])
+        }
+        let (data, response) = try await model.access.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { throw URLError(.badServerResponse) }
+        await model.refreshCredential()
+        if provider == .chatGPT {
+          unconfirmed = try JSONDecoder().decode([String: Bool].self, from: data)["revoked"] != true
+        }
+      } catch { failed = true }
     }
   }
 }
 
+#if os(iOS)
 private struct AuthorizationBrowser: UIViewControllerRepresentable {
   let url: URL
+  let cancel: () -> Void
+  final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+    let cancel: () -> Void
+    init(_ cancel: @escaping () -> Void) { self.cancel = cancel }
+    func safariViewControllerDidFinish(_ controller: SFSafariViewController) { cancel() }
+  }
+  func makeCoordinator() -> Coordinator { Coordinator(cancel) }
   func makeUIViewController(context: Context) -> SFSafariViewController {
-    SFSafariViewController(url: url)
+    let browser = SFSafariViewController(url: url)
+    browser.delegate = context.coordinator
+    browser.dismissButtonStyle = .cancel
+    return browser
   }
   func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
+#endif
 
 // The direct subscription flow requires a loopback redirect. Present Safari in
 // Relay so iOS keeps the listener active while the owner authorizes the account.
@@ -50,12 +158,22 @@ struct ChatGPTLogin: View {
   @State private var listener: NWListener?
   @State private var authorization: URL?
   @State private var failure = false
+  @State private var finishing = false
   @State private var attempt = UUID()
 
   var body: some View {
-    Group {
+    ZStack {
       if let authorization {
-        AuthorizationBrowser(url: authorization).ignoresSafeArea()
+        #if os(macOS)
+          VStack(spacing: 16) {
+            ProgressView("Waiting for ChatGPT…")
+            Text("Finish in your browser. Relay will reopen automatically.").foregroundStyle(.secondary)
+            Link("Reopen browser", destination: authorization)
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+          }.padding(32).onAppear { NSWorkspace.shared.open(authorization) }
+        #else
+          AuthorizationBrowser(url: authorization) { if !finishing { stop(); dismiss() } }.ignoresSafeArea()
+        #endif
       } else if failure {
         ContentUnavailableView {
           Label("Couldn’t connect ChatGPT", systemImage: "person.crop.circle.badge.exclamationmark")
@@ -66,9 +184,12 @@ struct ChatGPTLogin: View {
           Button("Cancel") { dismiss() }
         }
       } else {
-        ProgressView("Connecting to ChatGPT…")
+        VStack(spacing: 16) {
+          ProgressView(finishing ? "Finishing sign-in…" : "Opening ChatGPT…")
+          if !finishing { Button("Cancel") { stop(); dismiss() } }
+        }.padding(32)
       }
-    }.task(id: attempt) {
+    }.interactiveDismissDisabled(finishing).task(id: attempt) {
       do {
         let data = try await post("login", body: [:])
         guard let url = try JSONDecoder().decode([String: URL].self, from: data)["url"],
@@ -133,13 +254,19 @@ struct ChatGPTLogin: View {
           let callback = URLComponents(string: "http://127.0.0.1:1455" + fields[1]),
           callback.queryItems?.first(where: { $0.name == "state" })?.value == state,
           let url = callback.string else { return connection.cancel() }
-        connection.send(content: Data("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nReturn to Relay to finish signing in.".utf8), completion: .contentProcessed { _ in connection.cancel() })
+        finishing = true
         stop()
         do {
           _ = try await post("callback", body: ["url": url])
           await model.refreshCredential()
-          dismiss()
         } catch { failure = true }
+        let result = failure ? "Sign-in failed. Return to Relay to try again." : "ChatGPT connected. You can close this tab."
+        connection.send(content: Data("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\(result)".utf8), completion: .contentProcessed { _ in connection.cancel() })
+        #if os(macOS)
+          NSApp.activate(ignoringOtherApps: true)
+        #endif
+        finishing = false
+        if !failure { dismiss() }
       }
     }
   }

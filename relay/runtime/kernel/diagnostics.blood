@@ -1,0 +1,18 @@
+namespace relay.kernel
+
+// Newest first. Reserve room for turns: polling and socket reconnects may
+// replace each other, but never evict a turn when the buffer is full.
+// -1 appends without eviction, -2 drops the incoming sample.
+@export("relay_evict")
+pub fn relay_evict(size: i32, ambient: i32, oldest: i32, turn: i32) -> i32
+    ensures { r => r >= -2 && (r < 0 || r < size) }
+{
+    if size < 0 || size > 128 || ambient < 0 || ambient > size { return -2 }
+    if ambient > 0 && (oldest < 0 || oldest >= size) { return -2 }
+    if turn == 0 && (ambient >= 8 || size == 128) {
+        if ambient == 0 { return -2 }
+        return oldest
+    }
+    if size == 128 { return 127 }
+    -1
+}

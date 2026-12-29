@@ -60,11 +60,98 @@ struct Screen: Decodable {
   let pending: Int
 }
 
+private struct Diagnostic: Decodable {
+  enum Stage: String, Decodable {
+    case auth, send, retry, reassign, cancel, dispatch, claim, provider, firstDelta, progress, tool
+    case approval, resume, publish, notification, mcp, sync, socket, blood
+  }
+  enum Outcome: String, Decodable {
+    case ok, failed, partial, skipped, queued, started, recovered, replay, stale, connect, pending
+    case rejected, invalidated, running, completed, uncertain, waiting, cancelled
+  }
+  let at: Int
+  let stage: Stage
+  let outcome: Outcome
+  let ms: Int?
+  let run: UUID?
+  let attempt: UUID?
+
+  static func id(_ value: Any?) -> UUID? {
+    guard let text = value as? String, let id = UUID(uuidString: text),
+      id.uuid.6 >> 4 == 4, id.uuid.8 >> 6 == 2 else { return nil }
+    return id
+  }
+  var hint: String? {
+    if outcome == .connect { return "Sign in to your provider again in Settings." }
+    if outcome == .waiting || (stage == .approval && outcome == .pending) {
+      return "Check pending approvals in Settings."
+    }
+    guard [.failed, .rejected, .uncertain, .partial, .invalidated].contains(outcome) else { return nil }
+    switch stage {
+    case .auth: return "Check your workspace sign-in."
+    case .blood: return "Reopen the chat to redraw it."
+    case .socket, .sync: return "Check your connection and reopen Relay."
+    case .notification: return "Check notification permissions."
+    case .tool, .mcp: return "Check Connections and verify the action before retrying."
+    default: return "Check the chat for delivery before retrying."
+    }
+  }
+}
+
 @MainActor @Observable final class Model {
+  var showingDiagnostics = false
+  fileprivate var localEvents: [Diagnostic] = []
+  private func record(_ stage: Diagnostic.Stage, _ start: ContinuousClock.Instant, _ success: Bool,
+                      run: UUID? = nil) {
+    let elapsed = start.duration(to: .now).components
+    let now = Int(Date.now.timeIntervalSince1970 * 1000)
+    localEvents.removeAll { $0.at < now - 86_400_000 }
+    localEvents.insert(Diagnostic(at: now, stage: stage, outcome: success ? .ok : .failed,
+      ms: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000),
+      run: run, attempt: nil), at: 0)
+    if localEvents.count > 128 { localEvents.removeLast() }
+  }
+
+  private func request(_ path: String, command: [String: Any]? = nil) async throws -> (Data, Int?) {
+    guard let url = URL(string: base + path),
+      url.scheme == "https" || ["localhost", "127.0.0.1"].contains(url.host)
+    else { throw URLError(.badURL) }
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    if let command {
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try JSONSerialization.data(withJSONObject: command)
+    }
+    #if RELAY_ACCESS
+      let (data, response) = try await access.data(for: req)
+    #else
+      if let token = ProcessInfo.processInfo.environment["RELAY_TOKEN"] {
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+      }
+      let (data, response) = try await URLSession.shared.data(for: req)
+    #endif
+    return (data, (response as? HTTPURLResponse)?.statusCode)
+  }
+
+  fileprivate func diagnostics() async throws -> [Diagnostic] {
+    struct Feed: Decodable { let events: [Diagnostic] }
+    let (data, code) = try await request("/api/diagnostics")
+    guard code == 200 else { throw URLError(.badServerResponse) }
+    let now = Int(Date.now.timeIntervalSince1970 * 1000)
+    return try JSONDecoder().decode(Feed.self, from: data).events.prefix(128).filter { event in
+      event.at >= now - 86_400_000 && (event.ms ?? 0) >= 0
+        && [event.run, event.attempt].compactMap { $0 }.allSatisfy { Diagnostic.id($0.uuidString) != nil }
+    }
+  }
   #if RELAY_ACCESS
     let access: WorkspaceAccess
     var base: String { access.origin.absoluteString }
-    var chatGPTConnected: Bool?
+    struct Credentials: Decodable {
+      let connected, zen, anthropic: Bool
+      let local: Bool?
+    }
+    var credentials: Credentials?
+    var showingAccounts = false
     init(access: WorkspaceAccess) {
       self.access = access
       let saved = SavedDrafts.load()
@@ -73,12 +160,14 @@ struct Screen: Decodable {
       drafts = saved.text
     }
     func refreshCredential() async {
-      struct Credential: Decodable { let connected: Bool }
-      let url = access.origin.appending(path: "api/credential")
-      let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-      if let (data, _) = try? await access.data(for: request),
-        let status = try? JSONDecoder().decode(Credential.self, from: data) {
-        chatGPTConnected = status.connected
+      let start = ContinuousClock.now
+      if let (data, code) = try? await request("/api/credential"), code == 200,
+        let status = try? JSONDecoder().decode(Credentials.self, from: data) {
+        credentials = status
+        record(.auth, start, true)
+      } else if !Task.isCancelled {
+        credentials = nil
+        record(.auth, start, false)
       }
     }
   #else
@@ -201,8 +290,11 @@ struct Screen: Decodable {
     if pollFailed { notice = "" }
     pollFailed = false
   }
-  func render() throws {
+  func render(run: UUID? = nil) throws {
     guard !state.isEmpty else { return }
+    let start = ContinuousClock.now
+    var rendered = false
+    defer { record(.blood, start, rendered, run: run) }
     let data = try JSONSerialization.data(withJSONObject: [
       "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
     ])
@@ -217,7 +309,40 @@ struct Screen: Decodable {
       }
     }
     screen = try JSONDecoder().decode(Screen.self, from: Data(buffer.prefix(used)))
+    rendered = true
   }
+
+  private func runID(for command: [String: Any]?, in snapshot: [String: Any]) -> UUID? {
+    if let id = Diagnostic.id(command?["runId"]) { return id }
+    guard let client = command?["clientId"] as? String,
+      let messages = snapshot["messages"] as? [[String: Any]],
+      let message = messages.last(where: { $0["clientId"] as? String == client })?["id"] as? String,
+      let runs = snapshot["runs"] as? [[String: Any]] else { return nil }
+    return Diagnostic.id(runs.last(where: { $0["messageId"] as? String == message })?["id"])
+  }
+
+  // A GET can coalesce revisions from several chats. Only tag an unambiguous update.
+  private func changedRun(in next: [String: Any]) -> UUID? {
+    guard let before = state["runs"] as? [[String: Any]],
+      let after = next["runs"] as? [[String: Any]] else { return nil }
+    var previous: [String: [String: Any]] = [:]
+    for run in before {
+      guard let id = run["id"] as? String else { return nil }
+      previous[id] = run
+    }
+    var changed: String?
+    for run in after {
+      guard let id = run["id"] as? String else { return nil }
+      if let old = previous.removeValue(forKey: id),
+        ["status", "text", "retryClientId"].allSatisfy({ old[$0] as? String == run[$0] as? String }) {
+        continue
+      }
+      guard changed == nil else { return nil }
+      changed = id
+    }
+    return previous.isEmpty ? Diagnostic.id(changed) : nil
+  }
+
   @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false) async -> Bool {
     // A long tool request must not block streaming revisions or a different thread's send.
     let type = command?["type"] as? String
@@ -226,30 +351,21 @@ struct Screen: Decodable {
     if exclusive && busy { return false }
     if exclusive { busy = true }
     defer { if exclusive { busy = false } }
+    let start = ContinuousClock.now
+    var success: Bool? = false
+    var run = chat ? Diagnostic.id(command?["runId"]) : nil
+    defer {
+      if let success, !Task.isCancelled {
+        if chat && run == nil { run = runID(for: command, in: state) }
+        record(chat ? (type == "run.retry" ? .retry : .send) : .sync, start, success, run: run)
+      }
+    }
     let since = (state["revision"] as? Int).map { "?since=\($0)" } ?? ""
     do {
       let path = mcp ? "/api/mcp" : command == nil ? "/api/state" + since : "/api/command"
-      guard let url = URL(string: base + path),
-        url.scheme == "https" || ["localhost", "127.0.0.1"].contains(url.host)
-      else { throw URLError(.badURL) }
-      var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-      #if !RELAY_ACCESS
-        if let token = ProcessInfo.processInfo.environment["RELAY_TOKEN"] {
-          req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        }
-      #endif
-      if let command {
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: command)
-      }
-      #if RELAY_ACCESS
-        let (data, response) = try await access.data(for: req)
-      #else
-        let (data, response) = try await URLSession.shared.data(for: req)
-      #endif
-      let code = (response as? HTTPURLResponse)?.statusCode
+      let (data, code) = try await request(path, command: command)
       if code == 204 {
+        success = command == nil ? nil : true
         recover()
         return true
       }
@@ -264,6 +380,7 @@ struct Screen: Decodable {
         if command?["type"] as? String == "disconnect" { open("connections") }
         if command?["type"] as? String == "call", page != "chat" { open("approvals") }
         await sync()
+        success = true
         return true
       }
       guard let next = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -274,19 +391,26 @@ struct Screen: Decodable {
             ?? "Unable to sync", poll: command == nil)
         return false
       }
+      if chat { run = runID(for: command, in: next) }
       if revision > (state["revision"] as? Int ?? -1) {
+        if command == nil { run = changedRun(in: next) }
         let previous = state
         state = next
-        do { try render() } catch { state = previous; throw error }
+        do { try render(run: run) } catch { state = previous; throw error }
         reconcile()
       }
       if command != nil || since.isEmpty { notice = "" }
       recover()
+      success = true
       return true
     } catch {
       if command == nil && Task.isCancelled { return false }
+      if (error as? URLError)?.code == .userAuthenticationRequired { record(.auth, start, false, run: run) }
       // A revision can confirm delivery before the corresponding POST times out.
-      if chat, let id = command?["clientId"] as? String, !outbox.contains(where: { $0.id == id }) { return true }
+      if chat, let id = command?["clientId"] as? String, !outbox.contains(where: { $0.id == id }) {
+        success = true
+        return true
+      }
       fail(error.localizedDescription, poll: command == nil || chat)
       return false
     }
@@ -358,9 +482,64 @@ struct Avatar: View {
   }
 }
 
+enum Provider: String, CaseIterable {
+  case chatGPT = "ChatGPT", zen = "OpenCode Zen", anthropic = "Claude"
+
+  var prefix: String {
+    switch self {
+    case .chatGPT: ""
+    case .zen: "zen:"
+    case .anthropic: "anthropic:"
+    }
+  }
+
+  var billing: String {
+    switch self {
+    case .chatGPT: "Uses your ChatGPT subscription."
+    case .zen: "OpenCode Zen bills API usage separately from ChatGPT."
+    case .anthropic: "Anthropic bills API usage separately from Claude subscriptions."
+    }
+  }
+}
+
+struct BotModel {
+  var provider: Provider
+  var id: String
+
+  init(_ value: String = "") {
+    provider = Provider.allCases.first { !$0.prefix.isEmpty && value.hasPrefix($0.prefix) } ?? .chatGPT
+    id = String(value.dropFirst(provider.prefix.count))
+  }
+
+  var value: String? {
+    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard provider == .chatGPT || !trimmed.isEmpty, !trimmed.contains(":"),
+      !trimmed.contains(where: \.isWhitespace) else { return nil }
+    return provider.prefix + trimmed
+  }
+}
+
+private struct ModelFields: View {
+  @Binding var selection: BotModel
+
+  var body: some View {
+    Picker("Provider", selection: $selection.provider) {
+      ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+    }.onChange(of: selection.provider) { selection.id = "" }
+    TextField(selection.provider == .chatGPT ? "Workspace default" : "Model ID (required)", text: $selection.id)
+      .accessibilityLabel("Model ID").autocorrectionDisabled()
+      #if os(iOS)
+        .textInputAutocapitalization(.never)
+      #endif
+    Text(selection.provider.billing).font(.footnote).foregroundStyle(.secondary)
+  }
+}
+
 struct Editor: View {
   let model: Model
   let row: Row
+  @State private var selection = BotModel()
+  private var creatingBot: Bool { row.command["type"] as? String == "bot.create" }
   @State var amount = ""
   private var recipient: Binding<String> {
     let key = "recipient:" + row.key
@@ -383,6 +562,10 @@ struct Editor: View {
     let value = text.wrappedValue
     let submittedAmount = amount
     cmd[row.field] = value
+    if creatingBot {
+      guard let identifier = selection.value else { return }
+      cmd["model"] = identifier
+    }
     if row.kind == "call" {
       guard let args = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any] else {
         model.notice = "Arguments must be a JSON object."
@@ -420,6 +603,7 @@ struct Editor: View {
       sending = false
       guard sent else { return }
       intent = nil
+      if creatingBot { selection = BotModel() }
       if model.drafts[row.draftKey] == value && amount == submittedAmount {
         model.drafts[row.draftKey] = nil
         amount = ""
@@ -441,7 +625,7 @@ struct Editor: View {
   }
   #if os(iOS)
     private var ready: Bool {
-      if sending { return false }
+      if sending || (creatingBot && selection.value == nil) { return false }
       if row.kind == "compose", model.attachments[row.key] != nil { return true }
       if row.kind == "editor" { return text.wrappedValue != row.detail }
       if row.kind == "group" && members.isEmpty { return false }
@@ -469,8 +653,9 @@ struct Editor: View {
               }.frame(minHeight: 48).contentShape(Rectangle())
             }.accessibilityAddTraits(on ? .isSelected : [])
           }
-        } else if row.command["type"] as? String == "bot.create" {
+        } else if creatingBot {
           Text("New bot").font(.headline)
+          ModelFields(selection: $selection).disabled(sending)
         }
         if row.recipients.count > 1 {
           Menu {
@@ -542,6 +727,7 @@ struct Editor: View {
   #else
   private var desktop: some View {
     VStack(alignment: .leading) {
+      if creatingBot { ModelFields(selection: $selection).disabled(sending) }
       if row.kind == "group" {
         ForEach(model.screen?.bots ?? []) { bot in
           Toggle(
@@ -577,8 +763,8 @@ struct Editor: View {
           .background(.white, in: RoundedRectangle(cornerRadius: 8))
           .opacity(row.kind != "editor" && text.wrappedValue.isEmpty ? 0.55 : 1)
           .disabled(
-            row.kind != "editor"
-              && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            (creatingBot && selection.value == nil) || (row.kind != "editor"
+              && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
       }
     }.padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
   }
@@ -828,7 +1014,7 @@ private struct BotProfile: View {
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
   @State private var instructions: String
-  @State private var identifier: String
+  @State private var selection: BotModel
   @State private var saving = false
 
   init(model: Model, bot: Bot) {
@@ -836,7 +1022,7 @@ private struct BotProfile: View {
     self.bot = bot
     _name = State(initialValue: bot.name)
     _instructions = State(initialValue: bot.instructions ?? "")
-    _identifier = State(initialValue: bot.model ?? "")
+    _selection = State(initialValue: BotModel(bot.model ?? ""))
   }
 
   var body: some View {
@@ -846,25 +1032,21 @@ private struct BotProfile: View {
         Section("Instructions") {
           TextEditor(text: $instructions).frame(minHeight: 140).accessibilityLabel("Instructions")
         }
-        Section("Model") {
-          TextField("Workspace default", text: $identifier).autocorrectionDisabled()
-            #if os(iOS)
-              .textInputAutocapitalization(.never)
-            #endif
-        }
+        Section("Model") { ModelFields(selection: $selection) }
         if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
       }.formStyle(.grouped).navigationTitle("Edit bot")
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Save") {
+              guard let identifier = selection.value else { return }
               saving = true
               Task {
                 if await model.sync(["type": "bot.update", "botId": bot.id, "name": name,
                   "instructions": instructions, "model": identifier]) { dismiss() }
                 saving = false
               }
-            }.disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.disabled(saving || selection.value == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           }
         }
     }
@@ -1186,7 +1368,10 @@ private struct BotProfile: View {
       VStack(spacing: 10) {
         if model.page == "chat", let screen = model.screen {
           #if RELAY_ACCESS
-            if model.chatGPTConnected == false && !screen.rows.contains(where: { $0.kind == "connectChatGPT" }) {
+            if model.credentials?.connected == false,
+              let bot = screen.bots.first(where: { $0.id == model.thread }),
+              BotModel(bot.model ?? "").provider == .chatGPT,
+              !screen.rows.contains(where: { $0.kind == "connectChatGPT" }) {
               Button { model.connectChatGPT() } label: {
                 Label("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus")
                   .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44).floating(Capsule())
@@ -1338,12 +1523,12 @@ private struct BotProfile: View {
           setting("checkmark.shield", "Approvals", count: pending)
         }.accessibilityLabel("Approvals").accessibilityValue(pending > 0 ? waiting : "")
         Button { model.open("connections") } label: { setting("link", "Connections") }
-        Button { model.open("memory") } label: { setting("lock", "Private memory") }
+        Button { model.open("memory") } label: { setting("bookmark", "Saved facts") }
       }
       #if RELAY_ACCESS
         group {
-          ChatGPTAccount(model: model) {
-            setting("person.crop.circle", model.chatGPTConnected == true ? "ChatGPT connected" : "Connect ChatGPT")
+          Button { model.showingAccounts = true } label: {
+            setting("person.crop.circle", "Workspace accounts")
           }
           NotificationSettings(model: model).padding(.horizontal, 16).padding(.bottom, 16)
         }
@@ -1356,6 +1541,13 @@ private struct BotProfile: View {
           }
         }
       #endif
+      group {
+        DisclosureGroup {
+          Button { model.showingDiagnostics = true } label: { setting("waveform.path.ecg", "Message diagnostics") }
+        } label: {
+          Label("Debug", systemImage: "wrench.and.screwdriver").frame(minHeight: 54)
+        }.padding(.horizontal, 16).tint(.secondary)
+      }
       if let signOut {
         group {
           Button { confirming = true } label: {
@@ -1393,10 +1585,77 @@ private struct BotProfile: View {
   }
 #endif
 
+private struct Diagnostics: View {
+  let model: Model
+  @Environment(\.dismiss) private var dismiss
+  @State private var server: [Diagnostic] = []
+  @State private var refreshing = false
+  @State private var unavailable = false
+  @State private var refresh = 0
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 18) {
+        Text("Diagnostics").font(.title2.bold())
+        Spacer()
+        Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
+          .labelStyle(.iconOnly).disabled(refreshing).help("Refresh server events")
+        Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+      }
+      Text("Last 24 hours, newest first. Device events stay on this device.")
+        .font(.callout).foregroundStyle(.secondary)
+      if refreshing { ProgressView("Refreshing server events…") }
+      if unavailable { Text("Server events unavailable. Check your connection and refresh.").foregroundStyle(.orange) }
+      let cutoff = Int(Date.now.timeIntervalSince1970 * 1000) - 86_400_000
+      let events = (model.localEvents.map { ("Device", $0) } + server.map { ("Server", $0) })
+        .filter { $0.1.at >= cutoff }.sorted { $0.1.at > $1.1.at }
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 10) {
+          if events.isEmpty && !refreshing { Text("No recent events.").foregroundStyle(.secondary) }
+          ForEach(events.indices, id: \.self) { index in
+            let (source, event) = events[index]
+            Divider()
+            HStack {
+              Text(source)
+              Text(Date(timeIntervalSince1970: Double(event.at) / 1000), format: .dateTime.hour().minute().second())
+              Spacer()
+              if let ms = event.ms { Text("\(ms) ms") }
+            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Text("\(event.stage.rawValue) · \(event.outcome.rawValue)").font(.headline)
+            if let hint = event.hint { Text(hint).foregroundStyle(.orange).font(.callout) }
+            if let run = event.run {
+              Text("Run \(run.uuidString.prefix(8))").font(.caption.monospaced())
+            }
+            if let attempt = event.attempt {
+              Text("Attempt \(attempt.uuidString.prefix(8))").font(.caption.monospaced())
+            }
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }.padding(20)
+      #if os(macOS)
+        .frame(width: 480, height: 500)
+      #endif
+      .task(id: refresh) {
+        refreshing = true
+        defer { refreshing = false }
+        do {
+          server = try await model.diagnostics()
+          unavailable = false
+        } catch {
+          server = []
+          unavailable = true
+        }
+      }
+  }
+}
+
 struct Root: View {
   @Environment(\.scenePhase) private var phase
   #if os(macOS)
     @State private var profile: Bot?
+    @State private var appSearch = ""
+    @State private var confirmSignOut = false
   #endif
   #if RELAY_ACCESS
     @State var model: Model
@@ -1406,7 +1665,7 @@ struct Root: View {
   #endif
   var body: some View {
     Group {
-      #if RELAY_ACCESS
+      #if os(iOS) && RELAY_ACCESS
         Phone(model: model, signOut: signOut)
       #elseif os(iOS)
         Phone(model: model)
@@ -1414,11 +1673,13 @@ struct Root: View {
         desktop.sheet(item: $profile) { BotProfile(model: model, bot: $0) }
       #endif
     }.background(Color(white: 0.045)).preferredColorScheme(.dark).buttonStyle(.plain)
+      .sheet(isPresented: $model.showingDiagnostics) { Diagnostics(model: model) }
       .task(id: phase) {
         guard phase == .active else { return }
         await model.listen()
       }
       #if RELAY_ACCESS
+        .sheet(isPresented: $model.showingAccounts) { WorkspaceAccounts(model: model) }
         .task(id: phase) { if phase == .active { await model.refreshCredential() } }
       #endif
       .task(id: phase) {
@@ -1429,52 +1690,67 @@ struct Root: View {
   #if os(macOS)
   private var desktop: some View {
     VStack(spacing: 0) {
-      HStack(spacing: 20) {
-        Text("Relay").font(.title2.bold())
-        Spacer()
-        Button("Messages") { model.open("chat") }
-        Button("Apps") { model.open("apps") }
-        Button("Approvals \(model.screen?.pending ?? 0)") { model.open("approvals") }
-      }.padding()
-      Divider()
       if !model.notice.isEmpty { Text(model.notice).padding() }
       if let screen = model.screen {
         HStack(spacing: 0) {
-            if ["chat", "new", "memory", "approvals"].contains(model.page) {
-              VStack {
-                HStack {
-                  Text("Messages").font(.title2.bold())
-                  Spacer()
-                  Button("＋") { model.open("new") }.accessibilityLabel("New conversation")
+          VStack(spacing: 14) {
+            HStack(spacing: 14) {
+              Text("Chats").font(.title2.bold())
+              Spacer()
+              Button("New chat", systemImage: "square.and.pencil") { model.open("new") }
+                .keyboardShortcut("n").help("New chat")
+              Button("Apps", systemImage: "square.grid.2x2") { appSearch = ""; model.open("apps") }
+                .help("Apps")
+              Menu {
+                Button("Saved facts", systemImage: "bookmark") { model.open("memory") }
+                Button("Review history", systemImage: "clock") { model.open("approvals") }
+                Button("Connections", systemImage: "link") { model.open("connections") }
+                Menu("Debug", systemImage: "wrench.and.screwdriver") {
+                  Button("Message diagnostics", systemImage: "waveform.path.ecg") { model.showingDiagnostics = true }
                 }
-                TextField("Search conversations", text: $model.search).textFieldStyle(
-                  .roundedBorder)
-                ScrollView {
-                  let matches = model.historyMatches()
-                  ForEach(
-                    screen.inbox.filter {
-                      model.search.isEmpty || matches[$0.key] != nil
-                        || model.drafts[$0.draftKey]?.localizedStandardContains(model.search) == true
-                        || ($0.title + $0.detail).localizedCaseInsensitiveContains(model.search)
-                    }, id: \.key
-                  ) { row in Widget(model: model, row: row) }
+                #if RELAY_ACCESS
+                  Divider()
+                  Button("Workspace accounts", systemImage: "person.crop.circle") { model.showingAccounts = true }
+                  Button("Sign out") { confirmSignOut = true }
+                #endif
+              } label: { Label("Settings", systemImage: "gearshape") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
+                #if RELAY_ACCESS
+                .confirmationDialog("Sign out and clear local drafts?", isPresented: $confirmSignOut) {
+                  Button("Sign out", role: .destructive, action: signOut)
                 }
-                Button("Private memory ↗") { model.open("memory") }
-              }.padding().frame(width: 270).background(.white.opacity(0.025))
-              Divider()
+                #endif
+            }.labelStyle(.iconOnly).font(.title3)
+            TextField("Search chats", text: $model.search).textFieldStyle(.roundedBorder)
+            if screen.pending > 0 {
+              Button { model.open("approvals") } label: {
+                Label("Needs review (\(screen.pending))", systemImage: "checkmark.circle")
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
             }
+            ScrollView {
+              let matches = model.historyMatches()
+              ForEach(screen.inbox.filter {
+                model.search.isEmpty || matches[$0.key] != nil
+                  || model.drafts[$0.draftKey]?.localizedStandardContains(model.search) == true
+                  || ($0.title + $0.detail).localizedCaseInsensitiveContains(model.search)
+              }, id: \.key) { row in Widget(model: model, row: row) }
+            }
+          }.padding().frame(width: 270).background(.white.opacity(0.025))
+          Divider()
           VStack(alignment: .leading, spacing: 16) {
             HStack {
               if ["trip", "expenses", "pack", "notes", "connections", "inspect"].contains(model.page) {
                 Button("← Apps") { model.open("apps") }
               }
-              Text(screen.title).font(.title.bold())
+              Text(model.page == "memory" ? "Saved facts" : screen.title).font(.title.bold())
               if model.page == "chat", let bot = screen.bots.first(where: { $0.id == model.thread }) {
-                Button("Edit bot") { profile = bot }
+                Button("Edit bot", systemImage: "slider.horizontal.3") { profile = bot }
+                  .labelStyle(.iconOnly).help("Edit bot")
               }
               Spacer()
               if model.page == "apps" {
-                TextField("Find an app", text: $model.search).frame(maxWidth: 170)
+                TextField("Find an app", text: $appSearch).frame(maxWidth: 170)
               }
               if let tool = screen.rows.first(where: { $0.kind == "tool" }) {
                 Button(tool.title) { Task { await model.sync(tool.command) } }.foregroundStyle(
@@ -1483,10 +1759,14 @@ struct Root: View {
             }
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 14) {
+                if model.page == "memory" {
+                  Text("Each bot uses its facts in direct chats. Other bots only see facts you share.")
+                    .foregroundStyle(.secondary)
+                }
                 ForEach(screen.rows.indices, id: \.self) { i in
                   let row = screen.rows[i]
                   if !["tool", "compose", "remove", "tile"].contains(row.kind)
-                    && (model.page != "apps" || model.search.isEmpty || (row.kind == "manage" && row.title.localizedCaseInsensitiveContains(model.search)))
+                    && (model.page != "apps" || appSearch.isEmpty || (row.kind == "manage" && row.title.localizedCaseInsensitiveContains(appSearch)))
                   {
                     HStack {
                       Widget(model: model, row: row)
@@ -1506,8 +1786,8 @@ struct Root: View {
                   ForEach(
                     screen.rows.filter {
                       $0.kind == "tile"
-                        && (model.search.isEmpty
-                          || $0.title.localizedCaseInsensitiveContains(model.search))
+                        && (model.page != "apps" || appSearch.isEmpty
+                          || $0.title.localizedCaseInsensitiveContains(appSearch))
                     }, id: \.target
                   ) { row in
                     Widget(model: model, row: row)
@@ -1532,10 +1812,15 @@ struct Root: View {
 }
 
 @main struct Relay: App {
-  #if RELAY_ACCESS
+  #if os(iOS) && RELAY_ACCESS
     @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var notifications
   #endif
   var body: some Scene {
+    #if os(macOS) && RELAY_ACCESS
+    Window("Relay", id: "relay") {
+      WorkspaceSetup().frame(minWidth: 800, minHeight: 560)
+    }.defaultSize(width: 1040, height: 720)
+    #else
     WindowGroup {
       #if RELAY_ACCESS
         WorkspaceSetup()
@@ -1546,5 +1831,6 @@ struct Root: View {
           #endif
       #endif
     }
+    #endif
   }
 }

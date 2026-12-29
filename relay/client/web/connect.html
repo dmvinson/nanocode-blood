@@ -3,57 +3,151 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>ChatGPT · Relay</title>
+<title>Workspace accounts · Relay</title>
 <link rel="stylesheet" href="/relay.css">
 <style>
-  article{width:min(100% - 40px,480px);margin:10vh auto}
-  h1{margin:30px 0 12px;font-size:32px;letter-spacing:-1px}
-  p{color:#bbb}a{display:inline-block;padding-left:0}
-  form{flex-direction:column;align-items:stretch}input{width:100%}
+  article{width:min(100% - 40px,520px);margin:24px auto 48px}
+  h1{margin:12px 0;font-size:30px;letter-spacing:-1px}
+  h2{border-top:var(--line);padding-top:18px;margin-top:24px}
+  p{color:#bbb;margin:6px 0 12px}a{display:inline-block;padding-left:0}
+  #login{flex-direction:column;align-items:stretch}
+  article form{flex-wrap:wrap}article form:not(.compose){margin:10px 0}
+  .key input{min-width:150px}
+  .key [role=status]{width:100%;color:var(--muted)}
 </style>
 <article>
   <a href="/">← Relay</a>
-  <h1>ChatGPT</h1>
-  <p>Use your subscription for Relay conversations. Relay won’t switch to API billing.</p>
+  <h1>Workspace accounts</h1>
+  <p>Choose an account for each bot in <a href="/#new">Manage bots ↗</a><br>Relay sends keys to this workspace and doesn’t save them in your browser.</p>
+  <h2>ChatGPT</h2>
+  <p>Uses your subscription, never API billing. <span id="retention"></span></p>
   <p id="status" role="status">Checking connection…</p>
   <button class="primary" id="begin" hidden>Sign in with ChatGPT</button>
-  <form hidden autocomplete="off">
-    <a id="authorize" target="_blank" rel="noopener noreferrer">Continue to OpenAI ↗</a>
+  <button id="native" hidden>Connect from iPhone or Mac</button>
+  <button id="cancel" hidden>Cancel</button>
+  <form id="login" hidden autocomplete="off">
+    <a id="authorize" target="_blank" rel="noopener noreferrer">Reopen OpenAI ↗</a>
     <label for="callback">After sign-in, copy the full callback URL from the address bar, even if the local page fails to load. Paste it here within ten minutes.</label>
     <input required type="password" autocomplete="off" id="callback" placeholder="Callback URL">
     <button class="primary">Connect account</button>
   </form>
   <button class="primary" id="disconnect" hidden>Disconnect ChatGPT</button>
+  <template id="keyForm">
+    <h2></h2>
+    <form class="key" autocomplete="off">
+      <span role="status"></span>
+      <input required type="password" autocomplete="off" placeholder="API key" pattern=".*\S.*">
+      <button class="primary"></button>
+      <button type="button" hidden>Remove key</button>
+    </form>
+  </template>
 </article>
 <script type="module">
   const $ = id => document.getElementById(id)
-  const form = document.querySelector('form')
-  async function update(path = '', method = 'GET', body) {
-    $('begin').hidden = $('disconnect').hidden = form.hidden = true
+  const form = $('login')
+  function credential(path, method, body) {
+    return fetch('/api/credential' + path, {
+      method, redirect: 'error', cache: 'no-store',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+  }
+  function keyForm(provider, name, connected) {
+    const fragment = $('keyForm').content.cloneNode(true)
+    fragment.querySelector('h2').textContent = name
+    const node = fragment.querySelector('form')
+    const [input, save, remove] = node.elements
+    const status = node.querySelector('span')
+    input.ariaLabel = name + ' API key'
+    function render() {
+      status.textContent = (connected ? 'Key saved.' : 'No key saved.') + ` ${name} bills API usage separately.`
+      save.textContent = connected ? 'Replace key' : 'Add key'
+      remove.hidden = !connected
+    }
+    async function change(method) {
+      const body = method === 'POST' ? { key: input.value.trim() } : undefined
+      node.reset()
+      input.disabled = save.disabled = remove.disabled = true
+      status.textContent = 'Updating…'
+      try {
+        const response = await credential('/' + provider, method, body)
+        if (!response.ok) throw Error()
+        connected = method === 'POST'
+        render()
+      } catch {
+        status.textContent = 'Couldn’t confirm the change. Reload to check and try again.'
+      } finally {
+        input.disabled = save.disabled = remove.disabled = false
+      }
+    }
+    node.onsubmit = event => {
+      event.preventDefault()
+      change('POST')
+    }
+    remove.onclick = () => change('DELETE')
+    render()
+    $('keyForm').after(fragment)
+  }
+  let poll
+  function waitForApp() {
+    $('native').hidden = $('begin').hidden = true
+    $('cancel').hidden = false
+    $('status').textContent = 'Waiting for Relay… Open Settings → Workspace accounts on your iPhone or Mac and connect ChatGPT. This page will update automatically.'
+    const expires = Date.now() + 600000
+    async function check() {
+      if (Date.now() >= expires) return location.reload()
+      try {
+        const response = await credential('', 'GET')
+        if (response.ok && (await response.json()).connected) return location.reload()
+      } catch { /* Retry while the owner is signing in. */ }
+      poll = setTimeout(check, 3000)
+    }
+    check()
+  }
+  async function update(path = '', method = 'GET', body, tab) {
+    $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = form.hidden = true
     $('status').textContent = 'Checking connection…'
     try {
-      const response = await fetch('/api/credential' + path, {
-        method, redirect: 'error', cache: 'no-store',
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-      })
+      const response = await credential(path, method, body)
       if (!response.ok) {
+        tab?.close()
         $('status').textContent = path ? 'Sign-in failed. Start again to get a fresh link.' : 'Sign-in is unavailable in this workspace.'
-        $('begin').hidden = !path
+        $('native').hidden = $('begin').hidden = !path
         return
       }
       const result = await response.json()
+      if (method === 'GET') {
+        $('retention').textContent = result.local
+          ? 'Your local host saves the sign-in on disk across restarts.'
+          : 'Session only. Sign in again after the workspace restarts.'
+        keyForm('anthropic', 'Claude (Anthropic)', result.anthropic)
+        keyForm('zen', 'OpenCode Zen', result.zen)
+      }
       if (result.url) {
+        if (new URL(result.url).origin !== 'https://auth.openai.com') throw Error()
+        if (tab) tab.location.replace(result.url)
         $('authorize').href = result.url
-        $('status').textContent = 'Open the sign-in page in a new tab.'
+        $('status').textContent = tab ? 'Finish signing in with OpenAI.' : 'Open the sign-in link below.'
+        $('cancel').hidden = false
         form.hidden = false
       } else {
-        $('status').textContent = result.connected ? 'Connected to ChatGPT.' : 'No account connected.'
-        $('begin').hidden = result.connected
+        $('status').textContent = result.connected ? 'Connected to ChatGPT.' : 'ChatGPT is not connected.'
+        if (result.revoked === false) $('status').textContent = 'Disconnected from Relay. Revocation was not confirmed. Disconnect Relay in ChatGPT Settings.'
+        $('native').hidden = $('begin').hidden = result.connected
         $('disconnect').hidden = !result.connected
       }
-    } catch { $('status').textContent = 'Can’t reach Relay. Reload to try again.' }
+    } catch {
+      tab?.close()
+      $('status').textContent = 'Can’t reach Relay. Reload to try again.'
+      $('cancel').hidden = false
+    }
   }
-  $('begin').onclick = () => update('/login', 'POST')
+  $('native').onclick = waitForApp
+  $('cancel').onclick = () => location.reload()
+  $('begin').onclick = () => {
+    const tab = window.open('about:blank', '_blank')
+    if (tab) tab.opener = null
+    update('/login', 'POST', undefined, tab)
+  }
   $('disconnect').onclick = () => update('', 'DELETE')
   form.onsubmit = event => {
     event.preventDefault()
@@ -61,6 +155,11 @@
     form.reset()
     update('/callback', 'POST', { url })
   }
+  window.addEventListener('pagehide', () => {
+    clearTimeout(poll)
+    for (const node of document.forms) node.reset()
+  })
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
   update()
 </script>
 </html>

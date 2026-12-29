@@ -1,5 +1,64 @@
 name: Relay
 targets:
+  RelayMac:
+    type: application
+    platform: macOS
+    deploymentTarget: '15.0'
+    sources:
+      - Workspace.swift
+      - ChatGPTLogin.swift
+      - ../client/apple/Relay.swift
+      - ../client/web/coast.png
+    info:
+      path: Relay.xcodeproj/MacInfo.plist
+      properties:
+        CFBundleIconFile: Relay.icns
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+    settings:
+      base:
+        PRODUCT_NAME: Relay
+        ARCHS: arm64
+        PRODUCT_BUNDLE_IDENTIFIER: com.dmvinson.relay
+        MARKETING_VERSION: '0.1.0'
+        CURRENT_PROJECT_VERSION: '4'
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) RELAY_ACCESS'
+        SWIFT_OBJC_BRIDGING_HEADER: $(DERIVED_FILE_DIR)/view.h
+        OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/view.a"'
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    preBuildScripts: &compileView
+      - name: Compile Relay view
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/view.h
+          - $(DERIVED_FILE_DIR)/view.a
+        script: |
+          set -eu
+          cd "$SRCROOT/../client"
+          case "$PLATFORM_NAME" in
+            macosx) target=macos-arm64 ;;
+            iphoneos) target=ios-arm64 ;;
+            iphonesimulator) target=ios-sim-arm64 ;;
+            *) exit 1 ;;
+          esac
+          "$BLOOD" build relay.view --target "$target" --emit staticlib \
+            --emit-header "$DERIVED_FILE_DIR/view.h" -o "$DERIVED_FILE_DIR/view.a"
+    postBuildScripts:
+      - name: Create Mac icon
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          icons="$DERIVED_FILE_DIR/Relay.iconset"
+          mkdir -p "$icons"
+          sips -c 160 160 ../client/web/coast.png --out "$DERIVED_FILE_DIR/coast.png" >/dev/null
+          for size in 16 32 128 256 512; do
+            sips -Z "$size" "$DERIVED_FILE_DIR/coast.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+            sips -Z "$((size * 2))" "$DERIVED_FILE_DIR/coast.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$icons" -o "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Relay.icns"
   Relay:
     type: application
     platform: iOS
@@ -28,23 +87,14 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: $(DERIVED_FILE_DIR)/view.h
         OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/view.a"'
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-    preBuildScripts:
-      - name: Compile Relay view
-        basedOnDependencyAnalysis: false
-        outputFiles:
-          - $(DERIVED_FILE_DIR)/view.h
-          - $(DERIVED_FILE_DIR)/view.a
-        script: |
-          set -eu
-          cd "$SRCROOT/../client"
-          case "$PLATFORM_NAME" in
-            iphoneos) target=ios-arm64 ;;
-            iphonesimulator) target=ios-sim-arm64 ;;
-            *) exit 1 ;;
-          esac
-          "$BLOOD" build relay.view --target "$target" --emit staticlib \
-            --emit-header "$DERIVED_FILE_DIR/view.h" -o "$DERIVED_FILE_DIR/view.a"
+    preBuildScripts: *compileView
 schemes:
+  RelayMac:
+    build:
+      targets:
+        RelayMac: all
+    archive:
+      config: Release
   Relay:
     build:
       targets:

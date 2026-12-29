@@ -30,6 +30,7 @@ function fixture(t) {
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
     async outboundService(req) {
       if (req.url === `${issuer}/.well-known/jwks.json`) return mock.jwks?.() ?? Response.json(jwks)
+      if (req.url === `${issuer}/api/accounts/oauth/revoke`) return new Response(null)
       assert.equal(req.url, `${issuer}/api/accounts/oauth/token`)
       const fields = new URLSearchParams(await req.text())
       assert.equal(fields.get('client_id'), 'issued')

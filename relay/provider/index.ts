@@ -1,6 +1,8 @@
 import type { Plugin, ProviderEvent, ProviderInput } from '../contract'
 import { toolOutput, type Args, type RequestRecord } from '../mcp/types'
 import { eventData } from '../sse'
+import { anthropicStep } from './anthropic'
+import { zenStep } from './zen'
 import type { ProviderEnv } from './credentials'
 export { RelayCredentials, credentialRequest, type ProviderEnv } from './credentials'
 
@@ -58,16 +60,18 @@ const fixtures: Provider = {
   },
 }
 
-const chatgpt: Provider = {
-  id: 'chatgpt', version: '1.0.0', access: ['chatgpt.subscription'], commands: ['model.stream'],
-  events: ['delta', 'pack.create', 'approval'], stream: streamChatGPT,
+const accounts: Provider = {
+  id: 'accounts', version: '1.0.0', access: ['chatgpt.subscription', 'zen.api', 'anthropic.api'], commands: ['model.stream'],
+  events: ['delta', 'pack.create', 'approval'], stream: streamAccount,
 }
 
 export function providerFor(env: ProviderEnv): Provider {
-  return env.RELAY_FIXTURES === '1' ? fixtures : chatgpt
+  return env.RELAY_FIXTURES === '1' ? fixtures : accounts
 }
 
 const maxCalls = 6
+// A million-turn archive can require nine four-way zooms plus search and paging.
+const maxHistoryReads = 12
 const maxItems = 100
 const packTool = {
   type: 'function', name: 'create_pack_list', description: 'Create a personalized packing list in Relay.', strict: true,
@@ -89,7 +93,7 @@ function userContent({ prompt, attachment }: ProviderInput) {
   return [...content, { type: 'input_text', text: `Attached document (${name}):\n${text}` }]
 }
 
-async function* responseStep(token: string, body: object, caller: AbortSignal) {
+async function* responseStep(token: string, body: { tools: object[] }, caller: AbortSignal) {
   const timeout = AbortSignal.timeout(120_000)
   const signal = AbortSignal.any([caller, timeout])
   try {
@@ -97,7 +101,8 @@ async function* responseStep(token: string, body: object, caller: AbortSignal) {
     const response = await fetch('https://api.openai.com/v1/responses', {
       method: 'POST', signal, redirect: 'manual',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, tools: [{ type: 'namespace', name: 'relay',
+        description: 'Relay workspace tools available in this chat.', tools: body.tools }] }),
     })
     if (response.status === 401) throw new Error('Connect ChatGPT to continue')
     if (!response.ok) throw new Error(`ChatGPT request failed (${response.status})`)
@@ -133,14 +138,23 @@ async function* responseStep(token: string, body: object, caller: AbortSignal) {
 
 // Like core/protocol.blood, replay the transcript rather than relying on server storage.
 // Keep tool aliases stable even when grants change while waiting for an approval.
-type Turn = { aliases: string[]; history: Args[]; seen: string[]; pending?: string }
+type Turn = { model?: string; aliases: string[]; history: Args[]; seen: string[]; reads?: string[]; pending?: string }
 const toolKey = (t: GrantedTool) => JSON.stringify([t.connectionId, t.name])
 
-async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: AbortSignal, invoke: Invoke): AsyncIterable<ProviderEvent> {
+async function* streamAccount(input: ProviderInput, env: ProviderEnv, signal: AbortSignal, invoke: Invoke): AsyncIterable<ProviderEvent> {
   signal.throwIfAborted()
   const granted = input.tools ?? []
-  const turn: Turn = input.continuation === undefined ? { aliases: granted.map(toolKey), history: [], seen: [] }
+  const turn: Turn = input.continuation === undefined ? { model: input.model || 'gpt-6.3-astra', aliases: granted.map(toolKey), history: [], seen: [] }
     : JSON.parse(input.continuation)
+  // A bot edit must never send a pending tool result to a different account.
+  // Legacy continuations only existed for ChatGPT.
+  const selected = turn.model ?? (input.model?.includes(':') ? '' : input.model || 'gpt-6.3-astra')
+  const match = /^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$/.exec(selected)
+  if (!match) throw new Error('Invalid provider or model')
+  const account = match[1] === 'zen' ? 'zen' : match[1] === 'anthropic' ? 'anthropic' : 'chatgpt'
+  const step = account === 'zen' ? zenStep : account === 'anthropic' ? anthropicStep : responseStep
+  const label = account === 'zen' ? 'OpenCode Zen' : account === 'anthropic' ? 'Claude' : 'ChatGPT'
+  const connect = `Connect ${label} to continue`
   if (input.continuation !== undefined) {
     if (!turn.pending || typeof input.toolResult !== 'string' || turn.seen.length > maxCalls) throw new Error('Invalid resume')
     turn.history.push({ type: 'function_call_output', call_id: turn.pending, output: input.toolResult })
@@ -149,7 +163,7 @@ async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: Ab
   const tools = new Map<string, GrantedTool>()
   turn.aliases.forEach((key, i) => {
     const tool = granted.find(t => toolKey(t) === key)
-    if (tool) tools.set(`mcp_${i}`, tool)
+    if (tool) tools.set(tool.connectionId === 'relay:history' ? tool.name : `mcp_${i}`, tool)
   })
   const instructions = [
     `You are ${input.bot}, a Relay assistant.`, input.instructions,
@@ -163,26 +177,37 @@ async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: Ab
     messages.push({ role: item.role, content: item.role === 'assistant' ? `${item.bot}: ${item.text}` : item.text })
   }
   messages.push({ role: 'user', content: userContent(input) })
-  const token = await env.CREDENTIALS?.getByName('chatgpt').accessToken()
-  if (!token) throw new Error('Connect ChatGPT to continue')
+  const credentials = env.CREDENTIALS?.getByName('chatgpt')
+  if (!credentials) throw new Error(connect)
   while (true) {
     signal.throwIfAborted()
-    const { output, text } = yield* responseStep(token, {
-      model: input.model || 'gpt-6.3-astra', stream: true, store: false, include: ['reasoning.encrypted_content'],
+    const token = account === 'chatgpt' ? await credentials.accessToken() : await credentials.apiKey(account)
+    if (!token) throw new Error(connect)
+    const body = {
+      model: match[2], stream: true, store: false, include: ['reasoning.encrypted_content'],
       instructions, input: [...messages, ...turn.history], parallel_tool_calls: false,
       tools: [packTool, ...Array.from(tools, ([name, t]) => ({ type: 'function', name, strict: false,
         description: `${t.connection} / ${t.name}: ${t.description}`, parameters: t.inputSchema }))],
-    }, signal)
+    }
+    let result
+    try {
+      result = yield* step(token, body, signal)
+    } catch (error) {
+      if (error instanceof Error && error.message === connect && account !== 'chatgpt') await credentials.rejectKey(account, token)
+      throw error
+    }
+    const { output, text } = result
     signal.throwIfAborted()
     const calls = output.filter(item => item.type === 'function_call')
     if (calls.length > 1) throw new Error('Unexpected parallel calls')
     if (!calls.length) {
-      if (!text) throw new Error('Empty ChatGPT reply')
+      if (!text) throw new Error(`Empty ${label} reply`)
       return
     }
-    const { call_id, name, arguments: raw } = calls[0]
+    const { call_id, name, arguments: raw, namespace } = calls[0]
+    if (namespace != null && namespace !== 'relay') throw new Error('Unknown tool namespace')
     if (typeof call_id !== 'string' || !call_id.trim() || typeof name !== 'string' || typeof raw !== 'string') {
-      throw new Error('Invalid ChatGPT tool call')
+      throw new Error(`Invalid ${label} tool call`)
     }
     if (turn.history.some(item => item.call_id === call_id)) throw new Error('Duplicate call ID')
     const args = JSON.parse(raw)
@@ -199,12 +224,14 @@ async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: Ab
       return
     }
     const tool = tools.get(name)
-    if (!tool) throw new Error('Invalid ChatGPT tool call')
-    if (turn.seen.length >= maxCalls) throw new Error('Tool call limit reached')
+    if (!tool) throw new Error(`Invalid ${label} tool call`)
+    const history = tool.connectionId === 'relay:history'
+    const seen = history ? (turn.reads ??= []) : turn.seen
+    if (seen.length >= (history ? maxHistoryReads : maxCalls)) throw new Error('Tool call limit reached')
     const key = JSON.stringify([toolKey(tool), args], (_, v) => v && typeof v === 'object' && !Array.isArray(v)
       ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)
-    if (turn.seen.includes(key)) throw new Error('Duplicate tool call')
-    turn.seen.push(key)
+    if (seen.includes(key)) throw new Error('Duplicate tool call')
+    seen.push(key)
     turn.history.push(...output)
     const request = await invoke(tool, args)
     if (request.status === 'pending') {

@@ -51,7 +51,11 @@ struct SavedDrafts: Codable {
   var text: [String: String] = [:]
   var attachments: [String: [String: String]] = [:]
   var outbox: [Outgoing] = []
-  private static let file = URL.applicationSupportDirectory.appending(path: "drafts.json")
+  #if os(macOS)
+    private static let file = URL.applicationSupportDirectory.appending(path: "com.dmvinson.relay/drafts.json")
+  #else
+    private static let file = URL.applicationSupportDirectory.appending(path: "drafts.json")
+  #endif
 
   static func load() -> SavedDrafts {
     guard let data = try? Data(contentsOf: file) else { return SavedDrafts() }
@@ -132,7 +136,9 @@ struct SavedDrafts: Codable {
 }
 
 struct WorkspaceSetup: View {
-  @EnvironmentObject private var notifications: RelayAppDelegate
+  #if os(iOS)
+    @EnvironmentObject private var notifications: RelayAppDelegate
+  #endif
   @State private var signingIn = false
   @State private var restoring = true
   @State private var browserHost = ""
@@ -154,13 +160,18 @@ struct WorkspaceSetup: View {
         @Bindable var access = model.access
         Root(model: model) {
           Task {
-            await notifications.signOut(model: model)
+            #if os(iOS)
+              await notifications.signOut(model: model)
+            #endif
             SavedDrafts.save(SavedDrafts())
             model.access.disconnect()
             self.model = nil
             error = ""
           }
-        }.task { await notifications.restore(model: model) }
+        }
+        #if os(iOS)
+          .task { await notifications.restore(model: model) }
+        #endif
         .sheet(isPresented: $access.connecting) {
           ChatGPTLogin(model: model)
         }
@@ -213,13 +224,26 @@ struct WorkspaceSetup: View {
   }
 }
 
-private struct AccessBrowser: UIViewRepresentable {
+#if os(macOS)
+  private typealias BrowserView = NSViewRepresentable
+#else
+  private typealias BrowserView = UIViewRepresentable
+#endif
+
+private struct AccessBrowser: BrowserView {
   let origin: URL
   @Binding var host: String
   let finish: (Result<HTTPCookie, Error>) -> Void
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
-  func makeUIView(context: Context) -> WKWebView {
+  #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { browser(context) }
+    func updateNSView(_ web: WKWebView, context: Context) {}
+  #else
+    func makeUIView(context: Context) -> WKWebView { browser(context) }
+    func updateUIView(_ web: WKWebView, context: Context) {}
+  #endif
+  private func browser(_ context: Context) -> WKWebView {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     let web = WKWebView(frame: .zero, configuration: config)
@@ -227,7 +251,6 @@ private struct AccessBrowser: UIViewRepresentable {
     web.load(URLRequest(url: origin))
     return web
   }
-  func updateUIView(_ web: WKWebView, context: Context) {}
 
   @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
     let browser: AccessBrowser
