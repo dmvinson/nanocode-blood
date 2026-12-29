@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Relay · Workspace</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: auto;
+      background: #f7f7f3;
+      color: #212820;
+      font: 15px/1.5 system-ui;
+      max-width: 1050px;
+      padding: 0 5vw 60px;
+    }
+    header,
+    nav,
+    footer,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    header {
+      padding: 24px 0;
+      border-bottom: 1px solid #dadcd4;
+      font-size: 20px;
+      letter-spacing: -0.6px;
+    }
+    small {
+      color: #61695e;
+      font: 13px/1.5 system-ui;
+      letter-spacing: 0;
+    }
+    header small {
+      margin-left: auto;
+    }
+    b.logo {
+      background: #233e31;
+      color: #c9f688;
+      padding: 0 8px;
+      border-radius: 9px;
+      font-size: 24px;
+    }
+    h1 {
+      font: normal clamp(36px, 6vw, 54px) Georgia;
+      letter-spacing: -2px;
+      margin: 42px 0 22px;
+    }
+    h2 {
+      font-size: 17px;
+      margin: 38px 0 16px;
+    }
+    button,
+    input,
+    textarea,
+    select {
+      font: inherit;
+      color: inherit;
+      border: 1px solid #d8dcd3;
+      border-radius: 10px;
+      background: white;
+      padding: 9px 14px;
+      max-width: 100%;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:hover {
+      background: #ebeee6;
+    }
+    button[aria-pressed="true"],
+    .primary {
+      background: #233e31;
+      color: white;
+      border-color: #233e31;
+    }
+    .primary:hover {
+      background: #385944;
+    }
+    nav {
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    nav button {
+      border-radius: 24px;
+      font-weight: 550;
+    }
+    nav button:last-child {
+      border-style: dashed;
+    }
+    form,
+    article,
+    dialog {
+      background: white;
+      border: 1px solid #dbdfd5;
+      padding: 20px;
+      border-radius: 18px;
+      margin: 14px 0;
+      box-shadow: 0 3px 7px #2f331705;
+    }
+    textarea {
+      display: block;
+      width: 100%;
+      resize: vertical;
+      min-height: 105px;
+      font-size: 17px;
+      border: 0;
+      padding: 12px 0;
+      margin: 6px 0;
+    }
+    footer {
+      justify-content: space-between;
+      flex-wrap: wrap;
+    }
+    footer button:not(.primary) {
+      border: 0;
+      color: #586751;
+      padding-left: 0;
+    }
+    .empty {
+      color: #696d65;
+      border: 1px dashed #c9cec3;
+      text-align: center;
+      padding: 38px 16px;
+      border-radius: 16px;
+    }
+    p {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    article p {
+      font-size: 17px;
+    }
+    article small {
+      display: block;
+      overflow-wrap: anywhere;
+    }
+    article details {
+      margin: 10px 0;
+      color: #61695e;
+    }
+    summary {
+      cursor: pointer;
+    }
+    .row {
+      flex-wrap: wrap;
+    }
+    strong {
+      overflow-wrap: anywhere;
+    }
+    .badge {
+      background: #e7f3da;
+      color: #38552e;
+      border-radius: 15px;
+      padding: 3px 10px;
+      font-size: 12px;
+    }
+    dialog {
+      margin: auto;
+      width: min(420px, 94vw);
+      color: inherit;
+    }
+    dialog form {
+      padding: 0;
+      border: 0;
+      box-shadow: none;
+    }
+    dialog h2 {
+      margin-top: 0;
+    }
+    dialog::backdrop {
+      background: #15261655;
+    }
+    #error {
+      color: #9c3223;
+    }
+    #source {
+      background: #eff4e9;
+      padding: 7px 12px;
+      border: 0;
+    }
+    #source:empty {
+      display: none;
+    }
+    button:disabled {
+      opacity: 0.6;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+  <header>
+    <b class="logo">↗</b><strong>Relay</strong><small id="mode"></small>
+  </header>
+  <main>
+    <h1>Give a bot a task.</h1>
+    <nav aria-label="Bots"></nav>
+    <form id="send">
+      <button type="button" id="source"></button>
+      <small id="role"></small>
+      <textarea
+        aria-label="Task"
+        maxlength="12000"
+        placeholder="One item per line…"
+      ></textarea>
+      <footer>
+        <button type="button" id="sample">Try an example</button
+        ><button class="primary" id="submit">Send ↗</button>
+      </footer>
+    </form>
+    <p id="error" role="alert"></p>
+    <h2>Workspace activity</h2>
+    <section aria-live="polite"></section>
+  </main>
+  <dialog>
+    <h2>New bot</h2>
+    <p id="setup">
+      To add an AI bot, set WORKSPACE_MODEL on the server and restart it. List
+      and Count run locally without a model.
+    </p>
+    <form id="create">
+      <input
+        required
+        maxlength="32"
+        placeholder="Bot name"
+        aria-label="Bot name"
+      /><textarea
+        required
+        placeholder="What is this bot’s job?"
+        aria-label="Bot role"
+      ></textarea
+      ><button class="primary">Create bot</button>
+    </form>
+    <button id="close">Close</button>
+  </dialog>
+  <script type="module">
+    const $ = (selector) => document.querySelector(selector);
+    const el = (tag, text) =>
+      Object.assign(document.createElement(tag), { textContent: text });
+    const input = $("#send textarea");
+    let selected = "List",
+      source = "",
+      state,
+      pending = false;
+    function select(name) {
+      selected = name;
+      for (const button of $("nav").children)
+        button.setAttribute("aria-pressed", button.textContent === name);
+      $("#role").textContent = state.bots.find((b) => b.name === name).role;
+      input.placeholder = source
+        ? "Optional instructions…"
+        : ["List", "Count"].includes(name)
+          ? "One item per line…"
+          : "Describe the task…";
+      $("#submit").textContent = `Send to ${name} ↗`;
+    }
+    function render(data) {
+      if (JSON.stringify(state) === JSON.stringify(data)) return;
+      state = data;
+      $("#mode").textContent = data.model || "Local tools · No model";
+      $("#setup").hidden = !!data.model;
+      $("#create").hidden = !data.model;
+      $("nav").replaceChildren();
+      for (const bot of data.bots) {
+        const button = el("button", bot.name);
+        button.onclick = () => select(bot.name);
+        $("nav").append(button);
+      }
+      const add = el("button", "＋ New bot");
+      add.onclick = () => $("dialog").showModal();
+      $("nav").append(add);
+      select(selected);
+      const feed = $("section");
+      feed.replaceChildren();
+      if (!data.tasks.length)
+        feed.append(
+          Object.assign(
+            el(
+              "div",
+              "Send your first task to see results and hand them to another bot.",
+            ),
+            { className: "empty" },
+          ),
+        );
+      for (const task of [...data.tasks].reverse()) {
+        const card = el("article", ""),
+          row = el("div", "");
+        row.className = "row";
+        const from = data.tasks.find((t) => t.id === task.needs[0]);
+        row.append(
+          el("strong", from ? `${from.owner} → ${task.owner}` : task.owner),
+          Object.assign(el("span", task.status), { className: "badge" }),
+        );
+        const details = el("details", "");
+        details.append(el("summary", "Task input"), el("p", task.title));
+        card.append(
+          row,
+          details,
+          el("p", task.output || task.error || "Working…"),
+        );
+        if (task.status === "Completed") {
+          const handoff = el("button", "Hand off →");
+          handoff.onclick = () => {
+            source = task.id;
+            $("#source").textContent = `Result from ${task.owner} ×`;
+            select(data.bots.find((b) => b.name !== task.owner).name);
+            input.focus();
+            $("#send").scrollIntoView({ block: "center" });
+          };
+          card.append(handoff);
+        }
+        feed.append(card);
+      }
+    }
+    $("#source").onclick = () => {
+      source = "";
+      $("#source").textContent = "";
+      select(selected);
+    };
+    $("#close").onclick = () => $("dialog").close();
+    $("#sample").onclick = () => {
+      input.value = "Book the campsite\nPack the stove\nDownload the trail map";
+      input.focus();
+    };
+    async function request(path, body) {
+      if (pending && !body) return;
+      if (body) {
+        pending = true;
+        $("#submit").disabled = $("#create button").disabled = true;
+      }
+      try {
+        const res = await fetch(
+          path,
+          body && {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        );
+        const data = await res.json();
+        if (!body && pending) return;
+        if (data.error) throw Error(data.error);
+        if (body) $("#error").textContent = "";
+        render(data);
+        if (path === "/tasks") {
+          input.value = "";
+          $("#source").click();
+        }
+        if (path === "/bots") {
+          select(body.name);
+          $("#create").reset();
+          $("dialog").close();
+        }
+      } catch (e) {
+        $("dialog").close();
+        $("#error").textContent = e.message;
+      } finally {
+        if (body)
+          pending =
+            $("#submit").disabled =
+            $("#create button").disabled =
+              false;
+      }
+    }
+    $("#send").onsubmit = (e) => {
+      e.preventDefault();
+      request("/tasks", { name: selected, title: input.value, source });
+    };
+    $("#create").onsubmit = (e) => {
+      e.preventDefault();
+      request("/bots", {
+        name: $("input").value.trim(),
+        role: $("#create textarea").value.trim(),
+      });
+    };
+    await request("/state");
+    setInterval(() => {
+      if (!document.hidden) request("/state");
+    }, 2500);
+  </script>
+</html>

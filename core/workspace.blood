@@ -1,0 +1,52 @@
+namespace nanocode
+
+// A handoff leaves the source intact. Only its completed result goes to the next bot.
+pub fn Board.assign(mut b: Board, cmd: BoardCommand) -> BoardReply {
+    if cmd.owner.trim().is_empty() || cmd.id.is_empty() { return board_err("Missing bot or task ID") }
+    let input = cmd.title.trim().clone()
+    if cmd.needs.len() > 1 { return board_err("Choose one result") }
+    if cmd.needs.len() == 1 {
+        let .Some(i) = find_task_idx(b.tasks.view_of(), cmd.needs[0]) else { return board_err("Unknown result") }
+        if b.tasks[i].status != TaskStatus.Completed { return board_err("Result is not ready") }
+        if !input.is_empty() { input.push("\n\n") }
+        input.push(b.tasks[i].output)
+    }
+    if input.is_empty() { return board_err("Enter a task") }
+    let posted = b.post(cmd.id, input, cmd.id, cmd.needs.view_of(), 1)
+    if !posted.ok { return move posted }
+    let claimed = b.claim(cmd.owner, cmd.id, 120_000, cmd.now_ms)
+    let .Some(task) = claimed.task else { return move claimed }
+    if cmd.owner != "List" && cmd.owner != "Count" { return move claimed }
+    let lines = input.lines()
+    let result: str = ""
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        count += 1
+        if count > 1 { result.push("\n") }
+        result.push("☐ $line")
+    }
+    if cmd.owner == "Count" {
+        result = if count == 1 { "1 non-empty line" } else { "$count non-empty lines" }
+    }
+    b.complete(cmd.id, cmd.owner, task.lease_epoch, result)
+}
+
+test "handoff uses the saved output and keeps the source task" {
+    let board = Board.new()
+    let cmd = BoardCommand.make("assign")
+    cmd.id = "a"
+    cmd.owner = "List"
+    cmd.title = "Book tickets\n\nPack lunch"
+    assert board.apply(cmd).ok
+    cmd.id = "b"
+    cmd.owner = "Count"
+    cmd.title = ""
+    cmd.needs.push("a")
+    assert board.apply(cmd).ok
+    assert board.tasks[1].title == "☐ Book tickets\n☐ Pack lunch"
+    assert board.tasks[1].output == "2 non-empty lines"
+    assert board.tasks[0].output == board.tasks[1].title
+    assert !board.apply(cmd).ok
+}

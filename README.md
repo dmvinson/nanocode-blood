@@ -1,4 +1,24 @@
-# nanocode-blood
+# Relay on nanocode-blood
+
+Start with [Relay](relay/README.md), the Blood client and Cloudflare runtime. Messages and Apps share one private workspace. The local fixture mode needs no model subscription.
+
+## Earlier Node prototype
+
+This separate prototype has no access controls. Blood owns task assignment, handoffs, local tools and the model engine. A Node 24+ host serves the page, calls the model and saves the board and each bot’s conversation in `workspace.db`.
+
+With Blood 0.0.26, Clang 16+ and LLD installed, run from the repository root:
+
+```sh
+mkdir -p dist
+blood build nanocode.abi --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/nanocode.wasm
+node hosts/workspace/server.mjs
+```
+
+Open `http://localhost:3000`. Try an example with List, then hand the result to Count. Both are deterministic tools. To create AI bots, set `WORKSPACE_MODEL`, `WORKSPACE_API_KEY` and optionally `WORKSPACE_BASE_URL` (OpenAI-compatible Chat Completions base, default `https://api.openai.com/v1`) before starting the server. Each custom bot keeps its own conversation. A handoff copies the chosen result into the receiving bot’s conversation. Bots have no shell or browser access.
+
+Use one server per `WORKSPACE_DB` file. Keep it private: all connected browsers can read all results and submit tasks, and the database contains plaintext conversations. There are no user accounts or permissions. A restart marks interrupted tasks failed rather than replaying them.
+
+## Upstream nanocode-blood
 
 A nano, durable agent runtime written in [Blood](https://github.com/anomalyco/blood) (~9.6k LOC across core, WASM/C ABIs, and native CLI; `caps: []`, `0 unsafe` in core).
 

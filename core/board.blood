@@ -257,7 +257,8 @@ pub fn Board.cancel(mut b: Board, id: str, reason: str) -> BoardReply {
 pub fn Board.list(b: Board) -> Vec<BoardTask> { b.tasks.clone() }
 
 pub fn Board.apply(mut b: Board, cmd: BoardCommand) -> BoardReply {
-    if cmd.kind == "post" { b.post(cmd.id, cmd.title, cmd.label, cmd.needs.view_of(), cmd.max_retries) }
+    if cmd.kind == "assign" { b.assign(cmd) }
+    else if cmd.kind == "post" { b.post(cmd.id, cmd.title, cmd.label, cmd.needs.view_of(), cmd.max_retries) }
     else if cmd.kind == "claim" { b.claim(cmd.owner, cmd.label, cmd.lease_ms, cmd.now_ms) }
     else if cmd.kind == "heartbeat" { b.heartbeat(cmd.id, cmd.owner, cmd.lease_epoch, cmd.lease_ms, cmd.now_ms) }
     else if cmd.kind == "complete" { b.complete(cmd.id, cmd.owner, cmd.lease_epoch, cmd.text) }
