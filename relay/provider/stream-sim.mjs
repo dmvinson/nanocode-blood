@@ -1,4 +1,4 @@
-// From relay/: bun run build:kernel && sh provider/scenarios/build.sh && node provider/stream-sim.mjs [seed] [index]
+// From relay/: bun run build:worker && sh provider/scenarios/build.sh && node provider/stream-sim.mjs [seed] [index]
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { workerModules } from './worker-modules.mjs'
@@ -14,20 +14,28 @@ assert.equal(count, 60)
 for (let s = 0; s < 240; s++) assert.equal(plan.scenario_check(s), 1)
 const modules = await workerModules({
   stdin: { resolveDir: import.meta.dirname, contents: `
-    import { providerFor, credentialRequest, RelayCredentials as Credentials } from './index.ts'
+    import router, { RelayCredentials as Credentials } from '../runtime/dist/worker.mjs'
+    import { invoke } from '../runtime/dist/bridge.mjs'
     import { installStreamSplits } from './upstream.mjs'
     installStreamSplits(${seed})
     export class RelayCredentials extends Credentials { async accessToken() { return 'fake-chatgpt' } }
-    export default { async fetch(request, env) {
-      if (new URL(request.url).pathname.startsWith('/api/')) return credentialRequest(request, env)
+    export default { async fetch(request, bindings, ctx) {
+      if (new URL(request.url).pathname.startsWith('/api/')) return router.fetch(request, bindings, ctx)
       const actions = [], events = []
       const input = await request.json()
-      async function invoke(tool, args) {
-        actions.push([tool.name, args])
-        return tool.readOnly ? { id: 'history', status: 'completed', result: 'retrieved-data' } : { id: 'post', status: 'pending' }
-      }
+      const WORKSPACES = { getByName: () => ({
+        async recall(assignment, name, args) {
+          actions.push([name, args])
+          return { id: 'history', status: 'completed', result: 'retrieved-data' }
+        },
+        async invoke(assignment, step, connection, name, args) {
+          actions.push([name, args])
+          return { id: 'post', status: 'pending' }
+        },
+      }) }
+      const env = { ...bindings, WORKSPACES }
       try {
-        for await (const event of providerFor(env).stream(input, env, request.signal, invoke)) events.push(event)
+        await invoke({ env, ctx, local: {} }, 'relay_stream', [input, request.signal, events])
         return Response.json({ events, actions })
       } catch (e) { return Response.json({ error: e.message, events, actions }) }
     } }
@@ -37,6 +45,7 @@ const modules = await workerModules({
 let provider, fault, split, calls, failure, reads
 const mf = new Miniflare(convertV4MiniflareOptions({
   modules, compatibilityDate: '2026-12-01',
+  bindings: { LOCAL_TOKEN: 'stream-sim' },
   durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
   async outboundService(req) {
     try {
@@ -67,7 +76,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   },
 }))
 const send = async (path, data) => {
-  const res = await mf.dispatchFetch('https://relay.test/' + path, data && { method: 'POST', body: JSON.stringify(data) })
+  const res = await mf.dispatchFetch('http://localhost/' + path, {
+    headers: { authorization: 'Bearer stream-sim', 'content-type': 'application/json' },
+    method: data ? 'POST' : 'GET', body: JSON.stringify(data),
+  })
   if (failure) throw failure
   assert.equal(res.status, 200)
   return res.json()

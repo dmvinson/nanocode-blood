@@ -1,0 +1,159 @@
+namespace relay.kernel
+
+priv fn hist_readable(message: i32, grants: i32, task: i32) -> bool needs { Host } {
+    let ids = get(message, "memoryIds")
+    for i in 0..Host.length(ids) {
+        let id = text(Host.at(ids, i))
+        if !hist_has(grants, id) || (task != 0 && !hist_has(get(task, "memoryIds"), id)) { return false }
+    }
+    true
+}
+
+// Only roots before the prompt qualify. Later replies still belong to those roots.
+priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i32) -> i32 needs { Host } {
+    let turns = arr()
+    if !yes(get(context, "member")) { return turns }
+    let roots = obj()
+    let messages = get(state, "messages")
+    let grants = get(context, "grants")
+    for i in 0..Host.length(messages) {
+        let m = Host.at(messages, i)
+        if field(m, "threadId") != threadId || !hist_readable(m, grants, task) { continue }
+        let parent = field(m, "replyTo")
+        if !parent.is_empty() {
+            let turn = get(roots, parent)
+            if turn != 0 { Host.push(turn, m) }
+        } else if i < origin {
+            let turn = arr()
+            Host.push(turn, m)
+            Host.push(turns, turn)
+            put(roots, field(m, "id"), turn)
+        }
+    }
+    turns
+}
+
+priv fn hist_stamp(message: i32) -> i32 needs { Host } {
+    let at = get(message, "createdAt")
+    if at == 0 { return 1 }
+    sync("iso", at)
+}
+
+priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
+    let input = Vec.new<u8>()
+    for i in start..end {
+        if i > start { input.push(0) }
+        let turn = Host.at(turns, i)
+        let parts = arr()
+        for j in 0..Host.length(turn) {
+            if j > 0 { Host.push(parts, js(" ")) }
+            let m = Host.at(turn, j)
+            Host.push(parts, get(m, "author"))
+            Host.push(parts, js(": "))
+            Host.push(parts, get(m, "text"))
+        }
+        // Compact reads at most 512 bytes at either edge. Drop the middle
+        // before copying into Wasm and keep any split surrogate out of view.
+        let line = sync("join", parts, js(""))
+        let value = if Host.length(line) > 1024 {
+            let left = text(sync("slice", line, int(0), int(512)))
+            let right = text(sync("slice", line, int(-512)))
+            "${left}${right}"
+        } else { text(line) }
+        for k in 0..value.len() {
+            let b = value.byte(k)
+            input.push(if b < 32 { 32 } else { b })
+        }
+    }
+    let out = Vec.filled<u8>(512, 0)
+    let size = compact(input, mut out)
+    let excerpt = std.text.from_utf8_slice(out[..size.to_u64()]) ?? ""
+    let first = Host.at(Host.at(turns, start), 0)
+    let last = Host.at(Host.at(turns, end - 1), 0)
+    let dates = if get(first, "createdAt") <= 1 || get(last, "createdAt") <= 1 { "" } else {
+        " ${text(hist_stamp(first))} to ${text(hist_stamp(last))}"
+    }
+    "[${end - start} turns${dates}; history_zoom id=${field(first, "id")}:${field(last, "id")}]\n${excerpt}"
+}
+
+priv fn hist_cost(value: i32) -> i32 needs { Host } { num(sync("utf8Length", sync("stringify", value))) }
+
+priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32 needs { Host } {
+    let turns = hist_turns(state, context, threadId, origin, 0)
+    let names = obj()
+    let bots = get(state, "bots")
+    for i in 0..Host.length(bots) {
+        let bot = Host.at(bots, i)
+        put(names, field(bot, "id"), get(bot, "name"))
+    }
+    // UTF-16 length is a lower bound on serialized UTF-8 bytes. Limit the
+    // candidate window before materializing agent events for long transcripts.
+    let budget: i32 = 48000
+    let tail = Vec.new<(i32, i32)>()
+    let bytes: i32 = 0
+    let units: i32 = 0
+    let end = Host.length(turns)
+    while end > 0 && units < budget {
+        let turn = Host.at(turns, end - 1)
+        let rows = arr()
+        for j in 0..Host.length(turn) {
+            let m = Host.at(turn, j)
+            let row = obj()
+            let author = field(m, "author")
+            if author == "user" { setstr(row, "role", "user") } else {
+                setstr(row, "role", "assistant")
+                let name = get(names, author)
+                put(row, "bot", if name > 1 { name } else { get(m, "author") })
+            }
+            put(row, "text", get(m, "text"))
+            Host.push(rows, row)
+        }
+        let wire = sync("stringify", rows)
+        // Tardigrade always retains its newest turn. Relay must summarize
+        // even that turn if it alone would exceed the hard byte ceiling.
+        let cost = num(sync("utf8Length", wire))
+        if cost > budget { break }
+        bytes += cost
+        units += Host.length(wire)
+        tail.push((rows, wire))
+        end -= 1
+    }
+    // The selector assumes compaction is needed and always drops at least
+    // one turn when a later boundary exists.
+    if bytes > budget {
+        // Price each prompt and its authorized replies as one message. Never
+        // persist this projection: revoked grants must also leave the budget.
+        let records = Vec.new<tardigrade.EventRecord>()
+        for index in 0..tail.len() {
+            let wire = tail[tail.len() - index - 1].1
+            let event = tardigrade.agent.Event.MessageReceived { text: text(wire) }
+            records.push(tardigrade.EventRecord {
+                port: "messages", name: "MessageReceived", payload: std.json.encode(event), settles: .None,
+            })
+        }
+        let split = tardigrade.agent.select_compaction_boundary(records.view_of(), 0, budget.to_u64())
+        end += split.up_to.to_i32()
+    }
+    let history = arr()
+    let start: i32 = 0
+    let slots: i32 = 8
+    while start < end {
+        let width = span(end - start, slots)
+        if width <= 0 { return hist_error("Cannot cover history") }
+        let stop = if width < end - start { start + width } else { end }
+        let row = obj()
+        setstr(row, "role", "assistant")
+        setstr(row, "bot", "Relay history")
+        setstr(row, "text", hist_summary(turns, start, stop))
+        Host.push(history, row)
+        start = stop
+        slots -= 1
+    }
+    let i = Host.length(turns) - end
+    while i > 0 {
+        i -= 1
+        let rows = tail[i.to_u64()].0
+        for j in 0..Host.length(rows) { Host.push(history, Host.at(rows, j)) }
+    }
+    history
+}

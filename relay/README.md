@@ -1,14 +1,14 @@
 # Relay
 
-Messages and Apps use the same owner-only Cloudflare workspace. The browser and Apple hosts render a shared Blood client. Blood also compiles to WebAssembly for task transitions and app rules. The Worker handles authentication, storage, alarms, and provider I/O.
+Messages and Apps use the same owner-only Cloudflare workspace. The browser and Apple hosts render a shared Blood client. The Worker runs Relay’s Blood kernel and plugins as WebAssembly.
 
-## Chat command boundary
+## Tardigrade and the Worker boundary
 
-`Workspace.fetch` reads the matching receipt, run, assignment and thread in one synchronous storage turn. It sends `relay_command` just the relevant IDs, membership, lock, text measurements and payload comparisons. Message text, attachment bytes, credentials and provider checkpoints stay outside this call. The Worker still loads the whole transcript for the owner view.
+`runtime/tardigrade.sh` downloads and verifies a pinned [Tardigrade](https://github.com/clavia-labs/tardigrade/tree/7f6f01e859aaa757f549ba08a4f460b9be7d36d8/blood) archive on first build (curl, shasum and tar required). The Blood workspace imports its atoms, core, agent, libraries and model packages directly. The upstream TypeScript adapter is not bundled.
 
-`runtime/kernel/command.blood` chooses one outcome for send, retry, cancel and reassign. Rejection returns an HTTP error without a write. Replay can request a wakeup without replacing an attempt. A commit supplies a run patch, assignment, optional receipt and instructions to discard a checkpoint, wake the queue or stop the previous attempt. The Worker applies the writes before yielding. A successful plan does not guarantee that Cloudflare accepted the alarm.
+`runtime/kernel/command.blood` decides whether to reject, replay or commit a chat command. `ws_actor.blood` initializes a Tardigrade graph from existing runs or restores its checkpoint and replays the last commit. The graph tracks revision, run status and pending dispatches. Message contents and credentials stay outside the graph. `provider_graph.blood` records generation separately from publication so a restart can publish saved output without repeating generation.
 
-`runtime/blood.ts` handles the buffer exchange for these commands, plugin dispatch and history compaction. Each call gets its own scratch memory. `runtime/policy.ts` shares one instance for scalar calls that do not allocate.
+`runtime/kernel/host.blood` declares the host interface. The Bun build generator `runtime/bindings.mjs` maps it to platform APIs, validates Wasm imports and emits the JavaScript bridge and Worker entrypoints in `runtime/dist/`. Asynchronous calls use WebAssembly JSPI. Edit the Blood handlers for application behavior and the generator for new platform bindings. The simulator supplies controlled I/O through the same bridge.
 
 ## Try the local build
 
@@ -30,7 +30,7 @@ Run `bun run demo` and open the printed loopback URL. The demo uses a disposable
 
 ## Update Apps without rebuilding the phone app
 
-Change `launcher.tiles` in `plugins/index.ts` and deploy the Worker. On the first workspace read after a change, Relay advances the existing sync revision. Open clients pick it up through the same socket or poll as a message. Redeploying an identical layout does nothing. Restoring an earlier layout advances the revision again, without reverting workspace data.
+Change the tiles in `launcher` in `runtime/kernel/hist_plugins.blood`, rebuild and deploy the Worker. On the first workspace read after a change, Relay advances the existing sync revision. Open clients pick it up through the same socket or poll as a message. Redeploying an identical layout does nothing. Restoring an earlier layout advances the revision again, without reverting workspace data.
 
 Version 1 accepts a new order and short titles for Connections, Saved facts and Approvals, each exactly once. The disposable fixture workspace uses a separate trip layout. The shared Blood view supplies the controls, commands and live values. An unsupported or malformed layout falls back to the built-in tiles. Older builds ignore the extra field. Adding a native component or a new destination still requires an app build.
 
@@ -69,7 +69,7 @@ bun run campaign --replay '{"seed":5,"faults":[105]}'
 
 The second command revokes and restores a tool grant during the MCP handshake. The approval must remain invalidated and no write may leave Relay. Each campaign runs every input twice, comparing client revisions, alarms, model and tool calls, diagnostics, messages and rendered rows. On failure it prints a seed and fault bytes, never the trace. Keep the code revision with that input. The reducer deletes groups and then individual faults while preserving the failure signature. A stable result is minimal under single deletions, not necessarily the shortest possible input. An explicit replay uses the supplied bytes unchanged.
 
-`runtime/schedules/transcript.blood` draws up to 16 bytes from `std.Tape`. The low four bits identify the site, the high four select a variant where applicable. Missing sites take the normal path. An empty array runs without optional faults. The seed modulo three selects ChatGPT, Zen or Claude respectively.
+`runtime/schedules/transcript.blood` draws up to 16 bytes from `std.Tape`. The low four bits identify the site, the high four select a variant where applicable. The seed modulo three selects ChatGPT, Zen or Claude respectively. A separate tape per phase schedules reads, delayed deliveries, client restarts, resends, actor evictions and alarms. Removing fault bytes preserves those choices, even when a retry phase disappears. An empty array still runs the seeded interleaving.
 
 | Sites | Faults in order |
 | --- | --- |
@@ -80,7 +80,7 @@ The second command revokes and restores a tool grant during the MCP handshake. T
 
 The campaign drives the Worker router, Workspace, Run, shared Blood sync and view, provider adapters, HTTP MCP and notification code. Three simulated clients keep independent snapshots and outboxes. The host controls clocks, IDs, alarms, copying storage, sockets, deadlines and outbound responses. It drains background work at checkpoints. External HTTP peers are synthetic. ChatGPT token acquisition and Cloudflare Access use substitutes here; `bun run simulate:providers` exercises signed sessions separately in local workerd. Production ChatGPT credentials still disappear on eviction. Signature bytes are outside replay equality.
 
-The campaign samples one chat and approval journey with selected interleavings. It does not explore arbitrary instruction order, torn writes, live services, OS storage, browser layout or SwiftUI scheduling. Run the [client checks](client/README.md) and real boundary checks separately. `bun run check` includes the first 1,000 seeds. The nightly workflow adds a rotating block of 10,000.
+The campaign samples one chat and approval journey. At scheduled steps it inspects durable rows independently of Tardigrade, checks intermediate transcript order and rejects stale reads that replace newer snapshots. It drains remaining alarms before checking convergence. It does not explore arbitrary instruction order, torn writes, live services, OS storage, browser layout or SwiftUI scheduling. Run the [client checks](client/README.md) and real boundary checks separately. `bun run check` includes the first 1,000 seeds. The nightly workflow adds ten rotating shards of 1,000.
 
 ## What the checks cover
 

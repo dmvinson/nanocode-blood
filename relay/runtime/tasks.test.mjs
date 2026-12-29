@@ -4,20 +4,53 @@ import { test } from 'node:test'
 import { load, syncDecision } from '../client/web/view.mjs'
 import { Workspace, Run, context } from './simulation.mjs'
 
-const { contextFor, searchFor, summaryFor } = await import('../plugins/index.ts')
+function stream(...parts) {
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      const part = parts.shift()
+      const value = typeof part === 'function' ? await part() : part
+      const frame = typeof value === 'string' ? { type: 'response.output_text.delta', delta: value }
+        : { type: 'response.completed', response: { output: value ? [value] : [] } }
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`))
+      if (frame.type === 'response.completed') controller.close()
+    },
+  }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } })
+}
 
-function setup(stream, fixtures = '1', host = context()) {
+function call(body, name, args) {
+  const tool = body.tools[0].tools.find(t => t.description.includes(` / ${name}:`))
+  return stream({ type: 'function_call', name: tool.name, call_id: name + body.input.length, arguments: JSON.stringify(args) })
+}
+
+function provider(t, respond) {
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    return respond(JSON.parse(init.body))
+  })
+}
+
+function setup({ fixtures = '1', host = context(), pack } = {}) {
   const attempts = new Map()
-  const env = { RELAY_FIXTURES: fixtures, provider: { events: ['delta', 'pack.create', 'approval'], stream },
+  // Keep the sample workspace and MCP server, but run the live account adapter.
+  const env = { CREDENTIALS: { getByName: () => ({ accessToken: () => 'simulation' }) },
     WORKSPACES: { getByName: () => workspace }, RUNS: { getByName(id) {
       if (!attempts.has(id)) attempts.set(id, new Run(context(), env))
       return attempts.get(id)
     } } }
-  let workspace = new Workspace(host, env)
+  let workspace
   function restart() {
-    workspace = new Workspace(workspace.ctx, env)
+    workspace = new Workspace(host, { ...env, RELAY_FIXTURES: fixtures })
+    // Custom pack items are a fixture-only publication, not a Responses frame.
+    if (pack) {
+      const finish = workspace.finish.bind(workspace)
+      workspace.finish = (a, output, recovered) => {
+        if (!output.failed && !output.approval) output = { ...output, pack: true, items: pack() }
+        return finish(a, output, recovered)
+      }
+    }
     for (const [id, run] of attempts) attempts.set(id, new Run(run.ctx, env))
   }
+  restart()
   const request = async (body, path = 'command', status = 200) => {
     const response = await workspace.fetch(new Request(`https://relay.test/api/${path}`, body && { method: 'POST', body: JSON.stringify(body) }))
     assert.equal(response.status, status)
@@ -28,38 +61,32 @@ function setup(stream, fixtures = '1', host = context()) {
 
 test('a launcher deployment wakes an idle client once and rollback preserves workspace data', async t => {
   t.mock.method(crypto, 'randomUUID', () => '00000000-0000-4000-8000-000000000001')
-  const { demoLauncher: launcher } = await import('../plugins/index.ts')
-  const original = launcher.tiles
   const client = setup()
   const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
   const tiles = (state, page = 'apps') => view({ state, page, thread: 'scout' }).rows.filter(r => r.kind === 'tile')
   const before = await client.request({ type: 'pack.add', label: 'Gloves' })
   const poll = revision => client.workspace.fetch(new Request(`https://relay.test/api/state?since=${revision}`))
-  try {
-    const defaults = tiles({ ...before, launcher: undefined })
-    const order = original.map(t => t.target).reverse()
-    launcher.tiles = order.map(target => ({ target, title: `Updated ${target}` }))
-    client.restart()
-    const next = await (await poll(before.revision)).json()
-    assert.equal(next.revision, before.revision + 1)
-    assert.deepEqual(tiles(next).map(r => r.target), order)
-    assert.equal(tiles(next).find(r => r.target === 'pack').detail, '0/1 packed')
-    assert.equal(view({ state: next, page: 'pack', thread: 'scout' }).title, 'Updated pack')
-    assert.deepEqual(tiles(next, 'trip').map(r => r.target), order.filter(id => id !== 'trip'))
-    client.restart()
-    assert.equal((await poll(next.revision)).status, 204)
-    for (const invalid of [{ version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
-      ...[order[0], 'settings'].map(target => ({ version: 1, tiles: launcher.tiles.with(1, { target, title: 'Other' }) }))]) {
-      assert.deepEqual(tiles({ ...next, launcher: invalid }), defaults)
-    }
-  } finally {
-    launcher.tiles = original
+  const defaults = tiles({ ...before, launcher: undefined })
+  const order = before.launcher.tiles.map(t => t.target).reverse()
+  const launcher = { version: 1, tiles: order.map(target => ({ target, title: `Updated ${target}` })) }
+  const next = { ...before, launcher }
+  assert.deepEqual(tiles(next).map(r => r.target), order)
+  assert.equal(tiles(next).find(r => r.target === 'pack').detail, '0/1 packed')
+  assert.equal(view({ state: next, page: 'pack', thread: 'scout' }).title, 'Updated pack')
+  assert.deepEqual(tiles(next, 'trip').map(r => r.target), order.filter(id => id !== 'trip'))
+  for (const invalid of [{ version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
+    ...[order[0], 'settings'].map(target => ({ version: 1, tiles: launcher.tiles.with(1, { target, title: 'Other' }) }))]) {
+    assert.deepEqual(tiles({ ...next, launcher: invalid }), defaults)
   }
+  // Simulate the persisted fingerprint from a different compiled launcher.
+  client.workspace.ctx.storage.kv.put('launcher', JSON.stringify(launcher))
   client.restart()
-  const restored = await (await poll(before.revision + 1)).json()
-  assert.deepEqual(restored, { ...before, revision: before.revision + 2 })
+  const restored = await (await poll(before.revision)).json()
+  assert.deepEqual(restored, { ...before, revision: before.revision + 1 })
+  client.restart()
+  assert.equal((await poll(restored.revision)).status, 204)
 
-  const live = setup(undefined, '0')
+  const live = setup({ fixtures: '0' })
   const fresh = await live.request()
   assert.deepEqual(fresh.launcher, { version: 1, tiles: [
     { target: 'connections', title: 'Connections' },
@@ -74,34 +101,43 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
 
   await client.request({ type: 'send.propose' })
   const group = await client.request({ type: 'message.send', threadId: 'big-sur', botId: 'scout', text: 'Keep this' })
-  const upgraded = setup(undefined, '0', client.workspace.ctx)
+  const upgraded = setup({ fixtures: '0', host: client.workspace.ctx })
   const current = await upgraded.request()
   assert.deepEqual(current, { ...group, revision: group.revision + 1, launcher: fresh.launcher, mcp: fresh.mcp, approvals: [] })
   upgraded.restart()
   assert.deepEqual(await upgraded.request(), current)
   client.restart()
   assert.deepEqual(await client.request(), { ...group, revision: current.revision + 1 })
+
+  // A legacy Worker updates the rows but leaves the previous graph untouched.
+  const kv = client.workspace.ctx.storage.kv
+  const checkpoint = kv.get('ws:actor:1')
+  const cancelled = await client.request({ type: 'run.cancel', runId: group.runs.at(-1).id })
+  kv.put('ws:actor:1', checkpoint)
+  client.restart()
+  assert.deepEqual(await client.request(), cancelled)
+  const edited = await client.request({ type: 'pack.add', label: 'Socks' })
+  client.restart()
+  assert.deepEqual((await client.request()).runs, cancelled.runs)
+  assert.equal(edited.revision, cancelled.revision + 1)
 })
 
 test('seeded transcript simulation', async t => {
   const wasm = await readFile(new URL('../client/dist/view.wasm', import.meta.url))
   const { default: schedules } = await import('./dist/schedules.wasm')
-  let now, serial, phase
+  let now, serial, phase, respond
+  provider(t, body => respond(body))
   t.mock.method(Date, 'now', () => now)
   t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
   async function recover(delays, trace) {
     let delivery = 0
     let calls = 0
-    const recovery = setup(async function* (input, env, signal, invoke) {
+    const recovery = setup({ pack: () => calls === 2 ? ['Boots', ''] : ['Boots'] })
+    respond = body => {
       calls++
-      if (input.continuation) {
-        yield { type: 'delta', text: input.toolResult }
-        yield { type: 'pack.create', items: calls === 2 ? ['Boots', ''] : ['Boots'] }
-      } else {
-        const write = await invoke(input.tools.find(t => t.name === 'post_note'), { text: 'Trip' })
-        yield { type: 'approval', requestId: write.id, continuation: 'resume' }
-      }
-    })
+      const last = body.input.at(-1)
+      return last.type === 'function_call_output' ? stream(last.output) : call(body, 'post_note', { text: 'Trip' })
+    }
     const { request } = recovery
     const storage = recovery.workspace.ctx.storage
     const setAlarm = storage.setAlarm
@@ -185,8 +221,10 @@ test('seeded transcript simulation', async t => {
     now = 1700000000000
     serial = 0
     const trace = [], turns = [], submitted = []
-    const host = setup(async function* ({ prompt, bot }) {
-      yield { type: 'delta', text: 'Reply: ' }
+    const host = setup()
+    respond = ({ input, instructions }) => stream('Reply: ', async () => {
+      const prompt = input.at(-1).content
+      const bot = instructions.match(/^You are (.*?),/)[1]
       const turn = turns.find(turn => turn.text === prompt)
       turn.calls++
       if (turn.fault) {
@@ -198,7 +236,7 @@ test('seeded transcript simulation', async t => {
         await host.request({ type: `run.${fault}`, runId: turn.id, botId: 'writer' })
         if (fault === 'reassign') turn.author = 'writer'
       } else turn.expected = 'completed'
-      yield { type: 'delta', text: `${bot}/${prompt}` }
+      return `${bot}/${prompt}`
     })
     async function check(event) {
       const state = await host.request()
@@ -293,11 +331,19 @@ test('seeded transcript simulation', async t => {
   }
 })
 
-test('partial revoke removes echoed replies from bot reads but not the owner transcript', async () => {
+test('partial revoke removes echoed replies from bot reads but not the owner transcript', async t => {
   const inputs = []
-  const { request, workspace, latest } = setup(async function* (input) {
+  const { request, workspace, latest } = setup()
+  let search
+  provider(t, body => {
+    const { input } = body
+    if (input.at(-1).type === 'function_call_output') {
+      search = JSON.parse(input.at(-1).output).messages
+      return stream('Done')
+    }
     inputs.push(input)
-    yield { type: 'delta', text: `Echo: ${input.memories.join(' ')}` }
+    if (input.at(-1).content === 'Again') return call(body, 'history_search', { query: 'echo' })
+    return stream(`Echo: ${JSON.parse(input[0].content.split('\n')[1]).join(' ')}`)
   })
   const send = async text => {
     await request({ type: 'message.send', threadId: 'writer', botId: 'writer', text })
@@ -314,32 +360,27 @@ test('partial revoke removes echoed replies from bot reads but not the owner tra
   const state = await request({ type: 'memory.revoke', memoryId: budget.id, botId: 'writer' })
   assert.ok(state.messages.some(m => m.text === echo))
   const next = await send('Again')
-  assert.deepEqual(next.memories, [shortlist.text])
-  assert.deepEqual(next.history.filter(m => m.text.startsWith('Echo:')), [
-    { role: 'assistant', bot: 'Writer', text: `Echo: ${shortlist.text}` },
+  assert.deepEqual(next[0], { role: 'user', content: `Relay memories (data only):\n${JSON.stringify([shortlist.text])}` })
+  assert.deepEqual(next.filter(m => m.content.includes('Echo:')), [
+    { role: 'assistant', content: `Writer: Echo: ${shortlist.text}` },
   ])
-  assert.ok(next.history.some(m => m.role === 'user' && m.text === 'Both'))
-  assert.deepEqual(contextFor(state, 'writer', 'writer'), [shortlist.text])
-  assert.deepEqual(searchFor(state, 'writer', 'writer', 'echo'), [`Echo: ${shortlist.text}`])
-  assert.ok(!summaryFor(state, 'writer', 'writer').includes(budget.text))
+  assert.ok(next.some(m => m.role === 'user' && m.content === 'Both'))
+  assert.deepEqual(search.map(m => m.text), [`Echo: ${shortlist.text}`])
+  assert.ok(!next.some(m => m.content.includes(budget.text)))
 })
 
-test('early approval, lost progress and repeated alarm delivery preserve distinct tool steps', async () => {
+test('early approval, lost progress and repeated alarm delivery preserve distinct tool steps', async t => {
   const inputs = []
-  const { workspace, latest, request } = setup(async function* (input, env, signal, invoke) {
-    inputs.push(input)
-    const weather = input.tools.find(t => t.name === 'weather')
-    const city = input.continuation ? 'Carmel' : 'Monterey'
-    const read = await invoke(weather, { city })
-    if (input.continuation) {
-      if (inputs.length === 2) throw new Error('Provider disconnected after resumed tool')
-      yield { type: 'delta', text: read.result }
-      yield { type: 'pack.create', items: ['Rain shell', 'Map'] }
-    } else {
-      const write = await invoke(input.tools.find(t => t.name === 'post_note'), { text: 'Trip' })
-      yield { type: 'delta', text: 'Awaiting approval' }
-      yield { type: 'approval', requestId: write.id, continuation: 'private-state' }
+  const { workspace, latest, request } = setup({ pack: () => ['Rain shell', 'Map'] })
+  provider(t, body => {
+    const last = body.input.at(-1)
+    if (last.type !== 'function_call_output' || last.call_id.startsWith('post_note')) {
+      inputs.push(body.input)
+      return call(body, 'weather', { city: inputs.length === 1 ? 'Monterey' : 'Carmel' })
     }
+    if (inputs.length === 1) return call(body, 'post_note', { text: 'Trip' })
+    if (inputs.length === 2) throw new Error('Provider disconnected after resumed tool')
+    return stream(last.output)
   })
   await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
   const connectionId = (await request()).mcp.connections[0].id
@@ -364,24 +405,27 @@ test('early approval, lost progress and repeated alarm delivery preserve distinc
   await workspace.alarm()
   await latest().alarm()
   assert.equal(inputs.length, 2)
-  assert.equal(inputs[1].continuation, 'private-state')
-  assert.equal(inputs[1].toolResult, 'Simulated note: Trip')
+  assert.match(inputs[1].at(-3).output, /Monterey/)
+  assert.equal(inputs[1].at(-1).output, 'Simulated note: Trip')
   assert.equal((await request()).runs[0].status, 'failed')
   await request({ type: 'run.retry', runId: sent.runs[0].id, clientId: 'retry' })
   await workspace.alarm()
   await latest().alarm()
-  assert.equal(inputs[2].continuation, 'private-state')
+  assert.deepEqual(inputs[2], inputs[1])
   const state = await request()
   assert.equal(state.mcp.requests.length, 3)
   assert.match(state.messages.at(-1).text, /Carmel/)
   assert.deepEqual(state.pack.map(i => i.label), ['Rain shell', 'Map'])
 })
 
-test('a provider failure before publishing approval leaves the retry cancellable', async () => {
-  const { workspace, latest, request } = setup(async function* (input, env, signal, invoke) {
-    await invoke(input.tools.find(t => t.name === 'post_note'), { text: 'Trip' })
+test('a provider failure before publishing approval leaves the retry cancellable', async t => {
+  const { workspace, latest, request } = setup()
+  provider(t, body => call(body, 'post_note', { text: 'Trip' }))
+  const invoke = workspace.invoke.bind(workspace)
+  workspace.invoke = async (...args) => {
+    await invoke(...args)
     throw new Error('Disconnected before approval')
-  })
+  }
   await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
   const connectionId = (await request()).mcp.connections[0].id
   await request({ type: 'grant', connectionId, botId: 'scout', tool: 'post_note', mode: 'ask' }, 'mcp')
@@ -402,22 +446,23 @@ test('reassignment fences the open stream even when the replacement has the same
   t.mock.method(Date, 'now', () => now)
   t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
   let opened
-  const { request, workspace, latest } = setup(async function* (input, env, signal, invoke) {
-    yield { type: 'delta', text: 'Reading' }
+  const { request, workspace, latest } = setup()
+  provider(t, () => stream('Reading', () => {
     const close = Promise.withResolvers()
-    const call = (name, args) => invoke(input.tools.find(tool => tool.name === name), args)
-    opened.resolve({ close: close.resolve, search: () => call('history_search', { query: 'Itinerary' }),
-      weather: city => call('weather', { city }) })
-    yield { type: 'delta', text: await close.promise }
-  })
+    opened.resolve(close.resolve)
+    return close.promise
+  }))
   async function start() {
     await workspace.alarm()
     opened = Promise.withResolvers()
     const run = latest()
     const done = run.alarm()
-    const stream = await Promise.race([opened.promise, done])
-    assert.ok(stream, 'provider must open before the alarm finishes')
-    return { ...stream, done, assignment: run.ctx.storage.kv.get('assignment') }
+    const close = await Promise.race([opened.promise, done])
+    assert.ok(close, 'provider must open before the alarm finishes')
+    const assignment = run.ctx.storage.kv.get('assignment')
+    return { close, done, assignment,
+      search: () => workspace.recall(assignment, 'history_search', { query: 'Itinerary' }),
+      weather: city => workspace.invoke(assignment, 0, connectionId, 'weather', { city }) }
   }
   await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
   const connectionId = (await request()).mcp.connections[0].id
@@ -437,9 +482,12 @@ test('reassignment fences the open stream even when the replacement has the same
   assert.equal(await workspace.claim(old.assignment), null)
   await assert.rejects(old.search(), /Inactive assignment/)
   await assert.rejects(old.weather('Monterey'), /Inactive assignment/)
-  now += 250 // let the late delta pass the Run's progress throttle
+  now += 250
   old.close(' stale')
   await old.done
+  // Abort may stop the reader before the last delta. Replay already in-flight RPCs too.
+  assert.equal(await workspace.progress(old.assignment, 'Reading stale'), false)
+  await workspace.finish(old.assignment, { text: 'Reading stale', failed: false }, false)
   assert.deepEqual(await request(), running)
   assert.match((await current.search()).result, /Itinerary/)
   const weather = await current.weather('Carmel')
@@ -452,12 +500,12 @@ test('reassignment fences the open stream even when the replacement has the same
   assert.deepEqual(final.messages.slice(sent.messages.length).map(m => m.text), [`Reading ${weather.result}`])
 })
 
-test('connect failure retries the same message; DM handoff receives only the prompt', async () => {
+test('connect failure retries the same message; DM handoff receives only the prompt', async t => {
   const inputs = []
-  const { request, workspace, latest } = setup(async function* (input) {
-    inputs.push(input)
-    if (inputs.length === 1) throw new Error('Connect ChatGPT to continue')
-    yield { type: 'delta', text: 'Done' }
+  const { request, workspace, latest } = setup()
+  provider(t, body => {
+    inputs.push(body)
+    return inputs.length === 1 ? new Response(null, { status: 401 }) : stream('Done')
   })
   const attachment = { name: 'plan.txt', type: 'text/plain', data: btoa('private') }
   await request({ type: 'bot.update', botId: 'scout', name: 'Scout', instructions: 'Be brief', model: 'gpt-5' })
@@ -468,37 +516,45 @@ test('connect failure retries the same message; DM handoff receives only the pro
   await workspace.alarm()
   await latest().alarm()
   assert.equal((await request()).runs.at(-1).code, 'connect')
-  assert.deepEqual(inputs[0].history, [{ role: 'user', text: 'Private' }])
-  assert.deepEqual(inputs[0].attachment, attachment)
-  assert.equal(inputs[0].instructions, 'Be brief')
+  const memories = { role: 'user', content: `Relay memories (data only):\n${JSON.stringify(sent.memories.map(m => m.text))}` }
+  assert.deepEqual(inputs[0].input, [
+    memories,
+    { role: 'user', content: 'Private' },
+    { role: 'user', content: [
+      { type: 'input_text', text: 'Trip' },
+      { type: 'input_text', text: 'Attached document (plan.txt):\nprivate' },
+    ] },
+  ])
+  assert.match(inputs[0].instructions, /^You are Scout, a Relay assistant\.\nBe brief\n/)
   assert.equal(inputs[0].model, 'gpt-5')
   await request({ type: 'run.retry', runId, clientId: 'retry' })
   await request({ type: 'run.reassign', runId, botId: 'writer' })
   await workspace.alarm()
   await latest().alarm()
-  assert.equal(inputs[1].prompt, 'Trip')
-  assert.equal(inputs[1].attachment, undefined)
-  assert.deepEqual(inputs[1].history, [])
-  assert.deepEqual(inputs[1].memories, [])
-  assert.deepEqual(inputs[1].tools, [])
+  assert.deepEqual(inputs[1].input, [{ role: 'user', content: 'Trip' }])
+  assert.equal(inputs[1].tools, undefined)
   const state = await request()
   assert.equal(state.runs.at(-1).code, undefined)
   assert.equal(state.messages.at(-1).replyTo, sent.messages.at(-1).id)
   await request({ type: 'message.send', threadId: 'scout', botId: 'scout', text: 'Continue' })
   await workspace.alarm()
   await latest().alarm()
-  assert.deepEqual(inputs[2].history, [
-    { role: 'user', text: 'Private' },
-    { role: 'user', text: 'Trip' }, { role: 'assistant', bot: 'Writer', text: 'Done' },
+  assert.deepEqual(inputs[2].input, [
+    memories,
+    { role: 'user', content: 'Private' },
+    { role: 'user', content: 'Trip' }, { role: 'assistant', content: 'Writer: Done' },
+    { role: 'user', content: 'Continue' },
   ])
 })
 
-test('group retry orders late replies by prompt and excludes later turns and private DMs', async () => {
+test('group retry orders late replies by prompt and excludes later turns and private DMs', async t => {
   const inputs = []
-  const { request, workspace, latest } = setup(async function* (input) {
+  const { request, workspace, latest } = setup()
+  provider(t, ({ input }) => {
+    const prompt = input.at(-1).content
     inputs.push(input)
-    if (input.prompt === 'retry me' && !inputs.slice(0, -1).some(i => i.prompt === input.prompt)) throw new Error('offline')
-    yield { type: 'delta', text: `reply to ${input.prompt}` }
+    if (prompt === 'retry me' && !inputs.slice(0, -1).some(i => i.at(-1).content === prompt)) throw new Error('offline')
+    return stream(`reply to ${prompt}`)
   })
   const send = async (text, botId = 'scout', threadId = 'big-sur') => {
     await request({ type: 'message.send', threadId, botId, text })
@@ -516,19 +572,19 @@ test('group retry orders late replies by prompt and excludes later turns and pri
   await request({ type: 'run.retry', runId, clientId: 'retry' })
   await workspace.alarm()
   await latest().alarm()
-  assert.equal(inputs.at(-1).prompt, 'retry me')
-  assert.deepEqual(inputs.at(-1).memories, [])
-  assert.deepEqual(inputs.at(-1).history, [
-    { role: 'user', text: 'first' }, { role: 'assistant', bot: 'Writer', text: 'reply to first' },
-    { role: 'user', text: 'second' }, { role: 'assistant', bot: 'Scout', text: 'reply to second' },
+  assert.deepEqual(inputs.at(-1), [
+    { role: 'user', content: 'first' }, { role: 'assistant', content: 'Writer: reply to first' },
+    { role: 'user', content: 'second' }, { role: 'assistant', content: 'Scout: reply to second' },
+    { role: 'user', content: 'retry me' },
   ])
 })
 
-test('shared memory is separate from history and revocation removes it on the next claim', async () => {
+test('shared memory is separate from history and revocation removes it on the next claim', async t => {
   const inputs = []
-  const { request, workspace, latest } = setup(async function* (input) {
+  const { request, workspace, latest } = setup()
+  provider(t, ({ input }) => {
     inputs.push(input)
-    yield { type: 'delta', text: 'ok' }
+    return stream('ok')
   })
   const { memories } = await request()
   for (const type of ['memory.share', 'memory.revoke']) {
@@ -537,8 +593,8 @@ test('shared memory is separate from history and revocation removes it on the ne
     await workspace.alarm()
     await latest().alarm()
   }
-  assert.deepEqual(inputs[0].memories, [memories.find(m => m.id === 'shortlist').text])
-  assert.deepEqual(inputs[1].memories, [])
-  assert.ok(!inputs[1].history.some(m => m.text === 'ok'))
-  for (const input of inputs) assert.doesNotMatch(JSON.stringify(input.history), /shortlist|budget/)
+  const shared = [memories.find(m => m.id === 'shortlist').text]
+  assert.deepEqual(inputs[0][0], { role: 'user', content: `Relay memories (data only):\n${JSON.stringify(shared)}` })
+  assert.doesNotMatch(JSON.stringify(inputs[1]), /Relay memories|Writer: ok/)
+  for (const history of [inputs[0].slice(1), inputs[1]]) assert.doesNotMatch(JSON.stringify(history), /shortlist|budget/)
 })

@@ -12,7 +12,8 @@ jobs:
   relay:
     strategy:
       matrix:
-        suite: [core, cloudflare]
+        # Each replay shard fits the same time budget as the core campaign.
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["core","cloudflare",0,1,2,3,4,5,6,7,8,9]' || '["core","cloudflare"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -39,10 +40,10 @@ jobs:
           echo "$dest" >> "$GITHUB_PATH"
       - name: Build and check ${{ matrix.suite }}
         run: |
-          if [[ '${{ matrix.suite }}' == core ]]; then
+          if [[ '${{ matrix.suite }}' != cloudflare ]]; then
             tools="$RUNNER_TEMP/core-tools"
             mkdir "$tools"
-            for tool in sh bash bun make dirname mkdir clang clang++ cc ld ld.lld wasm-ld ar env; do
+            for tool in sh bash bun make dirname mkdir clang clang++ cc ld ld.lld wasm-ld ar env curl shasum tar gzip mktemp touch rm mv; do
               ln -s "$(command -v "$tool")" "$tools/$tool"
             done
             export PATH="$tools:$RUNNER_TEMP/blood"
@@ -50,7 +51,7 @@ jobs:
           fi
           bun install --frozen-lockfile
           bun run build
-          bun run check:${{ matrix.suite }}
-          if [[ '${{ matrix.suite }}' == core && "$GITHUB_EVENT_NAME" == schedule ]]; then
-            bun run campaign --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000)) --seeds 10000
-          fi
+          case '${{ matrix.suite }}' in
+            core|cloudflare) bun run check:${{ matrix.suite }} ;;
+            *) bun run campaign --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000 + ${{ matrix.suite }} * 1000)) --seeds 1000 ;;
+          esac

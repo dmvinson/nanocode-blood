@@ -134,11 +134,12 @@ export function host(upstream, fault, trace) {
   }
   let timeout = fault.has(13)
   async function fetch(url, options) {
-    const endpoint = new URL(url)
+    const endpoint = new URL(url instanceof Request ? url.url : url)
     if (endpoint.hostname === 'api.push.apple.com') {
       pushes++
-      const body = JSON.parse(options.body)
-      if (body.aps?.alert?.body !== 'A task is complete.' || options.body.includes('Trip')) violation = 'private push'
+      const raw = url instanceof Request ? await url.text() : options.body
+      const body = JSON.parse(raw)
+      if (body.aps?.alert?.body !== 'A task is complete.' || raw.includes('Trip')) violation = 'private push'
       return new Response(null, { status: fault.has(15) ? 410 : 200 })
     }
     if (timeout && ['api.openai.com', 'opencode.ai', 'api.anthropic.com'].includes(endpoint.hostname)) {

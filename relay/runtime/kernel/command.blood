@@ -2,7 +2,6 @@ namespace relay.kernel
 
 // The host reads one run, one receipt and one thread. Text, binary data and
 // provider checkpoints stay in storage; equality is exact, not a digest.
-@derive(std.Json)
 priv struct RunCommand {
     kind: str, runId: str = "", botId: str = "", threadId: str = "", members: Vec<str>,
     units: i32 = -1, blank: bool = true, attached: bool = false, validFile: bool = true,
@@ -11,9 +10,7 @@ priv struct RunCommand {
     clientId: str = "", messageId: str = "", fresh: str = "",
 }
 
-@derive(std.Json)
 priv struct Rejection { status: i32, error: str }
-@derive(std.Json)
 priv struct Replay { event: str, replay: str, wake: bool }
 @derive(std.Json)
 priv struct RunPatch {
@@ -29,7 +26,6 @@ priv struct Assignment {
 }
 @derive(std.Json)
 priv struct Receipt { runId: str, @std.Json(omit_empty: true) botId: str = "" }
-@derive(std.Json)
 priv struct Change {
     event: str, patch: RunPatch, assignment: Assignment, receipt: Option<Receipt>,
     wake: bool, stop: str = "", clearResume: bool = false,
@@ -90,18 +86,4 @@ priv fn decide(c: RunCommand) -> Decision {
     } else { patch.botId = c.botId.clone() }
     .Commit(Change { event: if retry { "retry" } else { "reassign" }, patch, wake: true,
         stop: c.attempt.clone(), clearResume: change, assignment, receipt })
-}
-
-@export("relay_command")
-pub fn command(input: [u8], mut out: [u8]) -> i32 {
-    let json = std.text.from_utf8_slice(input) ?? ""
-    let c = try { std.json.decode<RunCommand>(json)? } catch { std.json.Bad { .. } => return 0 }
-    let result = match decide(c) {
-        .Reject(reason) => std.json.encode(reason),
-        .Replay(replay) => std.json.encode(replay),
-        .Commit(change) => std.json.encode(change),
-    }
-    if result.len() > out.len() { return -1 }
-    for i in 0..result.len() { out[i] = result.byte(i) }
-    result.len().to_i32()
 }

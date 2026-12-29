@@ -8,7 +8,7 @@ process.umask(0o077)
 const state = join(homedir(), '.relay-local')
 mkdirSync(state, { recursive: true, mode: 0o700 })
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'))
-config.main = '../provider/local.ts'
+config.main = '../runtime/dist/local.mjs'
 config.assets.directory = '../client/dist'
 config.secrets = { required: ['ACCESS_TEAM', 'ACCESS_AUD', 'OWNER_EMAIL', 'WORKSPACE_ORIGIN'] }
 const dir = mkdtempSync('.local-host-')

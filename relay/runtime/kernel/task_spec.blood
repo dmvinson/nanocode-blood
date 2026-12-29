@@ -1,6 +1,6 @@
 namespace relay.kernel
 
-// Independent run protocol in the ABI order of tasks.ts. Rows are sources;
+// Independent run protocol in the index order of transition. Rows are sources;
 // entries are destinations. -1 as a result means reject (no state change),
 // distinct from an accepted self-loop such as recovering a running attempt.
 test "run protocol: exhaustive conformance and recoverability" {
@@ -26,7 +26,7 @@ test "run protocol: exhaustive conformance and recoverability" {
         for event in 0..10 {
             for current in 0..2 {
                 let expected: i32 = if current == 0 { -1 } else { protocol[source][event] }
-                let actual = relay_transition(status, event.to_i32(), current.to_i32())
+                let actual = transition(status, event.to_i32(), current.to_i32())
                 if actual != expected {
                     dbg("status=$status event=$event current=$current expected=$expected actual=$actual")
                     assert actual == expected

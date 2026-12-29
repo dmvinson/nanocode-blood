@@ -3,5 +3,5 @@ Package {
     entry: "relay.schedules.transcript"
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["transcript", "world"] }
+    ffi: Ffi { symbols: ["transcript", "world", "interleave"] }
 }

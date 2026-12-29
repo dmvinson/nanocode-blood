@@ -1,4 +1,4 @@
-// From relay/: bun run build:kernel && node provider/session-sim.mjs [uint32 seed].
+// From relay/: bun run build:worker && node provider/session-sim.mjs [uint32 seed] [local].
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -20,9 +20,6 @@ function pick(items) {
 // Keep the production router, owner verification and SQLite DO. Replace only the
 // unrelated Blood workspace with a consumer of the same accessToken RPC as a run.
 const modules = await workerModules({
-  plugins: [{ name: 'omit-kernel', setup(build) {
-    build.onLoad({ filter: /runtime[/\\]tasks\.ts$/ }, () => ({ contents: 'export class Workspace {} export class Run {}' }))
-  } }],
   // The only scheduled callback is the issuer revocation retry. Advance the
   // worker clock instead of sleeping; leave signature and PKCE operations real.
   define: { Date: 'Clock', setTimeout: 'schedule', 'AbortSignal.timeout': 'virtual.timeout' },
@@ -33,10 +30,14 @@ const modules = await workerModules({
   function schedule(callback, delay) { virtual.advance(delay); queueMicrotask(callback) }` },
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { clock } from '../runtime/clock.mjs'
-    import router, { RelayCredentials as Credentials } from '${local ? './local.ts' : '../runtime/index.ts'}'
+    import router, { RelayCredentials as Credentials } from '../runtime/dist/${local ? 'local' : 'worker'}.mjs'
     virtual = clock(0)
     function advanceTo(time) { virtual.advance(time - virtual.now()) }
     export class RelayCredentials extends Credentials {
+      async seedLegacy() {
+        await this.ctx.storage.deleteAll()
+        await this.ctx.storage.put('grant', { clientId: 'issued', access: 'legacy', refresh: 'spent' })
+      }
       async tick(time, callers) {
         advanceTo(time)
         this.remaining = callers
@@ -50,6 +51,15 @@ const modules = await workerModules({
     }
     export default { async fetch(request, env) {
       const credentials = env.CREDENTIALS.getByName('chatgpt')
+      if (new URL(request.url).pathname === '/legacy') {
+        await credentials.seedLegacy()
+        return new Response(null)
+      }
+      if (new URL(request.url).pathname === '/reject') {
+        const { provider, key } = await request.json()
+        await credentials.rejectKey(provider, key)
+        return Response.json(await credentials.apiKey(provider))
+      }
       if (new URL(request.url).pathname === '/clock') {
         const { time, callers } = await request.json()
         advanceTo(time)
@@ -126,9 +136,10 @@ async function outboundService(req) {
       if (fault === 'revoked') return Response.json({ error: 'invalid_grant' }, { status: 400 })
     }
     version++
-    const id_token = await siwc.sign({ nonce: attempt.get('nonce'), sub: fault === 'switch' ? 'other' : 'subscriber' }, String(version))
+    const id_token = await siwc.sign({ nonce: attempt.get('nonce'), sub: fault === 'switch' ? 'other' : 'subscriber',
+      ...fault?.claims }, String(version))
     return Response.json({ token_type: 'Bearer', access_token: `access-${version}`,
-      refresh_token: `refresh-${version}`, expires_in: 600, scope, id_token })
+      refresh_token: `refresh-${version}`, expires_in: 600, scope: fault?.scope ?? scope, id_token })
   } catch (error) {
     ioError ??= error // A transport exception can otherwise look like an expected outage.
     return Response.json({}, { status: 500 })
@@ -152,7 +163,7 @@ async function boot() {
   return advance(0)
 }
 async function request(path, method = 'GET', client = pick(clients), status = 200, url, source = origin) {
-  const response = await mf.dispatchFetch(`${origin}/api/${path}`, {
+  const response = await mf.dispatchFetch(`${local ? 'http://relay.test' : origin}/api/${path}`, {
     method, body: url && JSON.stringify(typeof url === 'string' ? { url } : url),
     headers: { origin: source, 'content-type': 'application/json', 'cf-access-jwt-assertion': client },
   })
@@ -186,6 +197,12 @@ async function burst(expected, hold = false) {
 console.log(`session-sim seed=${seed} local=${local}`)
 try {
   await boot()
+  if (local) {
+    const foreign = await mf.dispatchFetch('http://other.test/api/credential', {
+      headers: { 'x-forwarded-host': 'relay.test', 'cf-access-jwt-assertion': clients[0] },
+    })
+    assert.equal(foreign.status, 403)
+  }
   const stale = await login(false)
   const current = await login(false)
   await finish(stale, 400)
@@ -193,6 +210,8 @@ try {
   await finish(current, 400)
   const valid = await login(false)
   await finish(valid, 401, stranger)
+  await finish(valid + '&state=duplicate', 400)
+  await finish(valid + '#fragment', 400)
   await finish(valid, 200)
   await finish(valid, 400)
   assert.equal(exchanges, 1)
@@ -207,11 +226,17 @@ try {
     await request(path, 'POST', stranger, 401, { key: 'foreign' })
     await request(path, 'POST', clients[0], 403, { key: 'foreign' }, 'https://other.test')
     await request(path, 'POST', clients[1], 400, { key: 'wrong\nheader' })
+    await request(path, 'POST', clients[1], 400, { key: 'x'.repeat(1025) })
+    await request(path, 'POST', clients[1], 413, { key: 'x'.repeat(4096) })
     for (const key of ['first', `new-${name}`]) {
       const status = await request(path, 'POST', clients[1], 200, { key })
       assert.equal(status[name], true)
       assert.ok(!JSON.stringify(status).includes(key))
     }
+    const rejected = await mf.dispatchFetch(origin + '/reject', {
+      method: 'POST', body: JSON.stringify({ provider: name, key: 'first' }),
+    })
+    assert.equal(await rejected.json(), `new-${name}`)
   }
   const accounts = { local, zen: true, anthropic: true }
   for (const client of clients) assert.deepEqual(await request('credential', 'GET', client),
@@ -270,7 +295,11 @@ try {
       assert.equal(rotations, before + 1)
       if (event === 'outage' || event === 'keys') {
         assert.equal((await request('credential')).connected, true)
-        if (local) { await mf.dispose(); await boot() }
+        if (local) {
+          await mf.dispose()
+          const saved = await boot()
+          if (event === 'keys') assert.equal(saved['local-session'].verification.received, new Date(now).toISOString())
+        }
         await burst(`access-${next}`)
         assert.equal(rotations, before + (event === 'keys' ? 1 : 2))
         continue
@@ -290,6 +319,24 @@ try {
   assert.deepEqual(await request('credential', 'DELETE'), { connected: false, revoked: false })
   assert.equal(revocations, before + 2)
   await burst(null)
+  // An upgrade may retain the issued client, never an unverified grant.
+  assert.equal((await mf.dispatchFetch(origin + '/legacy', { method: 'POST' })).status, 200)
+  await mf.dispose()
+  assert.deepEqual(await boot(), { registration: { clientId: 'issued' } })
+  await burst(null)
+  device = undefined
+  for (const claims of [{ nonce: undefined }, { azp: 'other' }, { aud: ['issued', 'other'] },
+    { sub: ' ' }, { exp: now / 1000 - 5 }, { iss: 'other' }, { iat: undefined }]) {
+    fault = { claims }
+    await finish(await login(), 502)
+    assert.deepEqual((await advance(0)).registration, { clientId: 'issued' })
+  }
+  fault = { scope: 'openid' }
+  await finish(await login(), 502)
+  assert.deepEqual((await advance(0)).registration, { clientId: 'issued', subject: 'subscriber' })
+  await burst(null)
+  fault = undefined
+  await finish(await login(), 200)
   console.log(`ok: ${clients.length} clients, ${exchanges} exchanges, ${rotations} refresh requests`)
 } finally {
   blocked?.release.resolve()

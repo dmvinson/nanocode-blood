@@ -23,6 +23,39 @@ pub fn world(seed: u32, mut out: [u8]) -> i32 {
     n.to_i32()
 }
 
+// Give each phase its own tape so a retry cannot shift the approval schedule.
+// A snapshot can arrive after another read or a backend restart. A client
+// restart discards that client's in-flight reads, but keeps its outbox.
+@derive(std.Json)
+priv struct Step { action: str, peer: u64 }
+
+@export("interleave")
+pub fn interleave(seed: u32, phase: u32, mut out: [u8]) -> i32 {
+    let tape = std.tape.fresh(seed.to_u64() * 4 + phase.to_u64())
+    let steps = Vec.new<Step>()
+    let delayed = tape.pick(3)
+    let read = tape.pick(3)
+    let deliver = read + 1 + tape.pick(4 - read)
+    let restart = tape.pick(5)
+    let evict = tape.pick(5)
+    let replay = tape.pick(5)
+    for i in 0..5 {
+        if i == read { steps.push(Step { action: "read", peer: delayed }) }
+        if i == restart { steps.push(Step { action: "restart", peer: tape.pick(3) }) }
+        if i == evict { steps.push(Step { action: "evict", peer: 0 }) }
+        if i == replay && phase == 0 { steps.push(Step { action: "resend", peer: 0 }) }
+        if i < 4 { steps.push(Step { action: "alarm", peer: 0 }) }
+        if i == deliver {
+            steps.push(Step { action: "poll", peer: delayed })
+            steps.push(Step { action: "deliver", peer: delayed })
+        }
+    }
+    let json = std.json.encode(steps)
+    if json.len() > out.len() { return -1 }
+    out.copy_from(json)
+    json.len().to_i32()
+}
+
 // Draw before execution so early quiescence never shifts the recovery schedule.
 @export("transcript")
 pub fn transcript(seed: u32, mut out: [u8]) -> i32 {

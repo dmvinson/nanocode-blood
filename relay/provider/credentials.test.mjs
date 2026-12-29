@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { build } from 'esbuild'
+import { workerModules } from './worker-modules.mjs'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
 
@@ -9,16 +9,15 @@ const redirect = 'http://127.0.0.1:1455/auth/callback'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 const { publicKey, privateKey } = await generateKeyPair('RS256')
 const jwks = { keys: [{ ...await exportJWK(publicKey), kid: 'fixture', alg: 'RS256' }] }
-const bundle = await build({
-  bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+const modules = await workerModules({
   stdin: { resolveDir: import.meta.dirname, contents: `
-    import { credentialRequest } from './credentials.ts'
-    export { RelayCredentials } from './credentials.ts'
+    import { invoke } from '../runtime/dist/bridge.mjs'
+    export { RelayCredentials } from '../runtime/dist/worker.mjs'
     export default { async fetch(request, env) {
       if (new URL(request.url).pathname === '/access') {
         return Response.json(await env.CREDENTIALS.getByName('chatgpt').accessToken())
       }
-      return credentialRequest(request, env)
+      return invoke({ env, local: {} }, 'relay_credential_route', [request])
     } }
   ` },
 })
@@ -26,7 +25,7 @@ const bundle = await build({
 function fixture(t) {
   const mock = { claims: {}, key: privateKey, scope, exchanges: 0, refreshes: [] }
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    modules, compatibilityDate: '2026-06-01',
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
     async outboundService(req) {
       if (req.url === `${issuer}/.well-known/jwks.json`) return mock.jwks?.() ?? Response.json(jwks)

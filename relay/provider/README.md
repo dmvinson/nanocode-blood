@@ -37,7 +37,7 @@ After `bun install --frozen-lockfile` and `bun run build` in `relay/`, set `ACCE
 From `relay/` with the repository’s pinned Blood compiler and dependencies:
 
 ```sh
-bun run build:kernel
+bun run build:worker
 sh provider/scenarios/build.sh
 node provider/stream-sim.mjs 42
 node provider/session-sim.mjs 42

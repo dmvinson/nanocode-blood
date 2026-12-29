@@ -1,12 +1,7 @@
 namespace relay.kernel
 
-// The host maps status/event names to these ABI indices. A stale attempt may
+// Callers map status/event names to these indices. A stale attempt may
 // neither publish partial output nor finish, even after a reassignment.
-@export("relay_transition")
-pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
-    transition(status, event, current)
-}
-
 priv fn transition(status: i32, event: i32, current: i32) -> i32 {
     if current != 1 { return -1 }
     if status == -1 && event == 0 { return 0 } // submit
@@ -25,8 +20,7 @@ priv fn transition(status: i32, event: i32, current: i32) -> i32 {
 }
 
 // -2: wait was already committed but its alarm may have been lost.
-@export("relay_publish")
-pub fn relay_publish(status: i32, current: i32, approval: i32, same_request: i32, failed: i32) -> i32 {
+priv fn publish(status: i32, current: i32, approval: i32, same_request: i32, failed: i32) -> i32 {
     if approval == 1 {
         if status == 5 && same_request == 1 { return -2 }
         return transition(status, 7, current)
@@ -34,10 +28,10 @@ pub fn relay_publish(status: i32, current: i32, approval: i32, same_request: i32
     transition(status, if failed == 1 { 6 } else { 5 }, current)
 }
 
-// Request states use the ABI order in policy.ts. Only a live preparation
-// can be revoked after the uncertain marker has been persisted.
-@export("relay_approval")
-pub fn relay_approval(status: i32, event: i32) -> i32 {
+// Request states by index: pending, rejected, invalidated, uncertain, running,
+// completed, failed. Only a live preparation can be revoked after the
+// uncertain marker has been persisted.
+priv fn approval(status: i32, event: i32) -> i32 {
     if status == 3 {
         if event == 4 { return 2 } // revoke during setup
         if event == 6 { return 6 } // read failed; writes stay uncertain
@@ -51,8 +45,7 @@ pub fn relay_approval(status: i32, event: i32) -> i32 {
     -1
 }
 
-@export("relay_resume")
-pub fn relay_resume(status: i32, deciding: i32) -> i32 {
+priv fn resume(status: i32, deciding: i32) -> i32 {
     if deciding == 1 { return -1 }
     if status == 0 || status == 4 || status < 0 { return 0 }
     1
@@ -61,16 +54,14 @@ pub fn relay_resume(status: i32, deciding: i32) -> i32 {
 priv const MAX_CALLS: i32 = 6
 
 // A pinned account survives bot edits. Legacy continuations are ChatGPT only.
-@export("relay_continuation")
-pub fn relay_continuation(pinned: i32, qualified: i32, pending: i32, result: i32, calls: i32) -> i32 {
+priv fn continuation(pinned: i32, qualified: i32, pending: i32, result: i32, calls: i32) -> i32 {
     if pinned == 0 && qualified == 1 { return 2 }
     if pending != 1 || result != 1 || calls < 0 || calls > MAX_CALLS { return 0 }
     1
 }
 
 // A million-turn archive can require nine four-way zooms plus search and paging.
-@export("relay_tool_call")
-pub fn relay_tool_call(history: i32, count: i32, duplicate: i32) -> i32 {
+priv fn tool_call(history: i32, count: i32, duplicate: i32) -> i32 {
     let limit: i32 = if history == 1 { 12 } else { MAX_CALLS }
     if count < 0 || count >= limit { return -1 }
     if duplicate == 1 { return -2 }

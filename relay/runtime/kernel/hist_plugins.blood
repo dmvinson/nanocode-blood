@@ -1,0 +1,142 @@
+namespace relay.kernel
+
+priv fn allowed(kind: str, fixtures: bool) -> bool {
+    for command in ["bot.create", "bot.update", "group.create", "message.send", "run.cancel", "run.reassign", "run.retry",
+        "memory.add", "memory.share", "memory.revoke"] { if command == kind { return true } }
+    if !fixtures { return false }
+    for command in ["executor.read", "pack.create", "pack.add", "pack.remove", "pack.toggle", "trip.select",
+        "expense.add", "expense.remove", "note.edit", "send.propose", "approval.decide", "send.simulate"] {
+        if command == kind { return true }
+    }
+    false
+}
+
+priv fn launcher(fixtures: bool) -> i32 needs { Host } {
+    let result = obj()
+    put(result, "version", int(1))
+    let tiles = if fixtures {
+        parse("[{\"target\":\"trip\",\"title\":\"Trip planner\"},{\"target\":\"pack\",\"title\":\"Pack list\"},{\"target\":\"expenses\",\"title\":\"Expenses\"},{\"target\":\"notes\",\"title\":\"Field notes\"}]")
+    } else {
+        parse("[{\"target\":\"connections\",\"title\":\"Connections\"},{\"target\":\"memory\",\"title\":\"Saved facts\"},{\"target\":\"approvals\",\"title\":\"Approvals\"}]")
+    }
+    put(result, "tiles", tiles)
+    result
+}
+
+priv fn initial_state(fixtures: bool) -> i32 needs { Host } {
+    let state = obj()
+    put(state, "revision", int(0))
+    put(state, "bots", parse("[{\"id\":\"scout\",\"name\":\"Scout\"},{\"id\":\"writer\",\"name\":\"Writer\"}]"))
+    let threads = parse("[{\"id\":\"scout\",\"name\":\"Scout\",\"botIds\":[\"scout\"]},{\"id\":\"writer\",\"name\":\"Writer\",\"botIds\":[\"writer\"]}]")
+    put(state, "threads", threads)
+    for key in ["messages", "runs", "pack", "approvals", "camps", "expenses", "memories"] { put(state, key, arr()) }
+    setstr(state, "campId", "")
+    setstr(state, "note", "")
+    if !fixtures { return state }
+    Host.push(threads, parse("{\"id\":\"big-sur\",\"name\":\"Big Sur\",\"botIds\":[\"scout\",\"writer\"]}"))
+    put(state, "camps", parse("[{\"id\":\"pfeiffer\",\"name\":\"Pfeiffer Big Sur\",\"cost\":90},{\"id\":\"kirk\",\"name\":\"Kirk Creek\",\"cost\":70},{\"id\":\"fernwood\",\"name\":\"Fernwood\",\"cost\":150}]"))
+    put(state, "expenses", parse("[{\"id\":\"camp\",\"label\":\"\",\"cost\":0},{\"id\":\"food\",\"label\":\"Groceries\",\"cost\":60},{\"id\":\"gas\",\"label\":\"Gas\",\"cost\":40}]"))
+    put(state, "memories", parse("[{\"id\":\"shortlist\",\"botId\":\"scout\",\"text\":\"Big Sur shortlist: Pfeiffer Big Sur, Kirk Creek, Fernwood.\",\"sharedWith\":[]},{\"id\":\"budget\",\"botId\":\"scout\",\"text\":\"My private trip budget is $$275.\",\"sharedWith\":[]}]"))
+    let result = app_apply(state, parse("{\"type\":\"trip.select\",\"campId\":\"pfeiffer\"}"))
+    if result < 0 { return result }
+    state
+}
+
+priv fn hist_error(message: str) -> i32 needs { Host } { -sync("error", js(message)) }
+priv fn hist_string(value: i32) -> bool needs { Host } { text(sync("typeof", value)) == "string" }
+
+priv fn hist_dispatch(state: i32, cmd: i32) -> i32 needs { Host } {
+    let records = sync("assign", obj(), state)
+    for key in ["revision", "messages", "runs"] { Host.remove(records, key) }
+    let kind = field(cmd, "type")
+    let command = obj()
+    for key in ["name", "itemId", "campId", "text", "botId", "memoryId", "approvalId", "label", "expenseId"] {
+        setstr(command, key, "")
+    }
+    put(command, "botIds", arr())
+    put(command, "cost", int(0))
+    let _ = sync("assign", command, cmd)
+    Host.remove(command, "type")
+    put(command, "kind", get(cmd, "type"))
+    let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
+    setstr(command, "uid", if creates { uuid() } else { "" })
+    if kind == "pack.add" {
+        if !hist_string(get(cmd, "label")) { return hist_error("Invalid packing list") }
+        put(command, "label", sync("trim", get(cmd, "label")))
+    }
+    let items = get(cmd, "items")
+    if kind == "pack.create" && items != 0 {
+        if !yes(sync("isArray", items)) { return hist_error("Invalid packing list") }
+        let labels = arr()
+        for i in 0..Host.length(items) {
+            let item = Host.at(items, i)
+            if !hist_string(item) { return hist_error("Invalid packing list") }
+            Host.push(labels, sync("trim", item))
+        }
+        put(command, "items", labels)
+        // Normalize legacy labels on a copy: rejection must leave state untouched.
+        let pack = sync("clone", get(records, "pack"))
+        for i in 0..Host.length(pack) {
+            let item = Host.at(pack, i)
+            put(item, "label", sync("trim", get(item, "label")))
+        }
+        put(records, "pack", pack)
+    }
+    let input = obj()
+    put(input, "records", records)
+    put(input, "command", command)
+    let result = sync("plugin", input)
+    if result < 0 { return result }
+    if hist_string(result) { return -sync("error", result) }
+    result
+}
+
+priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Host } {
+    let kind = field(cmd, "type")
+    if kind == "note.edit" && !hist_string(get(cmd, "text")) { return hist_error("Missing note") }
+    if kind == "bot.update" && (!hist_string(get(cmd, "instructions")) || !hist_string(get(cmd, "model"))) {
+        return hist_error("Missing bot settings")
+    }
+    let result = hist_dispatch(state, cmd)
+    if result < 0 { return result }
+    if yes(sync("isArray", result)) { return hist_error("Unknown command") }
+    sync("assign", state, result)
+}
+
+priv fn hist_has(values: i32, id: str) -> bool needs { Host } {
+    for i in 0..Host.length(values) {
+        if text(Host.at(values, i)) == id { return true }
+    }
+    false
+}
+
+priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Host } {
+    let context = obj()
+    let memories = arr()
+    let grants = arr()
+    put(context, "memories", memories)
+    put(context, "grants", grants)
+    put(context, "member", flag(false))
+    let threads = get(state, "threads")
+    for i in 0..Host.length(threads) {
+        let room = Host.at(threads, i)
+        if field(room, "id") == threadId && hist_has(get(room, "botIds"), botId) {
+            put(context, "member", flag(true))
+            let cmd = obj()
+            setstr(cmd, "type", "recall")
+            setstr(cmd, "name", threadId)
+            setstr(cmd, "botId", botId)
+            let facts = hist_dispatch(state, cmd)
+            if facts < 0 { return facts }
+            if !yes(sync("isArray", facts)) { return hist_error("Invalid memory result") }
+            for j in 0..Host.length(facts) {
+                let fact = Host.at(facts, j)
+                Host.push(memories, get(fact, "text"))
+                let grant = field(fact, "grantId")
+                if !grant.is_empty() && !hist_has(grants, grant) { Host.push(grants, get(fact, "grantId")) }
+            }
+            break
+        }
+    }
+    context
+}

@@ -6,23 +6,29 @@ import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
 
 // This harness returns synthetic private records to the test only. No request leaves Miniflare.
 const bundle = await build({
-  bundle: true, write: false, format: 'esm',
+  bundle: true, write: false, format: 'esm', external: ['*.wasm'],
   stdin: { resolveDir: import.meta.dirname, contents: `
-    import { httpTransport } from './index.ts'
+    import { invoke } from '../../runtime/dist/bridge.mjs'
     import { installStreamSplits } from '../../provider/upstream.mjs'
     installStreamSplits(0)
     export default { async fetch(request) {
-      const [method, ...args] = await request.json()
-      if (method === 'call') args.push(() => {})
-      try { return Response.json({ result: await httpTransport[method](...args), target: args[0] }) }
-      catch (error) { return Response.json({ error: error.message, target: args[0] }) }
+      const [method, target, value, args] = await request.json()
+      const actor = { ctx: {}, env: {}, local: {} }
+      const entry = { begin: 'relay_mcp_begin', complete: 'relay_mcp_complete', list: 'relay_mcp_transport', call: 'relay_mcp_transport' }[method]
+      const input = method === 'call' ? { tool: value, args } : value
+      try { return Response.json({ result: await invoke(actor, entry, [target, input]), target }) }
+      catch (error) { return Response.json({ error: error.message, target }) }
     } }
   ` },
 })
 
 function worker(t, outboundService) {
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-12-01', outboundService,
+    modules: [
+      { type: 'ESModule', path: 'runtime/dist/transport.js', contents: bundle.outputFiles[0].text },
+      { type: 'CompiledWasm', path: 'runtime/dist/kernel.wasm' },
+      { type: 'CompiledWasm', path: 'plugins/dist/plugins.wasm' },
+    ], compatibilityDate: '2026-12-01', outboundService,
   }))
   t.after(() => mf.dispose())
   return async (...args) => (await mf.dispatchFetch('https://relay.test/', { method: 'POST', body: JSON.stringify(args) })).json()

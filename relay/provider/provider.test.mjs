@@ -4,15 +4,14 @@ import { test } from 'node:test'
 import { workerModules } from './worker-modules.mjs'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
-import { eventData } from '../sse.ts'
 
 const modules = await workerModules({
   stdin: { resolveDir: import.meta.dirname, contents: `
-    import { providerFor, credentialRequest } from './index.ts'
-    export { RelayCredentials } from './index.ts'
+    import { invoke } from '../runtime/dist/bridge.mjs'
+    export { RelayCredentials } from '../runtime/dist/worker.mjs'
     export default { async fetch(request, env) {
       const path = new URL(request.url).pathname
-      if (path.startsWith('/api/')) return credentialRequest(request, env)
+      if (path.startsWith('/api/')) return invoke({ env, local: {} }, 'relay_credential_route', [request])
       if (path.startsWith('/fixture')) env = { RELAY_FIXTURES: '1' }
       if (path.startsWith('/mock')) env = { CREDENTIALS: { getByName: () => ({ accessToken: () => 'subscription' }) } }
       const events = []
@@ -23,40 +22,62 @@ const modules = await workerModules({
           connection, connectionId: connection, name: 'note.post', description: 'Post', inputSchema: { type: 'object' }
         }))
         if (request.method === 'POST') Object.assign(input, await request.json())
-        const invoke = async (tool, args) => {
-          events.push({ connection: tool.connectionId, args })
+        const workspace = { invoke(assignment, step, connection, name, args) {
+          const tool = input.tools.find(t => t.connectionId === connection && t.name === name)
+          events.push({ connection, args })
           return tool.readOnly ? { id: 'read', status: 'completed', result: '63°F' } : { id: 'write', status: 'pending' }
+        } }
+        if (path.endsWith('/abort')) events.push = function(event) {
+          Array.prototype.push.call(this, event)
+          controller.abort()
         }
-        for await (const event of providerFor(env).stream(input, env, controller.signal, invoke)) {
-          events.push(event)
-          if (path.endsWith('/abort')) controller.abort()
-        }
+        const actor = { env: { ...env, WORKSPACES: { getByName: () => workspace } }, local: {} }
+        await invoke(actor, 'relay_stream', [input, controller.signal, events])
         return Response.json(events)
       } catch (error) { return Response.json({ events, error: error.message }, { status: 502 }) }
     } }
   ` },
 })
 
-test('SSE preserves data whitespace and UTF-8 across single-byte reads, and cancels open bodies', async () => {
-  let cancelled = 0
-  const body = new ReadableStream({
-    start(c) {
-      for (const byte of Buffer.from(':comment\r\ndata:  🌲\r\ndata\ndata:\tend\r\r')) c.enqueue(Uint8Array.of(byte))
-    },
-    cancel() { cancelled++ },
+test('SSE preserves data whitespace and UTF-8 across single-byte reads, and cancels open bodies', async t => {
+  // Keep the stream inside workerd so the HTTP transport cannot coalesce bytes.
+  const modules = await workerModules({ stdin: { resolveDir: import.meta.dirname, contents: `
+    import { invoke } from '../runtime/dist/bridge.mjs'
+    export default { async fetch(request) {
+      const bytes = new Uint8Array(await request.arrayBuffer())
+      const controller = new AbortController()
+      const events = []
+      let cancelled = 0, offset = 0, error
+      const body = new ReadableStream({
+        pull(c) {
+          if (offset < bytes.length) c.enqueue(Uint8Array.of(bytes[offset++]))
+          else controller.abort()
+        },
+        cancel() { cancelled++ },
+      }, { highWaterMark: 0 })
+      globalThis.fetch = () => new Response(body)
+      const env = { CREDENTIALS: { getByName: () => ({ accessToken: () => 'subscription' }) } }
+      const input = { bot: 'Scout', prompt: 'Hello', history: [], memories: [] }
+      try { await invoke({ env, local: {} }, 'relay_stream', [input, controller.signal, events]) }
+      catch (e) { error = e.name }
+      return Response.json({ events, cancelled, locked: body.locked, aborted: controller.signal.aborted, error })
+    } }
+  ` } })
+  const mf = new Miniflare(convertV4MiniflareOptions({ modules, compatibilityDate: '2026-06-01' }))
+  t.after(() => mf.dispose())
+  const read = async body => (await mf.dispatchFetch('https://relay.test/', { method: 'POST', body })).json()
+  const text = ' 🌲\n\n\tend'
+  const delta = `:comment\r\ndata:  {"type":"response.output_text.delta",\r\ndata\ndata:\t"delta":${JSON.stringify(text)}}\r\r`
+  const complete = 'data: {"type":"response.completed","response":{"output":[]}}\r\r'
+  assert.deepEqual(await read(delta + complete), {
+    events: [{ type: 'delta', text }], cancelled: 1, locked: false, aborted: false,
   })
-  for await (const value of eventData(body)) {
-    assert.equal(value, ' 🌲\n\n\tend')
-    break
-  }
-  assert.equal(body.locked, false)
-  const controller = new AbortController()
-  const idle = new ReadableStream({ cancel() { cancelled++ } })
-  const pending = eventData(idle, { signal: controller.signal }).next()
-  controller.abort()
-  await assert.rejects(pending, { name: 'AbortError' })
+  const idle = await read('')
+  assert.deepEqual(idle.events, [])
+  assert.equal(idle.error, 'AbortError')
+  assert.equal(idle.aborted, true)
   assert.equal(idle.locked, false)
-  assert.equal(cancelled, 2)
+  assert.equal(idle.cancelled, 1)
 })
 
 test('Responses handles mixed SSE endings and stops on cancellation, malformed or incomplete events', async t => {

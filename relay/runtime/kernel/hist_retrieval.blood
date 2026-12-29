@@ -1,0 +1,206 @@
+namespace relay.kernel
+
+priv fn hist_cursor_pattern() -> str { "^(0|[1-9][0-9]{0,8}):(0|[1-9][0-9]{0,8})$" }
+priv fn hist_date_pattern() -> str { "^\\d{4}-\\d{2}-\\d{2}$" }
+priv fn hist_zoom_pattern() -> str { "^[^:\\s]{1,128}(:[^:\\s]{1,128})?$" }
+
+priv fn hist_property(pattern: str, min: i32 = 0, max: i32 = 0) -> i32 needs { Host } {
+    let prop = obj()
+    setstr(prop, "type", "string")
+    if min > 0 { put(prop, "minLength", int(min)) }
+    if max > 0 { put(prop, "maxLength", int(max)) }
+    setstr(prop, "pattern", pattern)
+    prop
+}
+
+priv fn history_tools() -> i32 needs { Host } {
+    let tools = arr()
+    for name in ["history_search", "history_date", "history_zoom"] {
+        let tool = obj()
+        setstr(tool, "connectionId", "relay:history")
+        setstr(tool, "connection", "History")
+        setstr(tool, "name", name)
+        put(tool, "readOnly", flag(true))
+        let schema = obj()
+        setstr(schema, "type", "object")
+        put(schema, "additionalProperties", flag(false))
+        let props = obj()
+        put(schema, "properties", props)
+        let description = if name == "history_search" {
+            put(props, "query", hist_property("\\S", 1, 256))
+            put(schema, "required", parse("[\"query\"]"))
+            "Find case-insensitive literal text in originals. Zoom a result id for full text."
+        } else if name == "history_date" {
+            put(props, "date", hist_property(hist_date_pattern()))
+            put(props, "id", hist_property("^[^:\\s]+$", 1, 128))
+            put(schema, "minProperties", int(1))
+            "List originals on a UTC day (YYYY-MM-DD), or give only a message id for its exact UTC timestamp."
+        } else {
+            put(props, "id", hist_property(hist_zoom_pattern(), 0, 257))
+            put(schema, "required", parse("[\"id\"]"))
+            "Read an original message by id or expand an inclusive summary range firstRootId:lastRootId with replies."
+        }
+        put(props, "cursor", hist_property(hist_cursor_pattern()))
+        setstr(tool, "description", "${description} Repeat with the returned cursor to continue.")
+        put(tool, "inputSchema", schema)
+        Host.push(tools, tool)
+    }
+    tools
+}
+
+priv fn hist_high(value: i32, index: i32) -> bool needs { Host } {
+    let unit = num(sync("charCodeAt", value, int(index)))
+    unit >= 55296 && unit <= 56319
+}
+
+// Offsets are UTF-16 units; the budget counts escaped JSON bytes.
+priv fn hist_rows(messages: i32, zoom: bool, query: i32, cursor: i32) -> i32 needs { Host } {
+    let invalid = "Invalid history arguments."
+    let i: i32 = 0
+    let position: i32 = 0
+    if cursor > 1 {
+        i = num(Host.at(cursor, 1))
+        position = num(Host.at(cursor, 2))
+        if i >= Host.length(messages) || (position != 0 && (!zoom || position >= Host.length(get(Host.at(messages, i), "text")))) {
+            return js(invalid)
+        }
+    }
+    let rows = arr()
+    let used: i32 = 0
+    while i < Host.length(messages) && Host.length(rows) < 12 {
+        let m = Host.at(messages, i)
+        let value = get(m, "text")
+        let length = Host.length(value)
+        let offset = position
+        if query != 0 {
+            let hit = num(sync("literalIndex", value, query))
+            if hit > 120 { offset = hit - 120 }
+        }
+        if offset > 0 && hist_high(value, offset - 1) {
+            let unit = num(sync("charCodeAt", value, int(offset)))
+            if unit >= 56320 && unit <= 57343 {
+                if zoom { return js(invalid) }
+                offset -= 1
+            }
+        }
+        let limit: i32 = if zoom { 1000 } else { 640 }
+        let end = if length - offset > limit { offset + limit } else { length }
+        if end < length && hist_high(value, end - 1) { end -= 1 }
+        let row = obj()
+        put(row, "id", get(m, "id"))
+        setstr(row, "role", if field(m, "author") == "user" { "user" } else { "assistant" })
+        put(row, "date", hist_stamp(m))
+        put(row, "offset", int(offset))
+        put(row, "text", sync("slice", value, int(offset), int(end)))
+        used += hist_cost(row) + 1
+        let next = page(used, if zoom { 1 } else { 0 }, end, length)
+        if next < 0 { break }
+        Host.push(rows, row)
+        position = next
+        if position == 0 { i += 1 }
+    }
+    let result = obj()
+    put(result, "messages", rows)
+    if i < Host.length(messages) { setstr(result, "cursor", "${i}:${position}") }
+    sync("stringify", result)
+}
+
+priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
+    let invalid = "Invalid history arguments."
+    let unavailable = "History unavailable."
+    let zoom = name == "history_zoom"
+    let date = name == "history_date"
+    let search = name == "history_search"
+    if (!zoom && !date && !search) || args <= 1 || text(sync("typeof", args)) != "object" || yes(sync("isArray", args)) {
+        return js(invalid)
+    }
+    let keys = sync("keys", args)
+    let cursor: i32 = 0
+    let byId = zoom
+    for k in 0..Host.length(keys) {
+        let key = text(Host.at(keys, k))
+        if key == "cursor" {
+            let raw = get(args, key)
+            if !hist_string(raw) { return js(invalid) }
+            cursor = sync("match", raw, js(hist_cursor_pattern()))
+            if cursor <= 1 { return js(invalid) }
+        } else if key == "id" && !search { byId = true }
+        else if !(date && key == "date") && !(search && key == "query") { return js(invalid) }
+    }
+    let messages = arr()
+    let begin: i32 = 0
+    let stop = Host.length(turns)
+    let query = get(args, "query")
+    let day = get(args, "date")
+    if byId {
+        let id = get(args, "id")
+        if !hist_string(id) || !yes(sync("match", id, js(hist_zoom_pattern()), js("u"))) { return js(invalid) }
+        let ids = text(id).split(":")
+        if date && (ids.len() > 1 || Host.length(keys) != 1) { return js(invalid) }
+        if ids.len() == 1 {
+            for i in 0..stop {
+                let turn = Host.at(turns, i)
+                for j in 0..Host.length(turn) {
+                    let m = Host.at(turn, j)
+                    if field(m, "id") != ids[0] { continue }
+                    if date {
+                        let stamp = hist_stamp(m)
+                        if stamp <= 1 { return js(unavailable) }
+                        return stamp
+                    }
+                    Host.push(messages, m)
+                    return hist_rows(messages, zoom, 0, cursor)
+                }
+            }
+            return js(unavailable)
+        }
+        let first: i32 = -1
+        let last: i32 = -1
+        for i in 0..stop {
+            let root = field(Host.at(Host.at(turns, i), 0), "id")
+            if root == ids[0] { first = i }
+            if root == ids[1] { last = i }
+        }
+        if first < 0 || last < first { return js(unavailable) }
+        begin = first
+        stop = last + 1
+        let width = span(stop - begin, 4)
+        if width > 1 {
+            if cursor != 0 { return js(invalid) }
+            let children = arr()
+            while begin < stop {
+                let end = if width < stop - begin { begin + width } else { stop }
+                Host.push(children, js(hist_summary(turns, begin, end)))
+                begin = end
+            }
+            return sync("join", children, js("\n"))
+        }
+    } else if date {
+        if !hist_string(day) || !yes(sync("match", day, js(hist_date_pattern()))) || !text(sync("iso", day)).starts_with(text(day)) {
+            return js(invalid)
+        }
+    } else if !hist_string(query) || Host.length(query) > 512 || !yes(sync("trim", query)) ||
+        !yes(sync("match", query, js("^.{1,256}$"), js("su"))) { return js(invalid) }
+    for i in begin..stop {
+        let turn = Host.at(turns, i)
+        for j in 0..Host.length(turn) {
+            let m = Host.at(turn, j)
+            if date && !text(hist_stamp(m)).starts_with(text(day)) { continue }
+            if search && num(sync("literalIndex", get(m, "text"), query)) < 0 { continue }
+            Host.push(messages, m)
+        }
+    }
+    hist_rows(messages, zoom, query, cursor)
+}
+
+priv fn recall_for(state: i32, context: i32, task: i32, name: i32, args: i32) -> i32 needs { Host } {
+    if !yes(get(context, "member")) { return hist_error("History unavailable") }
+    let messages = get(state, "messages")
+    let prompt = field(task, "messageId")
+    let origin: i32 = -1
+    for i in 0..Host.length(messages) {
+        if field(Host.at(messages, i), "id") == prompt { origin = i; break }
+    }
+    let turns = hist_turns(state, context, field(task, "threadId"), origin, task)
+    hist_retrieve(turns, text(name), args)
+}

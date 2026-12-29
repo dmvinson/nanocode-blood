@@ -1,14 +1,15 @@
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { check, host } from './world-host.mjs'
-import { loadState } from './transcript.ts'
 import { load, syncDecision } from '../client/web/view.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
 
 const { default: schedules } = await import('./dist/schedules.wasm')
 const w = new WebAssembly.Instance(schedules).exports
 w.__wasm_call_ctors()
-const buffer = w.blood_alloc(16, 16)
+const capacity = 1024
+const buffer = w.blood_alloc(capacity, 16)
+const decoder = new TextDecoder()
 const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
 
 export function schedule(seed) {
@@ -67,7 +68,11 @@ export async function run(seed, faults) {
   const count = call => upstream.calls.filter(item => item === call).length
   let permitted = false, revision = 0
   function inspect() {
-    const { messages, runs, revision: next } = loadState(inbox.storage.kv)
+    // Inspect durable rows independently of the actor's own projection.
+    const kv = inbox.storage.kv
+    const { revision: next, messageCount, runCount } = kv.get('state')
+    const messages = Array.from({ length: messageCount }, (_, i) => kv.get(`message:${i}`))
+    const runs = Array.from({ length: runCount }, (_, i) => kv.get(`run:${i}`))
     check(next >= revision, 'durable revision decreased')
     revision = next
     check(runs.length === 1 && messages[0]?.clientId === 'phone-1', 'one durable prompt and run')
@@ -79,7 +84,47 @@ export async function run(seed, faults) {
     trace.push(['state', next, run.status, messages.length, count('tools/call')])
     return run
   }
-  async function settle() {
+  async function settle(phase) {
+    const size = w.interleave(seed, phase, buffer, capacity)
+    check(size > 0 && size <= capacity, 'invalid interleaving')
+    const steps = JSON.parse(decoder.decode(new Uint8Array(w.memory.buffer, buffer, size)))
+    const delayed = new Map()
+    for (const { action, peer } of steps) {
+      const client = peers[peer]
+      trace.push([phase, action, peer])
+      switch (action) {
+        case 'alarm': await world.tick(); break
+        case 'evict': await restart(); break
+        case 'restart':
+          delayed.delete(client)
+          client.restart()
+          break
+        case 'read': delayed.set(client, await request('state')); break
+        case 'poll': client.receive({ status: 200, state: await request('state') }); break
+        case 'deliver':
+          if (delayed.has(client)) {
+            const before = client.state
+            client.receive({ status: 200, state: delayed.get(client) })
+            check(client.state === before, 'older read replaced fresh snapshot')
+          }
+          break
+        case 'resend':
+          if (client.pending) {
+            const state = await request('command', client.next)
+            client.receive({ status: 200, state, chat: true, command: true, clientId: send.clientId })
+          }
+          break
+        default: check(false, 'unknown Blood action')
+      }
+      inspect()
+      if (client.state && (action === 'poll' || action === 'deliver' || action === 'resend')) {
+        const rows = client.screen().rows
+        for (const [i, message] of client.state.messages.entries()) {
+          check(rows[i].key === message.id, 'intermediate transcript order')
+        }
+        trace.push(['render', peer, rows])
+      }
+    }
     while (await world.tick()) inspect()
     return inspect()
   }
@@ -117,7 +162,7 @@ export async function run(seed, faults) {
     if (!ack) await request('command', phone.next) // restore a failed alarm, lose its reply
   } else phone.receive({ status: 200, state: ack, chat: true, command: true, clientId: send.clientId })
   await request('command', { ...send, text: 'different' }, 409)
-  let run = await settle()
+  let run = await settle(0)
   if (fault.has(13)) {
     check(run.status === 'failed' && !count('tools/call'), 'provider timeout is retryable')
     desktop.receive({ status: 200, state: await request('state') })
@@ -128,7 +173,7 @@ export async function run(seed, faults) {
     await request('command', command)
     await restart()
     desktop.receive({ state: await request('command', command), status: 200, chat: true, command: true, clientId: command.clientId })
-    run = await settle()
+    run = await settle(1)
   }
   check(run.status === 'waiting' && count('model') === 1, 'model awaits owner')
   const waiting = await request('state')
@@ -167,11 +212,11 @@ export async function run(seed, faults) {
     await restart()
     await request('mcp', decision, 400)
   }
-  const completed = await settle()
+  const completed = await settle(2)
   check(completed.status === 'completed', 'resume reaches completion')
   check(count('model') === 2 && count('tools/call') === Number(permitted), 'model and tool call budget')
   check(world.pushes === 1 && inbox.storage.kv.get('apns').length === Number(!fault.has(15)), 'push registration lifecycle')
-  if (offline) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true, clientId: send.clientId })
+  if (phone.pending) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true, clientId: send.clientId })
   const final = await request('state')
   const outcome = mode === 'reject' ? 'rejected' : !permitted ? 'invalidated' : fault.has(10) ? 'uncertain' : 'completed'
   check(final.mcp.requests.length === 1 && final.mcp.requests[0].status === outcome, 'durable tool outcome')
@@ -189,8 +234,8 @@ export async function run(seed, faults) {
   } else {
     for (const event of frames.frames.reverse()) decisionWeb = web.receive({ event, connected: true })
   }
-  check(decisionWeb.refresh && decisionWeb.target === final.revision, 'socket drives latest refresh')
-  if (fault.has(12)) {
+  check(decisionWeb.refresh === (web.state?.revision !== final.revision) && decisionWeb.target === final.revision, 'socket drives latest refresh')
+  if (fault.has(12) && decisionWeb.refresh) {
     // A GET begun before approval can land after the final socket hint.
     web.receive({ status: 200, state: waiting, connected: true })
     const catchUp = web.receive({ pollOK: true, connected: true })
@@ -203,9 +248,9 @@ export async function run(seed, faults) {
       check(poll.pollMs > 0, 'offline client schedules poll')
       world.advance(poll.pollMs)
     }
-    const since = client.state.revision
+    const since = client.state?.revision
     const status = since === final.revision ? 204 : 200
-    const result = client.receive({ status, state: await request(`state?since=${since}`, undefined, status) })
+    const result = client.receive({ status, state: await request(since === undefined ? 'state' : `state?since=${since}`, undefined, status) })
     check(!result.refresh, 'client caught up to advertised revision')
     if (fault.has(12)) {
       client.receive({ status: 200, state: waiting })

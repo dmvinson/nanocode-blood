@@ -1,4 +1,4 @@
 Workspace {
-    members: ["kernel", "schedules"]
+    members: ["kernel", "schedules", "dist/tardigrade/blood/atoms", "dist/tardigrade/blood/core", "dist/tardigrade/blood/agent", "dist/tardigrade/blood/libraries", "dist/tardigrade/blood/model"]
     toolchain: "0.0.26"
 }

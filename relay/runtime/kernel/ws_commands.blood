@@ -1,0 +1,191 @@
+namespace relay.kernel
+
+priv fn ws_statuses() -> [str; 6] {
+    ["queued", "running", "completed", "cancelled", "failed", "waiting"]
+}
+
+priv fn ws_status(task: i32) -> i32 needs { Host } {
+    let names = ws_statuses()
+    let status = field(task, "status")
+    for i in 0..names.len() { if names[i] == status { return i.to_i32() } }
+    -1
+}
+
+priv fn ws_status_name(index: i32) -> str {
+    let names = ws_statuses()
+    names[index.to_u64()].clone()
+}
+
+priv fn ws_attachment(file: i32) -> bool needs { Host } {
+    if file == 0 { return true }
+    let name = get(file, "name")
+    let kind = field(file, "type")
+    let data = get(file, "data")
+    if text(sync("typeof", name)) != "string" || Host.length(name) > 255 || !yes(sync("trim", name)) ||
+        (kind != "image/jpeg" && kind != "image/png" && kind != "text/plain") ||
+        text(sync("typeof", data)) != "string" || Host.length(data) > 174764 { return false }
+    let size = num(sync("base64Length", data))
+    size > 0 && size <= 131072
+}
+
+priv fn ws_message(state: i32, id: str, thread: i32, author: i32, body: i32) -> i32 needs { Host } {
+    let message = obj()
+    setstr(message, "id", id)
+    put(message, "threadId", thread)
+    put(message, "author", author)
+    put(message, "text", body)
+    put(message, "createdAt", sync("now"))
+    Host.push(get(state, "messages"), message)
+    message
+}
+
+priv fn ws_plan(state: i32, cmd: i32, receipt: i32, task: i32, prior: i32) -> Decision needs { Host } {
+    let kind = field(cmd, "type")
+    let send = kind == "message.send"
+    let create = send && receipt == 0
+    let client = if send || kind == "run.retry" { field(cmd, "clientId") } else { "" }
+    let thread = ws_find(get(state, "threads"), field(if send { cmd } else { task }, "threadId"))
+    let bot = if send || kind == "run.reassign" { ws_find(get(state, "bots"), field(cmd, "botId")) } else { 0 }
+    let ids = get(thread, "botIds")
+    let members = Vec.new<str>()
+    for i in 0..Host.length(ids).to_u64() { members.push(text(Host.at(ids, i.to_i32()))) }
+    let original = if send && receipt > 1 { ws_find(get(state, "messages"), client, "clientId") } else { 0 }
+    let file = if send { get(cmd, "attachment") } else { 0 }
+    let old = get(original, "attachment")
+    let body = if send { get(cmd, "text") } else { 0 }
+    let string_body = text(sync("typeof", body)) == "string"
+    let original_id = field(original, "id")
+    let same = original > 1 && yes(sync("same", get(original, "text"), body)) &&
+        yes(sync("same", get(old, "name"), get(file, "name"))) && yes(sync("same", get(old, "type"), get(file, "type"))) &&
+        (!yes(old) || yes(sync("same", kv("file:$original_id"), get(file, "data"))))
+    let id = if create { uuid() } else if receipt > 1 && !send && field(cmd, "runId") == field(receipt, "runId") {
+        field(receipt, "runId")
+    } else { field(prior, "id") }
+    let message = if create { uuid() } else { field(prior, "messageId") }
+    let fresh = if receipt == 0 && kind != "run.cancel" { uuid() } else { "" }
+    let step = get(prior, "step")
+    decide(RunCommand { kind, clientId: client, members, threadId: field(thread, "id"), botId: field(bot, "id"),
+        units: if string_body { Host.length(body) } else { -1 }, blank: !string_body || !yes(sync("trim", body)),
+        attached: yes(file), validFile: ws_attachment(file), receiptId: field(receipt, "runId"),
+        receiptBot: field(receipt, "botId"), originalThread: field(original, "threadId"), samePayload: same,
+        status: ws_status(task), invoking: prior > 1 && yes(kv("invoking:$id")), attempt: field(prior, "attempt"),
+        ledger: field(prior, "ledger"), step: if step > 1 { .Some(num(step).to_u64()) } else { .None },
+        runId: id, messageId: message, fresh })
+}
+
+priv fn ws_run(state: i32, cmd: i32, receipt: i32, request: i32, started: f64) -> i32 needs { Host } {
+    let send = field(cmd, "type") == "message.send"
+    let id = if receipt > 1 { field(receipt, "runId") } else if send { "" } else { field(cmd, "runId") }
+    let task = if id.is_empty() { 0 } else { ws_find(get(state, "runs"), id) }
+    let prior = if task > 1 && receipt == 0 { kv(id) } else { 0 }
+    match ws_plan(state, cmd, receipt, task, prior) {
+        .Reject(reason) => problem(reason.status, reason.error),
+        .Replay(replay) => {
+            let a = obj()
+            setstr(a, "id", replay.replay)
+            record(replay.event, "replay", a)
+            ws_reply(state, replay.wake, "")
+        },
+        .Commit(change) => {
+            let a = parse(std.json.encode(change.assignment))
+            let patch = parse(std.json.encode(change.patch))
+            let client = field(cmd, "clientId")
+            if send {
+                let mid = field(a, "messageId")
+                let thread = get(cmd, "threadId")
+                let message = ws_message(state, mid, thread, js("user"), get(cmd, "text"))
+                put(message, "clientId", get(cmd, "clientId"))
+                let file = get(cmd, "attachment")
+                if yes(file) {
+                    save("file:$mid", get(file, "data"))
+                    let meta = obj()
+                    put(meta, "name", get(file, "name"))
+                    put(meta, "type", get(file, "type"))
+                    setstr(meta, "data", "")
+                    put(message, "attachment", meta)
+                } else { put(message, "attachment", 0) }
+                put(patch, "id", get(a, "id"))
+                put(patch, "messageId", get(a, "messageId"))
+                put(patch, "threadId", thread)
+                Host.push(get(state, "runs"), patch)
+            } else {
+                if task <= 1 || prior <= 1 { return -sync("error", js("Missing run assignment")) }
+                Host.remove(task, "code")
+                Host.remove(task, "requestId")
+                let _ = sync("assign", task, patch)
+            }
+            if change.clearResume { drop_key("resume:$id") }
+            match change.receipt {
+                .Some(value) => save("client:$client", parse(std.json.encode(value))),
+                .None => {},
+            }
+            if change.wake { save(field(a, "id"), a) }
+            let auth = sync("header", request, js("X-Relay-Auth-Ms"))
+            if auth > 1 { record("auth", "ok", a, Host.numeric(auth), started) }
+            record(change.event, field(patch, "status"), a)
+            if field(patch, "status") == "cancelled" { checkpoint() }
+            let action: WsAction = if send { .Submit } else if change.event == "retry" { .Retry }
+                else if change.event == "cancel" { .Cancel } else { .Reassign }
+            ws_run_commit(state, field(a, "id"), action, field(a, "attempt"))
+            ws_reply(state, change.wake, change.stop)
+        },
+    }
+}
+
+priv fn ws_command(request: i32, started: f64) -> i32 needs { Host } {
+    let cmd = wait("json", request)
+    if cmd <= 1 { return problem(400, "Invalid command") }
+    let kind = field(cmd, "type")
+    if !allowed(kind, ws_fixtures()) { return problem(400, "Invalid command") }
+    let state = workspace_state()
+    let add = kind == "pack.add" || kind == "expense.add"
+    let client = get(cmd, "clientId")
+    let receipt: i32 = 0
+    if kind == "run.retry" || ((kind == "message.send" || add) && client != 0) {
+        if text(sync("typeof", client)) != "string" || !yes(sync("trim", client)) || Host.length(client) > 200 || !yes(sync("wellFormed", client)) {
+            return problem(400, "Invalid clientId")
+        }
+        receipt = kv("client:${text(client)}")
+        if receipt > 1 && (add || get(receipt, "type") != 0) {
+            if add && field(receipt, "type") == kind && yes(sync("same", get(receipt, "label"), get(cmd, "label"))) &&
+                (kind == "pack.add" || yes(sync("same", get(receipt, "cost"), get(cmd, "cost")))) { return ws_owner(state) }
+            return problem(409, "clientId already used")
+        }
+    }
+    if kind == "message.send" || kind == "run.retry" || kind == "run.cancel" || kind == "run.reassign" {
+        return ws_run(state, cmd, receipt, request, started)
+    }
+    let wake = false
+    if kind == "executor.read" {
+        let thread = ws_find(get(state, "threads"), field(cmd, "threadId"))
+        let ids = get(thread, "botIds")
+        if thread <= 1 || Host.length(ids) != 1 || field(thread, "id") != text(Host.at(ids, 0)) { return problem(403, "Select a private conversation") }
+        let id = get(thread, "id")
+        let _ = ws_message(state, uuid(), id, id, js("Things: 2 pending Big Sur tasks."))
+    } else {
+        let result = app_apply(state, cmd)
+        if result < 0 { return ws_error(result, "Invalid operation") }
+        if add && yes(client) {
+            let item = obj()
+            setstr(item, "type", kind)
+            put(item, "label", get(cmd, "label"))
+            put(item, "cost", if kind == "expense.add" { get(cmd, "cost") } else { 0 })
+            save("client:${text(client)}", item)
+        }
+        if kind == "memory.share" || kind == "memory.revoke" {
+            let bot = get(cmd, "botId")
+            let memory = field(cmd, "memoryId")
+            if kind == "memory.revoke" {
+                mcp_invalidate(text(bot), memory)
+                wake = ws_find(get(state, "runs"), "waiting", "status") > 1
+            }
+            let fact = ws_find(get(state, "memories"), memory)
+            let name = field(ws_find(get(state, "bots"), field(fact, "botId")), "name")
+            let body = if kind == "memory.share" { "I can now use a memory from $name in this conversation." }
+                else { "You revoked access to a memory from $name." }
+            let _ = ws_message(state, uuid(), bot, bot, js(body))
+        }
+    }
+    workspace_save(state)
+    ws_reply(state, wake, "")
+}

@@ -1,0 +1,112 @@
+namespace relay.kernel
+
+priv struct ProviderReply {
+    output: i32, shown: bool = false, calling: bool = false,
+    block: i32 = 0, index: i32 = 0, reason: str = "",
+    partial: i32, reasoning: i32, id: i32, name: i32, args: i32,
+}
+
+priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: str, label: str, token: i32, body: i32) -> i32 needs { Host } {
+    let timeout = sync("timeout", int(120000))
+    let signal = sync("any", run.signal, timeout)
+    if yes(sync("aborted", signal)) { return provider_error("Aborted") }
+    let url = if account == "anthropic" { "https://api.anthropic.com/v1/messages" }
+        else if account == "zen" { "https://opencode.ai/inference/openai/v1/chat/completions" }
+        else { "https://api.openai.com/v1/responses" }
+    let headers = obj()
+    if account == "anthropic" {
+        put(headers, "x-api-key", token)
+        setstr(headers, "anthropic-version", "2023-06-01")
+    } else {
+        let bearer = text(token)
+        setstr(headers, "authorization", "Bearer ${bearer}")
+    }
+    setstr(headers, "content-type", "application/json")
+    setstr(headers, "accept", "text/event-stream")
+    let init = obj()
+    setstr(init, "method", "POST")
+    setstr(init, "redirect", "manual")
+    put(init, "signal", signal)
+    put(init, "headers", headers)
+    put(init, "body", sync("stringify", body))
+    let res = wait("fetch", js(url), init)
+    if res < 0 {
+        if yes(sync("aborted", timeout)) && !yes(sync("aborted", run.signal)) { return provider_error("${label} request timed out") }
+        if account == "chatgpt" { return res }
+        return provider_error("${label} request failed")
+    }
+    if !yes(sync("prop", res, js("ok"))) {
+        let status = num(sync("prop", res, js("status")))
+        if status == 401 {
+            if account != "chatgpt" {
+                let rejected = rpc("CREDENTIALS", "chatgpt", "rejectKey", provider_args(js(account), token))
+                if rejected < 0 { return rejected }
+            }
+            return provider_error("Connect ${label} to continue")
+        }
+        return provider_error("${label} request failed (${status})")
+    }
+    let reader = sync("reader", res, signal)
+    if reader < 0 { return provider_error(if account == "chatgpt" { "Empty event stream" } else { "Incomplete ${label} reply" }) }
+    let result = provider_sse(mut run, mut reply, account, reader, signal)
+    let _ = sync("cancel", reader)
+    if result == 1 { return 0 }
+    if yes(sync("aborted", run.signal)) {
+        let reason = sync("prop", run.signal, js("reason"))
+        if reason > 1 { return -reason }
+        return provider_error("Aborted")
+    }
+    if yes(sync("aborted", timeout)) { return provider_error("${label} request timed out") }
+    if result < 0 && account == "chatgpt" { return result }
+    return provider_error("Incomplete ${label} reply")
+}
+
+// Frame raw bytes before decoding: CR dispatches immediately, even if its LF
+// arrives in another read. EOF never supplies an implicit blank line.
+priv fn provider_sse(mut run: ProviderRun, mut reply: ProviderReply, account: str, reader: i32, signal: i32) -> i32 needs { Host } {
+    let line = Vec.new<u8>()
+    let parser = tardigrade.model.SseParser.new()
+    let after_cr = false
+    let first = true
+    let size: i32 = 0
+    while !yes(sync("aborted", signal)) {
+        let chunk = wait("read", reader)
+        if yes(sync("aborted", signal)) { return provider_error("Aborted") }
+        if chunk <= 0 { return chunk }
+        let bytes = Vec.filled<u8>(Host.size(chunk).to_u64(), 0)
+        Host.read(chunk, mut bytes)
+        for i in 0..bytes.len() {
+            let byte = bytes[i]
+            if after_cr {
+                after_cr = false
+                if byte == 10 { continue }
+            }
+            size += 1
+            if size > 2097152 { return provider_error("Event too large") }
+            if byte != 10 && byte != 13 { line.push(byte); continue }
+            after_cr = byte == 13
+            if first && line.len() >= 3 && line[0] == 239 && line[1] == 187 && line[2] == 191 {
+                let clean = Vec.new<u8>()
+                clean.push_bytes(line[3..])
+                line = move clean
+            }
+            first = false
+            if line.len() == 0 { size = 0 }
+            line.push(10)
+            let frames = tardigrade.model.sse_push(mut parser, text(Host.string(line)))
+            line = Vec.new<u8>()
+            for j in 0..frames.len() {
+                if frames[j].data.is_empty() { continue }
+                if frames[j].data == "[DONE]" { return 0 }
+                let event = parse(frames[j].data)
+                if !provider_object(event) { return provider_error("Invalid event data") }
+                let result = if account == "zen" { provider_zen(mut run, mut reply, event) }
+                    else if account == "anthropic" { provider_claude(mut run, mut reply, event) }
+                    else { provider_chat(mut run, mut reply, event) }
+                if result != 0 { return result }
+                if yes(sync("aborted", signal)) { return provider_error("Aborted") }
+            }
+        }
+    }
+    provider_error("Aborted")
+}

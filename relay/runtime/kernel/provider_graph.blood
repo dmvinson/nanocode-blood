@@ -1,0 +1,89 @@
+namespace relay.kernel
+
+@derive(Copy, bind.Pack)
+priv enum ProviderPhase { Generate, Publish, Done }
+
+@derive(Copy, std.Json)
+priv enum ProviderReceipt { Generated, Published }
+
+impl tardigrade.Event for ProviderReceipt {
+    fn name(event: ProviderReceipt) -> str {
+        match event { .Generated => "Generated", .Published => "Published" }
+    }
+}
+
+impl tardigrade.Command for ProviderPhase {
+    fn name() -> str { "run" }
+}
+
+priv struct ProviderDriver {}
+
+impl tardigrade.Reduce<ProviderPhase, ProviderReceipt> for ProviderDriver {
+    fn reduce(phase: ProviderPhase, receipt: ProviderReceipt) -> ProviderPhase {
+        match receipt {
+            .Generated => if phase is .Generate { .Publish } else { phase },
+            .Published => if phase is .Publish { .Done } else { phase },
+        }
+    }
+}
+
+impl tardigrade.Effect<ProviderPhase, ProviderPhase> for ProviderDriver {
+    fn compute(phase: ProviderPhase) -> tardigrade.Output<ProviderPhase> {
+        match phase {
+            .Generate => tardigrade.Output.command(phase, "generate", phase),
+            .Publish => tardigrade.Output.command(phase, "publish", phase),
+            .Done => tardigrade.Output.view(phase),
+        }
+    }
+}
+
+// Only the generation receipt must survive a restart: assignment is the
+// initial command, and the existing done marker is the terminal tombstone.
+priv fn run_alarm() -> i32 needs { Host } {
+    if yes(kv("done")) { return wait("alarm.delete") }
+    let a = kv("assignment")
+    let armed = wait("alarm.set", Host.number(now() + 15000.0))
+    if armed < 0 { return armed }
+    let graph = tardigrade.Graph.new()
+    let state = graph.reduce("run", ProviderPhase.Generate, ProviderDriver {})
+    let _ = graph.effect("run", state, ProviderDriver {})
+    let output = kv("output")
+    let recovered = yes(output)
+    if recovered {
+        let stored = text(kv("provider.receipt"))
+        let bytes = std.buf.new<u8>()
+        let receipt: Option<tardigrade.EventRecord> = try {
+            let _ = std.enc.base64_decode(std.bytes.of_str(stored).view_of(), std.enc.Base64.Standard, mut bytes)?
+            Option.Some(atoms.unpack<tardigrade.EventRecord>(bytes.view_of())?)
+        } catch { _ => Option.None }
+        if receipt is .Some(record) { graph.replay([record.clone()]) }
+        // An output saved by an older worker already completed generation.
+        if graph.log_seq() == 0 { let _ = graph.send(state, ProviderReceipt.Generated) }
+    }
+    while !yes(kv("done")) {
+        let pending = graph.pending_effects()
+        if pending.len() != 1 { return provider_error("Invalid run checkpoint") }
+        let pos = pending[0].pos
+        if pos.port == "generate" && !yes(output) {
+            let controller = sync("abort.new")
+            put(sync("local"), "controller", controller)
+            let input = rpc("WORKSPACES", "owner", "claim", provider_args(a))
+            if input < 0 { return input }
+            if !yes(input) || yes(kv("done")) { return wait("alarm.delete") }
+            output = provider_stream(input, sync("signal", controller), a, 0)
+            if output <= 0 || yes(kv("done")) { return wait("alarm.delete") }
+            let record = graph.settle(pos, state, ProviderReceipt.Generated)
+            let packed = atoms.pack(record)
+            save("output", output)
+            save("provider.receipt", js(std.enc.base64_str(packed.view_of(), std.enc.Base64.Standard)))
+        } else if pos.port == "publish" && yes(output) {
+            let finished = rpc("WORKSPACES", "owner", "finish", provider_args(a, output, flag(recovered)))
+            if finished < 0 { return finished }
+            let _ = graph.settle(pos, state, ProviderReceipt.Published)
+            save("done", flag(true))
+            drop_key("output")
+            drop_key("provider.receipt")
+        } else { return provider_error("Invalid run checkpoint") }
+    }
+    wait("alarm.delete")
+}

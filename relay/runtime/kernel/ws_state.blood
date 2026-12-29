@@ -1,0 +1,104 @@
+namespace relay.kernel
+
+priv fn ws_fixtures() -> bool needs { Host } { env("RELAY_FIXTURES") == "1" }
+
+priv fn ws_index(rows: i32, id: str, key: str = "id") -> i32 needs { Host } {
+    for i in 0..Host.length(rows).to_u64() {
+        if field(Host.at(rows, i.to_i32()), key) == id { return i.to_i32() }
+    }
+    -1
+}
+
+priv fn ws_find(rows: i32, id: str, key: str = "id") -> i32 needs { Host } {
+    let index = ws_index(rows, id, key)
+    if index < 0 { return 0 }
+    Host.at(rows, index)
+}
+
+// KV scans are lexical. Put each row back at its numeric position.
+priv fn ws_rows(prefix: str, count: i32) -> i32 needs { Host } {
+    let entries = sync("kv.list", js(prefix))
+    let rows = arr()
+    for _ in 0..num(count).to_u64() { Host.push(rows, 0) }
+    let offset = int(prefix.len().to_i32())
+    for i in 0..Host.length(entries).to_u64() {
+        let pair = Host.at(entries, i.to_i32())
+        let index = text(sync("slice", Host.at(pair, 0), offset))
+        put(rows, index, Host.at(pair, 1))
+    }
+    rows
+}
+
+priv fn ws_runs(rows: i32, before: i32) -> i32 needs { Host } {
+    let values = arr()
+    for i in 0..Host.length(rows).to_u64() {
+        let row = Host.at(rows, i.to_i32())
+        let value = sync("stringify", row)
+        if before != 0 && !yes(sync("equal", value, Host.at(before, i.to_i32()))) { save("run:$i", row) }
+        Host.push(values, value)
+    }
+    values
+}
+
+priv fn ws_revision(state: i32) -> i32 needs { Host } {
+    let event = obj()
+    put(event, "revision", get(state, "revision"))
+    sync("stringify", event)
+}
+
+priv fn workspace_state() -> i32 needs { Host } {
+    let stored = kv("state")
+    let state = if stored > 1 { stored } else { initial_state(ws_fixtures()) }
+    if get(state, "messages") == 0 {
+        let count = get(state, "messageCount")
+        let runs = ws_rows("run:", get(state, "runCount"))
+        put(state, "messages", ws_rows("message:", count))
+        put(state, "runs", runs)
+        Host.remove(state, "messageCount")
+        Host.remove(state, "runCount")
+        let snapshot = sync("metadata", state)
+        put(snapshot, "count", count)
+        put(snapshot, "runs", ws_runs(runs, 0))
+    }
+    let runs = get(state, "runs")
+    for i in 0..Host.length(runs).to_u64() {
+        let task = Host.at(runs, i.to_i32())
+        if get(task, "messageId") <= 1 { put(task, "messageId", get(kv(field(task, "id")), "messageId")) }
+    }
+    put(sync("metadata", state), "actor", ws_load_image())
+    ws_project(state, ws_open(state))
+    let local = sync("local")
+    if !yes(get(local, "checkedLauncher")) {
+        let layout = sync("stringify", launcher(ws_fixtures()))
+        if !yes(sync("equal", kv("launcher"), layout)) {
+            workspace_save(state)
+            save("launcher", layout)
+        }
+        put(local, "checkedLauncher", flag(true))
+    }
+    state
+}
+
+priv fn workspace_save(state: i32) needs { Host } {
+    ws_commit(state, Vec.new<WsMove>())
+}
+
+priv fn ws_store(state: i32) needs { Host } {
+    let records = sync("assign", obj(), state)
+    Host.remove(records, "messages")
+    Host.remove(records, "runs")
+    // Snapshot data belongs only to this read/modify/write, never the owner view.
+    let snapshot = sync("metadata", state)
+    let messages = get(state, "messages")
+    let runs = get(state, "runs")
+    let count = int(Host.length(messages))
+    let start = if get(snapshot, "count") == 0 { 0 } else { num(get(snapshot, "count")) }
+    for i in start.to_u64()..Host.length(messages).to_u64() { save("message:$i", Host.at(messages, i.to_i32())) }
+    let previous = get(snapshot, "runs")
+    put(snapshot, "runs", ws_runs(runs, if previous == 0 { arr() } else { previous }))
+    put(snapshot, "count", count)
+    put(records, "messageCount", count)
+    put(records, "runCount", int(Host.length(runs)))
+    save("state", records)
+    let _ = sync("socket.broadcast", ws_revision(state))
+}

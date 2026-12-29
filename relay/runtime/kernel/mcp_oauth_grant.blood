@@ -1,0 +1,90 @@
+namespace relay.kernel
+
+priv fn mcp_oauth_exchange(client: i32, params: i32) -> i32 needs { Host } {
+    let url = mcp_endpoint(get(client, "tokenUrl"))
+    if url < 0 { return url }
+    let form = obj()
+    put(form, "client_id", get(client, "clientId"))
+    put(form, "resource", get(client, "resource"))
+    let _ = sync("assign", form, params)
+    let res = mcp_send(url, mcp_oauth_request(form, true))
+    if res < 0 { return res }
+    if !yes(sync("prop", res, js("ok"))) { return mcp_error("OAuth token exchange failed") }
+    let token = mcp_read(res, 0)
+    if token < 0 { return token }
+    let access = get(token, "access_token")
+    let refresh = get(token, "refresh_token")
+    let ttl = get(token, "expires_in")
+    if text(access).is_empty() || !yes(sync("match", access, js("^[-a-zA-Z0-9._~+/]+=*$"), js(""))) ||
+        text(sync("lower", js(field(token, "token_type")))) != "bearer" ||
+        (refresh != 0 && text(refresh).is_empty()) || (ttl != 0 && (text(sync("typeof", ttl)) != "number" ||
+        !Host.numeric(ttl).is_finite() || Host.numeric(ttl) <= 0.0)) {
+        return mcp_error("OAuth token exchange failed")
+    }
+    let grant = obj()
+    put(grant, "clientId", get(client, "clientId"))
+    put(grant, "resource", get(client, "resource"))
+    put(grant, "tokenUrl", get(client, "tokenUrl"))
+    put(grant, "access", access)
+    put(grant, "refresh", if refresh == 0 { get(params, "refresh_token") } else { refresh })
+    put(grant, "expires", if ttl == 0 { 0 } else { Host.number(now() + Host.numeric(ttl) * 1000.0) })
+    grant
+}
+
+// The manager consumes the pending record before exchanging a single-use code.
+priv fn mcp_complete(pending: i32, callbackUrl: str) -> i32 needs { Host } {
+    let raw = js(callbackUrl)
+    let url = sync("url", raw)
+    if !mcp_object(pending) || url <= 1 { return mcp_error("Invalid OAuth callback") }
+    let origin = field(url, "origin")
+    let path = field(url, "pathname")
+    let codes = sync("paramsAll", raw, js("code"))
+    let states = sync("paramsAll", raw, js("state"))
+    let issuers = sync("paramsAll", raw, js("iss"))
+    if yes(get(url, "username")) || yes(get(url, "password")) || yes(get(url, "hash")) ||
+        "${origin}${path}" != field(pending, "redirectUri") || Host.length(sync("paramsAll", raw, js("error"))) != 0 ||
+        Host.length(codes) != 1 || !yes(Host.at(codes, 0)) || !yes(get(pending, "state")) ||
+        Host.length(states) != 1 || text(Host.at(states, 0)) != field(pending, "state") ||
+        !(Host.numeric(get(pending, "expires")) > now()) || Host.length(issuers) > 1 ||
+        ((yes(get(pending, "requireIssuer")) || Host.length(issuers) > 0) &&
+         (Host.length(issuers) != 1 || text(Host.at(issuers, 0)) != field(pending, "issuer"))) {
+        return mcp_error("Invalid OAuth callback")
+    }
+    let params = obj()
+    setstr(params, "grant_type", "authorization_code")
+    put(params, "code", Host.at(codes, 0))
+    put(params, "redirect_uri", get(pending, "redirectUri"))
+    put(params, "code_verifier", get(pending, "verifier"))
+    let grant = mcp_oauth_exchange(pending, params)
+    if grant < 0 { return grant }
+    let auth = obj()
+    setstr(auth, "type", "oauth")
+    put(auth, "clientId", get(pending, "clientId"))
+    put(auth, "grant", grant)
+    let target = obj()
+    setstr(target, "type", "http")
+    put(target, "url", get(pending, "resource"))
+    put(target, "auth", auth)
+    target
+}
+
+priv fn mcp_credentials(auth: i32, url: i32) -> i32 needs { Host } {
+    let grant = get(auth, "grant")
+    if !yes(grant) || field(grant, "resource") != field(url, "href") ||
+        !yes(sync("equal", get(grant, "clientId"), get(auth, "clientId"))) { return mcp_error("Reconnect MCP OAuth") }
+    let expires = get(grant, "expires")
+    if expires != 0 && Host.numeric(expires) <= now() + 30000.0 {
+        let refresh = get(grant, "refresh")
+        if yes(refresh) {
+            let params = obj()
+            setstr(params, "grant_type", "refresh_token")
+            put(params, "refresh_token", refresh)
+            let rotated = mcp_oauth_exchange(grant, params)
+            if rotated < 0 { return rotated }
+            put(auth, "grant", rotated)
+            return rotated
+        }
+        if Host.numeric(expires) <= now() { return mcp_error("Reconnect MCP OAuth") }
+    }
+    grant
+}

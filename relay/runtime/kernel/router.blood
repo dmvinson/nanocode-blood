@@ -1,0 +1,90 @@
+namespace relay.kernel
+
+priv fn rpc(binding: str, id: str, method: str, args: i32) -> i32 needs { Host } {
+    let call = arr()
+    Host.push(call, js(method))
+    for i in 0..Host.length(args) { Host.push(call, Host.at(args, i)) }
+    wait("rpc", js(binding), js(id), call)
+}
+
+priv fn tool_output(name: str, request: i32) -> str needs { Host } {
+    let status = field(request, "status")
+    if status != "completed" { return "$name: $status. Check Approvals before retrying." }
+    let result = field(request, "result")
+    if result.is_empty() { "Tool completed." } else { result }
+}
+
+priv fn header(request: i32, name: str) -> str needs { Host } {
+    text(sync("header", request, js(name)))
+}
+
+priv fn owner(request: i32, url: i32) -> bool needs { Host } {
+    let team = env("ACCESS_TEAM")
+    let audience = env("ACCESS_AUD")
+    let email = env("OWNER_EMAIL")
+    let local = env("LOCAL_TOKEN")
+    let host = field(url, "hostname")
+    if team.is_empty() && audience.is_empty() && email.is_empty() && !local.is_empty() && (host == "localhost" || host == "127.0.0.1") {
+        if header(request, "Authorization") == "Bearer $local" { return true }
+        for cookie in header(request, "Cookie").split(";") {
+            if cookie.trim() == "relay_local=$local" { return true }
+        }
+        return false
+    }
+    let jwt = header(request, "Cf-Access-Jwt-Assertion")
+    if jwt.is_empty() || audience.is_empty() || email.is_empty() || !yes(sync("match", js(team), js("^[a-zA-Z0-9-]+$"))) { return false }
+    let issuer = "https://$team.cloudflareaccess.com"
+    let options = obj()
+    setstr(options, "issuer", issuer)
+    setstr(options, "audience", audience)
+    put(options, "algorithms", parse("[\"RS256\"]"))
+    put(options, "requiredClaims", parse("[\"exp\",\"sub\"]"))
+    let claims = wait("jwt.verify", js(jwt), js("$issuer/cdn-cgi/access/certs"), options)
+    claims > 1 && field(claims, "email") == email
+}
+
+@export("relay_fetch")
+pub fn route(request: i32) -> i32 needs { Host } {
+    let url = sync("url", sync("prop", request, js("url")))
+    let start = now()
+    if !owner(request, url) { return problem(401, "Owner sign-in required") }
+    let elapsed = now() - start
+    let path = field(url, "pathname")
+    let origin = field(url, "origin")
+    let method = text(sync("prop", request, js("method")))
+    if path == "/mcp-callback" && method == "GET" {
+        let cmd = obj()
+        setstr(cmd, "type", "oauth.callback")
+        put(cmd, "url", get(url, "href"))
+        let init = obj()
+        setstr(init, "method", "POST")
+        setstr(init, "body", json(cmd))
+        let args = arr()
+        Host.push(args, sync("request", js("$origin/api/mcp"), init))
+        let result = rpc("WORKSPACES", "owner", "fetch", args)
+        let headers = obj()
+        setstr(headers, "cache-control", "no-store")
+        setstr(headers, "referrer-policy", "no-referrer")
+        if result < 0 || !yes(sync("prop", result, js("ok"))) {
+            return sync("response", js("Could not connect. Return to Relay and restart sign-in."), int(400), headers)
+        }
+        setstr(headers, "location", "/#connections")
+        return sync("response", 1, int(303), headers)
+    }
+    if !path.starts_with("/api/") { return wait("assets", request) }
+    let source = header(request, "Origin")
+    if !source.is_empty() && source != origin { return problem(403, "Cross-origin request") }
+    if method == "POST" {
+        let media = header(request, "Content-Type")
+        if media != "application/json" && !media.starts_with("application/json;") { return problem(415, "Expected application/json") }
+    }
+    if path == "/api/credential" || path.starts_with("/api/credential/") { return credential_route(request) }
+    if (method == "GET" && (path == "/api/state" || path == "/api/events" || path == "/api/diagnostics")) ||
+        (method == "POST" && (path == "/api/command" || path == "/api/mcp" || path == "/api/notifications")) {
+        let args = arr()
+        let forwarded = if path == "/api/command" { sync("request.header", request, js("X-Relay-Auth-Ms"), Host.number(elapsed)) } else { request }
+        Host.push(args, forwarded)
+        return rpc("WORKSPACES", "owner", "fetch", args)
+    }
+    problem(404, "Unknown endpoint")
+}

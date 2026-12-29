@@ -6,7 +6,8 @@ export async function workerModules(options) {
     bundle: true, write: false, format: 'esm', external: ['cloudflare:workers', '*.wasm'], ...options,
   })
   return [
-    { type: 'ESModule', path: 'runtime/worker.js', contents: bundle.outputFiles[0].text },
+    { type: 'ESModule', path: 'runtime/dist/worker.js', contents: bundle.outputFiles[0].text },
     { type: 'CompiledWasm', path: 'runtime/dist/kernel.wasm' },
+    { type: 'CompiledWasm', path: 'plugins/dist/plugins.wasm' },
   ]
 }

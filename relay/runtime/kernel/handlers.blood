@@ -1,0 +1,40 @@
+namespace relay.kernel
+
+@export("relay_workspace_fetch")
+pub fn handle_workspace(request: i32) -> i32 needs { Host } { workspace_fetch(request) }
+@export("relay_workspace_alarm")
+pub fn handle_dispatch() -> i32 needs { Host } { workspace_alarm() }
+@export("relay_claim")
+pub fn handle_claim(a: i32) -> i32 needs { Host } { workspace_claim(a) }
+@export("relay_progress")
+pub fn handle_progress(a: i32, delta: i32) -> i32 needs { Host } { workspace_progress(a, delta) }
+@export("relay_recall")
+pub fn handle_recall(a: i32, name: i32, args: i32) -> i32 needs { Host } { workspace_recall(a, name, args) }
+@export("relay_invoke")
+pub fn handle_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Host } {
+    workspace_invoke(a, step, connection, tool, args)
+}
+@export("relay_finish")
+pub fn handle_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Host } { workspace_finish(a, output, recovered) }
+@export("notify")
+pub fn handle_notify(thread: i32, a: i32) -> i32 needs { Host } { notify_completion(text(thread), a) }
+
+@export("relay_enqueue")
+pub fn handle_enqueue(a: i32) -> i32 needs { Host } { run_enqueue(a) }
+@export("relay_cancel")
+pub fn handle_cancel() -> i32 needs { Host } { run_cancel() }
+@export("relay_run_alarm")
+pub fn handle_run() -> i32 needs { Host } { run_alarm() }
+
+@export("relay_credentials_init")
+pub fn handle_init() -> i32 needs { Host } { credentials_init() }
+@export("relay_credentials_fetch")
+pub fn handle_credentials(request: i32) -> i32 needs { Host } { credentials_fetch(request) }
+@export("callback")
+pub fn handle_callback(body: i32) -> i32 needs { Host } { credentials_callback(body) }
+@export("relay_access")
+pub fn handle_access() -> i32 needs { Host } { credentials_access() }
+@export("relay_key")
+pub fn handle_key(provider: i32) -> i32 needs { Host } { credentials_key(provider) }
+@export("relay_reject")
+pub fn handle_reject(provider: i32, key: i32) -> i32 needs { Host } { credentials_reject(provider, key) }

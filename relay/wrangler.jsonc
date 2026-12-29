@@ -1,6 +1,6 @@
 {
   "name": "relay-private",
-  "main": "runtime/index.ts",
+  "main": "runtime/dist/worker.mjs",
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": false,

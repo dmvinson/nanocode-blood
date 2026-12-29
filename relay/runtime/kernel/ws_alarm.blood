@@ -1,0 +1,72 @@
+namespace relay.kernel
+
+priv fn ws_bit(value: bool) -> i32 { if value { 1 } else { 0 } }
+
+priv fn ws_resume(request: i32) -> i32 needs { Host } {
+    let states = ["pending", "rejected", "invalidated", "uncertain", "running", "completed", "failed"]
+    let status = field(request, "status")
+    let id = field(request, "id")
+    let deciding = yes(get(sync("local"), "deciding:$id"))
+    for i in 0..states.len() {
+        if states[i] == status { return resume(i.to_i32(), ws_bit(deciding)) }
+    }
+    resume(-1, ws_bit(deciding))
+}
+
+priv fn workspace_alarm() -> i32 needs { Host } {
+    let state = workspace_state()
+    let runs = get(state, "runs")
+    let requests: i32 = 0
+    let resumed = Vec.new<WsMove>()
+    let deciding = false
+    for i in 0..Host.length(runs).to_u64() {
+        let task = Host.at(runs, i.to_i32())
+        let id = field(task, "id")
+        if field(task, "status") == "waiting" {
+            if requests == 0 { requests = get(mcp_snapshot(), "requests") }
+            let request = ws_find(requests, field(task, "requestId"))
+            if request == 0 { continue }
+            // An uncertain marker is final only once no live decision owns it.
+            let action = ws_resume(request)
+            if action == -1 { deciding = true }
+            if action != 1 { continue }
+            let pending = kv("pending:$id")
+            let saved = obj()
+            put(saved, "continuation", get(pending, "continuation"))
+            setstr(saved, "toolResult", tool_output(field(request, "tool"), request))
+            save("resume:$id", saved)
+            drop_key("pending:$id")
+            let a = kv(id)
+            record("approval", field(request, "status"), a)
+            if get(a, "ledger") <= 1 { put(a, "ledger", get(a, "attempt")) }
+            put(a, "attempt", sync("uuid"))
+            put(a, "step", get(pending, "step"))
+            save(id, a)
+            record("resume", "queued", a)
+            Host.remove(task, "requestId")
+            resumed.push(WsMove { index: i, action: .Resume, attempt: field(a, "attempt") })
+        }
+    }
+    if resumed.len() > 0 { ws_commit(state, resumed) }
+    let queued = ws_pending(state)
+    let count = Host.length(queued).to_u64()
+    if count == 0 && !deciding { return 0 }
+    // Arm redelivery before launching the batch. One failed RPC cannot stop the others.
+    let alarm = wait("alarm.set", Host.number(now() + 5000.0))
+    if alarm < 0 { return alarm }
+    let calls = Vec.new<i32>()
+    let starts = Vec.new<f64>()
+    for i in 0..count {
+        let a = Host.at(queued, i.to_i32())
+        let args = arr()
+        Host.push(args, js("enqueue"))
+        Host.push(args, a)
+        starts.push(now())
+        calls.push(sync("rpc.start", js("RUNS"), get(a, "attempt"), args))
+    }
+    for i in 0..count {
+        let failed = calls[i] < 0 || wait("settle", calls[i]) < 0
+        record("dispatch", if failed { "uncertain" } else { "ok" }, Host.at(queued, i.to_i32()), now() - starts[i])
+    }
+    0
+}

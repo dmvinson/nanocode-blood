@@ -1,0 +1,78 @@
+namespace relay.kernel
+
+// Invocation-scoped handles. Zero is undefined, one is null. A negative
+// result represents a host exception, inspect it before using the value.
+extern service Host {
+    fn string(bytes: [u8]) -> i32 = "cf_string"
+    fn size(value: i32) -> i32 = "cf_size"
+    fn read(value: i32, mut bytes: [u8]) = "cf_read"
+    fn number(value: f64) -> i32 = "cf_number"
+    fn numeric(value: i32) -> f64 = "cf_numeric"
+    fn flag(value: bool) -> i32 = "cf_flag"
+    fn truth(value: i32) -> bool = "cf_truth"
+    fn object() -> i32 = "cf_object"
+    fn array() -> i32 = "cf_array"
+    fn length(value: i32) -> i32 = "cf_length"
+    fn at(value: i32, index: i32) -> i32 = "cf_at"
+    fn push(array: i32, value: i32) = "cf_push"
+    fn get(obj: i32, key: [u8]) -> i32 = "cf_get"
+    fn set(obj: i32, key: [u8], value: i32) = "cf_set"
+    fn remove(obj: i32, key: [u8]) = "cf_remove"
+    fn sync(name: [u8], a: i32, b: i32, c: i32) -> i32 = "cf_sync"
+    fn wait(name: [u8], a: i32, b: i32, c: i32) -> i32 = "cf_wait"
+}
+
+priv fn js(s: str) -> i32 needs { Host } { Host.string(s) }
+priv fn text(h: i32) -> str needs { Host } {
+    let n = Host.size(h)
+    if n <= 0 { return "" }
+    let bytes = Vec.filled<u8>(n.to_u64(), 0)
+    Host.read(h, mut bytes)
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+priv fn get(h: i32, key: str) -> i32 needs { Host } { Host.get(h, key) }
+priv fn field(h: i32, key: str) -> str needs { Host } { text(get(h, key)) }
+priv fn put(h: i32, key: str, value: i32) needs { Host } { Host.set(h, key, value) }
+priv fn setstr(h: i32, key: str, value: str) needs { Host } { put(h, key, js(value)) }
+priv fn sync(op: str, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i32 needs { Host } { Host.sync(op, a, b, c) }
+priv fn wait(op: str, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i32 needs { Host } { Host.wait(op, a, b, c) }
+
+priv fn limited_text(request: i32, limit: i32) -> i32 needs { Host } {
+    let reader = sync("reader", request)
+    if reader < 0 { return reader }
+    let decoder = sync("decoder")
+    let remaining = limit
+    let body: str = ""
+    while true {
+        let chunk = wait("read", reader)
+        if chunk < 0 || Host.length(chunk) > remaining {
+            let _ = sync("cancel", reader)
+            return if chunk < 0 { chunk } else { 1 }
+        }
+        remaining -= Host.length(chunk)
+        body.push(text(sync("decode", decoder, chunk, flag(chunk != 0))))
+        if chunk == 0 { break }
+    }
+    let _ = sync("cancel", reader)
+    js(body)
+}
+priv fn obj() -> i32 needs { Host } { Host.object() }
+priv fn arr() -> i32 needs { Host } { Host.array() }
+priv fn int(n: i32) -> i32 needs { Host } { Host.number(n.to_f64()) }
+priv fn num(h: i32) -> i32 needs { Host } { Host.numeric(h).to_i32() }
+priv fn yes(h: i32) -> bool needs { Host } { Host.truth(h) }
+priv fn flag(v: bool) -> i32 needs { Host } { Host.flag(v) }
+priv fn json(h: i32) -> str needs { Host } { text(sync("stringify", h)) }
+priv fn parse(s: str) -> i32 needs { Host } { sync("parse", js(s)) }
+priv fn now() -> f64 needs { Host } { Host.numeric(sync("now")) }
+priv fn uuid() -> str needs { Host } { text(sync("uuid")) }
+priv fn env(key: str) -> str needs { Host } { text(sync("env", js(key))) }
+priv fn kv(key: str) -> i32 needs { Host } { sync("kv.get", js(key)) }
+priv fn save(key: str, value: i32) needs { Host } { let _ = sync("kv.put", js(key), value) }
+priv fn drop_key(key: str) needs { Host } { let _ = sync("kv.delete", js(key)) }
+priv fn response(body: i32, status: i32 = 200) -> i32 needs { Host } { sync("response.json", body, int(status)) }
+priv fn problem(status: i32, message: str) -> i32 needs { Host } {
+    let body = obj()
+    setstr(body, "error", message)
+    response(body, status)
+}

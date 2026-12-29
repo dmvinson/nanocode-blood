@@ -1,0 +1,92 @@
+namespace relay.kernel
+
+priv fn mcp_endpoint(value: i32) -> i32 needs { Host } {
+    let url = if mcp_http_string(value) { sync("url", value) } else { 0 }
+    if url <= 1 || field(url, "protocol") != "https:" || yes(get(url, "username")) || yes(get(url, "password")) ||
+        field(url, "href").contains("#") || !field(url, "hostname").contains(".") ||
+        mcp_http_matches(get(url, "hostname"), "(?:^|[.])(?:localhost|local|internal|[0-9]+)[.]?$") ||
+        get(get(url, "params"), "access_token") != 0 { return mcp_error("Invalid MCP endpoint") }
+    url
+}
+
+priv fn mcp_send(url: i32, init: i32) -> i32 needs { Host } {
+    if url < 0 { return url }
+    let options = sync("assign", obj(), init)
+    setstr(options, "redirect", "manual")
+    put(options, "signal", sync("timeout", int(15000)))
+    let reply = wait("fetch", get(url, "href"), options)
+    if reply < 0 { return mcp_error("MCP network request failed") }
+    reply
+}
+
+// Charge whole wire chunks before decoding. A CR dispatches immediately, even
+// if the optional LF arrives in a later chunk. EOF never dispatches an event.
+priv fn mcp_http_stream(reader: i32, id: i32) -> i32 needs { Host } {
+    let decoder = sync("decoder")
+    let remaining: i32 = 2097152
+    let line = Vec.new<u8>()
+    let data = Vec.new<u8>()
+    let after_cr = false
+    while true {
+        let chunk = wait("read", reader)
+        if chunk < 0 { return 0 }
+        if chunk == 0 && id != 0 { return 0 }
+        if chunk != 0 {
+            remaining -= Host.length(chunk)
+            if remaining < 0 { return 0 }
+        }
+        let decoded = sync("decode", decoder, chunk, flag(chunk != 0))
+        if decoded < 0 { return 0 }
+        let bytes = Vec.filled<u8>(Host.size(decoded).to_u64(), 0)
+        Host.read(decoded, mut bytes)
+        if id == 0 {
+            data.push_bytes(bytes)
+            if chunk == 0 { return sync("parse", Host.string(data)) }
+            continue
+        }
+        for i in 0..bytes.len() {
+            let byte = bytes[i]
+            if after_cr {
+                after_cr = false
+                if byte == 10 { continue }
+            }
+            if byte != 13 && byte != 10 { line.push(byte); continue }
+            after_cr = byte == 13
+            if line.len() == 0 {
+                if data.len() > 1 {
+                    let message = sync("parse", Host.string(data[..data.len() - 1]))
+                    if message < 0 { return 0 }
+                    if mcp_object(message) && yes(sync("equal", get(message, "id"), int(id))) && get(message, "method") == 0 {
+                        return message
+                    }
+                }
+                data.clear()
+            } else if line.len() >= 4 && line[0] == 100 && line[1] == 97 && line[2] == 116 && line[3] == 97 &&
+                (line.len() == 4 || line[4] == 58) {
+                if line.len() > 5 {
+                    let start: u64 = if line[5] == 32 { 6 } else { 5 }
+                    data.push_bytes(line[start..])
+                }
+                data.push(10)
+            }
+            line.clear()
+        }
+    }
+    0
+}
+
+priv fn mcp_read(response: i32, id: i32) -> i32 needs { Host } {
+    let header = text(sync("header", response, js("content-type")))
+    let mime = text(sync("lower", js(header.split(";")[0].trim())))
+    let sse = id != 0 && mime == "text/event-stream"
+    if !yes(sync("prop", response, js("body"))) || (!sse && mime != "application/json") {
+        return mcp_error("Invalid MCP content type")
+    }
+    let reader = sync("reader", response)
+    if reader > 1 {
+        let message = mcp_http_stream(reader, if sse { id } else { 0 })
+        let _ = sync("cancel", reader)
+        if message > 1 && mcp_object(message) { return message }
+    }
+    mcp_error("Invalid or incomplete MCP response")
+}

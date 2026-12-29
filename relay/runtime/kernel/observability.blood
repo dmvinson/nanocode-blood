@@ -1,0 +1,256 @@
+namespace relay.kernel
+
+// Only turn boundaries persist the in-memory tail. Diagnostic storage is optional.
+priv fn diag_events() -> i32 needs { Host } {
+    let local = sync("local")
+    let events = get(local, "diagnostics:v1")
+    if events == 0 {
+        events = kv("diagnostics:v1")
+        if events <= 1 || !yes(sync("isArray", events)) { events = arr() }
+        put(local, "diagnostics:v1", events)
+    }
+    events
+}
+
+priv fn diag_uuid(value: i32) -> bool needs { Host } {
+    text(sync("typeof", value)) == "string" && yes(sync("match", value,
+        js("^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-4[a-fA-F0-9]{3}-[89aAbB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$")))
+}
+
+priv fn diag_integer(n: f64) -> bool {
+    n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n
+}
+
+priv fn record(stage: str, outcome: str, assignment: i32 = 0, ms: f64 = -1.0, at: f64 = 0.0) needs { Host } {
+    if !yes(sync("match", js(stage), js("^(auth|send|retry|reassign|cancel|dispatch|claim|provider|firstDelta|progress|tool|approval|resume|publish|notification|mcp|sync|socket)$"))) { return }
+    if !yes(sync("match", js(outcome), js("^(ok|failed|partial|skipped|queued|started|recovered|replay|stale|connect|pending|rejected|invalidated|running|completed|uncertain|waiting|cancelled)$"))) { return }
+    let time = if at == 0.0 { now() } else { at }
+    if !diag_integer(time) { return }
+    let sample = obj()
+    put(sample, "at", Host.number(time))
+    setstr(sample, "stage", stage)
+    setstr(sample, "outcome", outcome)
+    let turn = yes(assignment)
+    if turn {
+        let id = get(assignment, "id")
+        let attempt = get(assignment, "attempt")
+        if !diag_uuid(id) || (attempt != 0 && !diag_uuid(attempt)) { return }
+        put(sample, "run", id)
+        if attempt != 0 { put(sample, "attempt", attempt) }
+    }
+    let events = diag_events()
+    let size = Host.length(events)
+    let ambient: i32 = 0
+    let oldest: i32 = -1
+    let elapsed = ms
+    let queued = stage == "claim" && outcome == "started"
+    for i in 0..size {
+        let event = Host.at(events, i)
+        if !yes(get(event, "run")) { ambient += 1; oldest = i }
+        if queued && field(event, "outcome") == "queued" && field(event, "attempt") == field(sample, "attempt") {
+            elapsed = time - Host.numeric(get(event, "at"))
+            queued = false
+        }
+    }
+    let index = evict(size, ambient, oldest, if turn { 1 } else { 0 })
+    if index == -2 { return }
+    if elapsed >= 0.0 && elapsed <= 86400000.0 && diag_integer(elapsed) {
+        put(sample, "ms", Host.number(elapsed))
+    }
+    let next = arr()
+    Host.push(next, sample)
+    for i in 0..size {
+        if i != index { Host.push(next, Host.at(events, i)) }
+    }
+    put(sync("local"), "diagnostics:v1", next)
+}
+
+priv fn diag_recent() -> i32 needs { Host } {
+    let time = now()
+    let events = diag_events()
+    let kept = arr()
+    for i in 0..Host.length(events) {
+        let event = Host.at(events, i)
+        let age = time - Host.numeric(get(event, "at"))
+        if age >= 0.0 && age < 86400000.0 { Host.push(kept, event) }
+    }
+    put(sync("local"), "diagnostics:v1", kept)
+    kept
+}
+
+priv fn checkpoint() needs { Host } {
+    save("diagnostics:v1", diag_recent())
+}
+
+priv fn diagnostics_response() -> i32 needs { Host } {
+    // Sort a copy; eviction and claim latency depend on insertion order.
+    let events = diag_recent()
+    let ordered = Vec.new<i32>()
+    for i in 0..Host.length(events) {
+        let event = Host.at(events, i)
+        let time = Host.numeric(get(event, "at"))
+        let j = ordered.len()
+        ordered.push(event)
+        while j > 0 && Host.numeric(get(ordered[j - 1], "at")) < time {
+            ordered[j] = ordered[j - 1]
+            j -= 1
+        }
+        ordered[j] = event
+    }
+    let sorted = arr()
+    for event in ordered { Host.push(sorted, event) }
+    let body = obj()
+    put(body, "events", sorted)
+    let headers = obj()
+    setstr(headers, "cache-control", "private, no-store")
+    sync("response.json", body, int(200), headers)
+}
+
+priv fn apns_devices() -> i32 needs { Host } {
+    let devices = kv("apns")
+    if devices == 0 || devices == 1 { return arr() }
+    devices
+}
+
+priv fn apns_token() -> i32 needs { Host } {
+    let team = env("APNS_TEAM_ID")
+    let kid = env("APNS_KEY_ID")
+    let key = env("APNS_PRIVATE_KEY")
+    if team.is_empty() || kid.is_empty() || key.is_empty() || env("APNS_TOPIC").is_empty() { return 0 }
+    let local = sync("local")
+    let cached = get(local, "apnsProvider")
+    let time = now()
+    if cached != 0 && field(cached, "team") == team && field(cached, "kid") == kid &&
+        field(cached, "key") == key && Host.numeric(get(cached, "expires")) > time {
+        return wait("settle", get(cached, "jwt"))
+    }
+    let header = obj()
+    setstr(header, "alg", "ES256")
+    setstr(header, "kid", kid)
+    let payload = obj()
+    setstr(payload, "iss", team)
+    put(payload, "iat", Host.number((time / 1000.0).to_u64().to_f64()))
+    // Publish before yielding so concurrent deliveries share one signature.
+    let pending = sync("deferred")
+    let entry = obj()
+    setstr(entry, "team", team)
+    setstr(entry, "kid", kid)
+    setstr(entry, "key", key)
+    put(entry, "expires", Host.number(time + 3000000.0))
+    put(entry, "jwt", get(pending, "promise"))
+    put(local, "apnsProvider", entry)
+    let jwt = wait("signJWT", js(key.replace("\\n", "\n")), header, payload)
+    if jwt <= 1 && yes(sync("same", entry, get(local, "apnsProvider"))) { Host.remove(local, "apnsProvider") }
+    let _ = sync("resolve", pending, if jwt <= 1 { 1 } else { jwt })
+    jwt
+}
+
+priv fn notifications_fetch(request: i32) -> i32 needs { Host } {
+    if text(sync("prop", request, js("method"))) != "POST" { return sync("response", 1, int(405)) }
+    let body = wait("json", request)
+    if body < 0 { return problem(400, "Invalid notification registration") }
+    let installation = get(body, "installation")
+    let token = get(body, "token")
+    if text(sync("typeof", installation)) != "string" ||
+        !yes(sync("match", installation, js("^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$"))) ||
+        (token != 1 && (text(sync("typeof", token)) != "string" || !yes(sync("match", token, js("^(?:[a-f0-9]{2}){16,256}$"))))) {
+        return problem(400, "Invalid notification registration")
+    }
+    if token != 1 && apns_token() <= 1 { return problem(503, "Notifications unavailable") }
+    let devices = apns_devices()
+    if devices < 0 { return devices }
+    let next = arr()
+    for i in 0..Host.length(devices) {
+        let device = Host.at(devices, i)
+        if field(device, "installation") != text(installation) && field(device, "token") != text(token) {
+            Host.push(next, device)
+        }
+    }
+    if token != 1 {
+        if Host.length(next) >= 32 { return problem(409, "Too many devices") }
+        let device = obj()
+        put(device, "installation", installation)
+        put(device, "token", token)
+        put(device, "registration", sync("uuid"))
+        Host.push(next, device)
+    }
+    let saved = sync("kv.put", js("apns"), next)
+    if saved < 0 { return saved }
+    sync("response", 1, int(204))
+}
+
+// Read again after delivery: a replacement registration must survive an old rejection.
+priv fn apns_remove(registration: str) needs { Host } {
+    let devices = apns_devices()
+    if devices < 0 { return }
+    let next = arr()
+    for i in 0..Host.length(devices) {
+        let device = Host.at(devices, i)
+        if field(device, "registration") != registration { Host.push(next, device) }
+    }
+    save("apns", next)
+}
+
+priv fn apns_deliver(threadId: str) -> str needs { Host } {
+    let initial = apns_devices()
+    if initial < 0 { return "failed" }
+    let topic = env("APNS_TOPIC")
+    if Host.length(initial) == 0 || topic.is_empty() { return "skipped" }
+    let jwt = apns_token()
+    if jwt < 0 { return "failed" }
+    if !yes(jwt) { return "skipped" }
+    let collapse = wait("sha256hex", js(threadId))
+    if collapse < 0 { return "failed" }
+    let base = if env("APNS_SANDBOX") == "1" { "https://api.sandbox.push.apple.com/3/device/" }
+        else { "https://api.push.apple.com/3/device/" }
+    let headers = obj()
+    let bearer = text(jwt)
+    setstr(headers, "authorization", "bearer ${bearer}")
+    setstr(headers, "apns-topic", topic)
+    setstr(headers, "apns-push-type", "alert")
+    put(headers, "apns-collapse-id", collapse)
+    setstr(headers, "content-type", "application/json")
+    let init = obj()
+    setstr(init, "method", "POST")
+    put(init, "headers", headers)
+    setstr(init, "body", "{\"aps\":{\"alert\":{\"title\":\"Relay\",\"body\":\"A task is complete.\"},\"sound\":\"default\"}}")
+    setstr(init, "redirect", "error")
+    let devices = apns_devices()
+    if devices < 0 { return "failed" }
+    let count = Host.length(devices)
+    if count == 0 { return "skipped" }
+    let requests = arr()
+    for i in 0..count {
+        put(init, "signal", sync("timeout", int(10000)))
+        let token = field(Host.at(devices, i), "token")
+        let request = sync("request", js("${base}${token}"), init)
+        if request < 0 { return "failed" }
+        Host.push(requests, request)
+    }
+    let results = wait("fetchAllSettled", requests)
+    if results < 0 { return "failed" }
+    let accepted: i32 = 0
+    for i in 0..count {
+        let reply = Host.at(results, i)
+        if reply <= 1 { continue }
+        if yes(sync("prop", reply, js("ok"))) { accepted += 1; continue }
+        let status = num(sync("prop", reply, js("status")))
+        let invalid = status == 410
+        if status == 400 {
+            let error = wait("json", reply)
+            invalid = error > 1 && field(error, "reason") == "BadDeviceToken"
+        }
+        if invalid { apns_remove(field(Host.at(devices, i), "registration")) }
+    }
+    if accepted == 0 { return "failed" }
+    if accepted == count { return "ok" }
+    "partial"
+}
+
+priv fn notify_completion(threadId: str, assignment: i32 = 0) -> i32 needs { Host } {
+    let started = now()
+    let outcome = apns_deliver(threadId)
+    record("notification", outcome, assignment, now() - started)
+    if outcome != "skipped" { checkpoint() }
+    js(outcome)
+}

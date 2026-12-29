@@ -15,20 +15,22 @@ let now = Date.UTC(2026, 11, 1)
 Date.now = () => now
 
 const { Workspace, Run, context } = await import('./simulation.mjs')
-const { initialState, summaryFor } = await import('../plugins/index.ts')
+const { invoke } = await import('./dist/bridge.mjs')
 const { default: kernel } = await import('./dist/kernel.wasm')
-const { coverSpans } = await import('./history.ts')
 
 // Bounded exhaustive check of every reachable cover up to 1M old turns.
 // For each head width the suffix must remain coverable, and every zoom
 // must strictly decrease the range and fit in four aligned children.
-const plan = new WebAssembly.Instance(kernel).exports
+const inert = Object.fromEntries(WebAssembly.Module.imports(kernel).map(({ name }) =>
+  [name, () => assert.fail(`unexpected host call: ${name}`)]))
+const plan = new WebAssembly.Instance(kernel, { env: inert }).exports
 for (let count = 1; count <= 1_000_000; count++) {
   let end = 0, slots = 8
-  for (const { start, width } of coverSpans(count)) {
-    assert.ok(slots > 0 && start === end && start % width === 0 && Number.isInteger(Math.log2(width) / 2))
-    assert.ok(count - start <= slots-- * width)
-    end += Math.min(width, count - start)
+  while (end < count) {
+    const width = plan.relay_span(count - end, slots)
+    assert.ok(slots > 0 && width > 0 && end % width === 0 && Number.isInteger(Math.log2(width) / 2))
+    assert.ok(count - end <= slots-- * width)
+    end += Math.min(width, count - end)
   }
   assert.equal(end, count)
   if (count > 4) {
@@ -38,7 +40,8 @@ for (let count = 1; count <= 1_000_000; count++) {
 }
 console.log('Verified contiguous aligned coverage and shrinking zoom for 1..1,000,000 turns')
 
-const legacy = initialState(true)
+const actor = { ctx: context(), env: {}, local: {} }
+const legacy = await invoke(actor, 'relay_initial_state', [true])
 const turns = 160 + draw() % 41
 const target = 2 + draw() % 12
 const query = `beacon${draw()}`
@@ -61,10 +64,11 @@ const claims = []
 const recalled = new Map()
 const ranges = text => [...text.matchAll(/history_zoom id=prompt-(\d+):prompt-(\d+)\]/g)].map(m => [Number(m[1]), Number(m[2])])
 const path = []
-async function* stream(input, env, signal, invoke) {
+class Disconnect extends Error {}
+async function* stream(input, invoke) {
   if (input.prompt === 'recall') {
     claims.push(input)
-    if (claims.length === 1) throw new Error('Injected disconnect after claim')
+    if (claims.length === 1) throw new Disconnect('Injected disconnect after claim')
     for (const [name, args] of Object.entries({ history_search: { query }, history_zoom: { id: original.id }, history_date: { date } })) {
       const tool = input.tools.find(t => t.connectionId === 'relay:history' && t.name === name)
       if (tool) recalled.set(name, (await invoke(tool, args)).result)
@@ -92,12 +96,40 @@ async function* stream(input, env, signal, invoke) {
   }
   yield { type: 'delta', text: `answer: ${input.prompt}` }
 }
+// A scripted provider can attempt unadvertised tools and disconnect after a
+// write. Keep enqueue/cancel durable and route every call through Workspace.
+class ScriptedRun extends Run {
+  async alarm() {
+    const kv = this.ctx.storage.kv
+    if (kv.get('done')) return super.alarm()
+    const assignment = kv.get('assignment')
+    const input = await workspace.claim(assignment)
+    if (!input) return
+    let step = assignment.step ?? 0
+    const toolCall = ({ connectionId, name }, args) => connectionId === 'relay:history'
+      ? workspace.recall(assignment, name, args)
+      : workspace.invoke(assignment, step++, connectionId, name, args)
+    const output = { text: '' }
+    try {
+      for await (const event of provider(input, toolCall)) {
+        if (event.type === 'delta') output.text += event.text
+        else output.approval = { requestId: event.requestId, continuation: event.continuation, step }
+      }
+    } catch (error) {
+      if (!(error instanceof Disconnect)) throw error
+      output.failed = true
+    }
+    await workspace.finish(assignment, output, false)
+    kv.put('done', true)
+  }
+}
+let provider = stream
 const env = {
-  RELAY_FIXTURES: '1', provider: { events: ['delta'], stream },
+  RELAY_FIXTURES: '1',
   WORKSPACES: { getByName: () => workspace },
   RUNS: { getByName(id) {
     if (!attempts.has(id)) attempts.set(id, context())
-    return new Run(attempts.get(id), env)
+    return new ScriptedRun(attempts.get(id), env)
   } },
 }
 let workspace = new Workspace(host, env)
@@ -130,7 +162,7 @@ const retry = await dispatch({ type: 'run.retry', runId: failed.id, clientId: `r
 await retry.deliver()
 await retry.deliver()
 
-// Run converts provider errors to failed tasks, so assert outside the stream.
+// Observe the durable task after the injected failure and retry.
 assert.equal(claims.length, 2)
 const state = await request()
 assert.equal(state.runs.find(r => r.id === failed.id).status, 'completed')
@@ -169,7 +201,7 @@ const secret = legacy.memories.find(m => m.id === share.memoryId).text
 await request({ type: 'memory.share', ...share })
 const observations = new Map()
 let echo, handle
-env.provider.stream = async function* (input, env, signal, invoke) {
+provider = async function* (input, invoke) {
   if (input.prompt === 'echo') {
     yield { type: 'delta', text: input.memories.join(' ') }
     return
@@ -226,7 +258,8 @@ for (const label of ['group', 'handoff', 'revoke', 'restart']) {
 }
 const owner = await request()
 assert.equal(owner.messages.find(m => m.id === echo.id).text, secret)
-assert.ok(!summaryFor(owner, 'writer', 'writer').includes(secret))
+const { memories, history } = await invoke(actor, 'relay_history_context', [owner, 'writer', 'writer'])
+assert.ok(![...memories, ...history.map(m => m.text)].join('\n').includes(secret))
 console.log('Denied group, reassigned DM, in-flight revoke and cold restart; owner original intact')
 
 // A provider checkpoint is opaque and can contain the prior zoom output.
@@ -236,12 +269,11 @@ await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 
 const connectionId = (await request()).mcp.connections[0].id
 await request({ type: 'grant', connectionId, botId: 'writer', tool: 'post_note', mode: 'ask' }, 'mcp')
 const continuations = []
-env.provider.events.push('approval')
-env.provider.stream = async function* (input, env, signal, invoke) {
+provider = async function* (input, invoke) {
   continuations.push(input.continuation)
   const zoom = await invoke(input.tools.find(t => t.name === 'history_zoom'), { id: echo.id })
   const write = await invoke(input.tools.find(t => t.name === 'post_note'), { text: zoom.result })
-  if (input.prompt === 'orphan') throw new Error('Disconnected before approval event')
+  if (input.prompt === 'orphan') throw new Disconnect('Disconnected before approval event')
   yield { type: 'approval', requestId: write.id, continuation: zoom.result }
 }
 await (await send('orphan', 'writer')).deliver()

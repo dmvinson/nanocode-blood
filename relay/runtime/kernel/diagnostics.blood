@@ -5,6 +5,11 @@ namespace relay.kernel
 // -1 appends without eviction, -2 drops the incoming sample.
 @export("relay_evict")
 pub fn relay_evict(size: i32, ambient: i32, oldest: i32, turn: i32) -> i32
+{
+    evict(size, ambient, oldest, turn)
+}
+
+priv fn evict(size: i32, ambient: i32, oldest: i32, turn: i32) -> i32
     ensures { r => r >= -2 && (r < 0 || r < size) }
 {
     if size < 0 || size > 128 || ambient < 0 || ambient > size { return -2 }

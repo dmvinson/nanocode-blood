@@ -10,7 +10,9 @@ globalThis.fetch = () => assert.fail('unexpected external I/O')
 
 // Exhaust the reachable summary domain of the compiled Blood policy. The
 // oldest ambient index ranges from count-1 (packed front) to size-1.
-const { relay_evict: evict } = new WebAssembly.Instance(kernel).exports
+const inert = Object.fromEntries(WebAssembly.Module.imports(kernel).map(({ name }) =>
+  [name, () => assert.fail(`unexpected host call: ${name}`)]))
+const { relay_evict: evict } = new WebAssembly.Instance(kernel, { env: inert }).exports
 let checked = 0
 for (let n = 0; n <= 128; n++) for (let count = 0; count <= Math.min(8, n); count++) {
   for (let last = count - 1; last < (count ? n : 0); last++) for (const turn of [0, 1]) {
@@ -48,23 +50,41 @@ async function replay(seed) {
   const delay = 1 + pick(500), chunks = 2 + pick(50)
   let calls = 0, drop = true
   const env = { LOCAL_TOKEN: secret, RELAY_FIXTURES: '1',
+    CREDENTIALS: { getByName: () => ({ accessToken: () => 'simulation' }) },
     WORKSPACES: { getByName: () => workspace }, RUNS: { getByName(id) {
-      if (!runs.has(id)) runs.set(id, new Run(host(), env))
+      if (!runs.has(id)) runs.set(id, new Run(host(), { ...env, RELAY_FIXTURES: '0' }))
       if (drop) { drop = false; return { enqueue: async () => { throw Error(secret) } } }
       return runs.get(id)
     } },
-    provider: { events: ['delta', 'approval'], async *stream(input, _, signal, invoke) {
-      calls++
-      now += delay
-      if (calls === 1) throw Error(pick(2) ? secret : 'Connect ChatGPT to continue')
-      if (calls === 2) {
-        const write = await invoke(input.tools.find(t => t.name === 'post_note'), { text: secret })
-        yield { type: 'approval', requestId: write.id, continuation: secret }
-        return
-      }
-      assert.equal(input.continuation, secret)
-      for (let i = 0; i < chunks; i++) { yield { type: 'delta', text: 'X' }; now += 211 }
-    } },
+  }
+  // Keep the account adapter and Run timing real. Advance the clock only as
+  // the consumer pulls each SSE frame, including the final completion.
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    const body = JSON.parse(init.body)
+    calls++
+    now += delay
+    if (calls === 1) throw Error(pick(2) ? secret : 'Connect ChatGPT to continue')
+    const output = []
+    if (calls === 2) {
+      const tool = body.tools[0].tools.find(t => t.description.includes(' / post_note:'))
+      output.push({ type: 'function_call', name: tool.name, call_id: secret, arguments: JSON.stringify({ text: secret }) })
+    } else {
+      assert.equal(body.input.at(-1).type, 'function_call_output')
+      assert.equal(body.input.at(-1).call_id, secret)
+    }
+    let sent = 0
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (sent) now += 211
+        const done = output.length || sent === chunks
+        const frame = done ? { type: 'response.completed', response: { output } }
+          : { type: 'response.output_text.delta', delta: 'X' }
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`))
+        if (done) controller.close()
+        sent++
+      },
+    }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } })
   }
   let workspace = new Workspace(ctx, env)
   const request = (path, body, headers = {}) => worker.fetch(new Request('http://localhost/api/' + path, {

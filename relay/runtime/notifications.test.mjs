@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { exportPKCS8, generateKeyPair, jwtVerify } from 'jose'
-import { notificationRequest, notifyCompletion } from './notifications.ts'
+import { Workspace, context } from './simulation.mjs'
 
 const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true })
 const env = {
@@ -13,13 +13,27 @@ const token = 'aa'.repeat(32)
 const other = 'bb'.repeat(32)
 
 function workspace() {
-  const data = new Map()
-  const ctx = { storage: { kv: { get: key => data.get(key), put: (key, value) => data.set(key, value) } } }
+  const ctx = context()
+  const actor = new Workspace(ctx, env)
+  const deliveries = []
+  ctx.waitUntil = task => deliveries.push(task)
   return {
-    register: (token, installation = phone, config = env) => notificationRequest(new Request('https://example.org/api/notifications', {
-      method: 'POST', body: JSON.stringify({ token, installation }),
-    }), ctx, config),
-    notify: (config = env) => notifyCompletion(ctx, config, 'private-thread'),
+    register(token, installation = phone, config = env) {
+      actor.env = config
+      return actor.fetch(new Request('https://example.org/api/notifications', {
+        method: 'POST', body: JSON.stringify({ token, installation }),
+      }))
+    },
+    async notify(config = env) {
+      actor.env = config
+      const response = await actor.fetch(new Request('https://example.org/api/command', {
+        method: 'POST', body: JSON.stringify({ type: 'message.send', threadId: 'scout', botId: 'scout', text: 'private' }),
+      }))
+      const assignment = ctx.storage.kv.get((await response.json()).runs.at(-1).id)
+      await actor.claim(assignment)
+      await actor.finish(assignment, { text: 'private', failed: false }, false)
+      await Promise.all(deliveries.splice(0))
+    },
   }
 }
 
@@ -40,26 +54,28 @@ test('only registered devices receive a generic alert with Apple provider token 
   assert.equal(push.mock.callCount(), 0)
   await notify()
   assert.equal(push.mock.callCount(), 1)
-  const [url, { method, headers, body }] = push.mock.calls[0].arguments
+  const [request] = push.mock.calls[0].arguments
+  const { url, method } = request
+  const headers = Object.fromEntries(request.headers)
   assert.equal(url, `https://api.push.apple.com/3/device/${other}`)
   assert.equal(method, 'POST')
   assert.equal(headers['apns-topic'], env.APNS_TOPIC)
   assert.equal(headers['apns-push-type'], 'alert')
   assert.match(headers['apns-collapse-id'], /^[a-f0-9]{64}$/)
-  assert.deepEqual(JSON.parse(body), { aps: { alert: { title: 'Relay', body: 'A task is complete.' }, sound: 'default' } })
+  assert.deepEqual(await request.json(), { aps: { alert: { title: 'Relay', body: 'A task is complete.' }, sound: 'default' } })
   assert.match(headers.authorization, /^bearer /)
   const { protectedHeader } = await jwtVerify(headers.authorization.slice(7), publicKey, {
     issuer: env.APNS_TEAM_ID, algorithms: ['ES256'], maxTokenAge: '1h',
   })
   assert.equal(protectedHeader.kid, env.APNS_KEY_ID)
   await notify({ ...env, APNS_SANDBOX: '1' })
-  assert.equal(push.mock.calls[1].arguments[0], `https://api.sandbox.push.apple.com/3/device/${other}`)
+  assert.equal(push.mock.calls[1].arguments[0].url, `https://api.sandbox.push.apple.com/3/device/${other}`)
   const rotated = { ...env, APNS_KEY_ID: 'replacement' }
   await Promise.all([notify(rotated), notify(rotated)])
-  const tokens = push.mock.calls.slice(2).map(call => call.arguments[1].headers.authorization)
+  const tokens = push.mock.calls.slice(2).map(call => call.arguments[0].headers.get('authorization'))
   assert.equal(tokens.length, 2)
-  assert.equal(tokens[0], tokens[1])
-  assert.notEqual(tokens[0], headers.authorization)
+  assert.ok(tokens[0] === tokens[1], 'concurrent deliveries should reuse the rotated provider token')
+  assert.ok(tokens[0] !== headers.authorization, 'rotation should invalidate the previous provider token')
   assert.equal((await register(null, phone, {})).status, 204)
   await notify()
   assert.equal(push.mock.callCount(), 4)
@@ -69,7 +85,7 @@ test('expired devices are removed, transient errors and refreshed registrations 
   const { register, notify } = workspace()
   await register(token)
   await register(other, crypto.randomUUID())
-  const push = t.mock.method(globalThis, 'fetch', async url => {
+  const push = t.mock.method(globalThis, 'fetch', async ({ url }) => {
     if (url.endsWith(token)) return new Response(null, { status: 410 })
     throw new Error('offline')
   })
@@ -77,7 +93,7 @@ test('expired devices are removed, transient errors and refreshed registrations 
   assert.equal(push.mock.callCount(), 2)
   push.mock.mockImplementation(async () => Response.json({ reason: 'BadDeviceToken' }, { status: 400 }))
   await notify()
-  assert.ok(push.mock.calls[2].arguments[0].endsWith(other))
+  assert.ok(push.mock.calls[2].arguments[0].url.endsWith(other))
   await notify()
   assert.equal(push.mock.callCount(), 3)
   await register(token)

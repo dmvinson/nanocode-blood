@@ -1,0 +1,161 @@
+namespace relay.kernel
+
+priv fn mcp_tool_record(name: str, description: str, schema: i32, readOnly: bool) -> i32 needs { Host } {
+    let tool = obj()
+    setstr(tool, "name", name)
+    setstr(tool, "description", description)
+    put(tool, "inputSchema", schema)
+    put(tool, "readOnly", flag(readOnly))
+    tool
+}
+
+priv fn mcp_demo_tools() -> i32 needs { Host } {
+    let methods = [
+        tardigrade.libraries.MethodSpec {
+            name: "weather", description: "Get the sample forecast for a city.",
+            parameters_json: tardigrade.libraries.Schema.object().req_str("city").finish(),
+            hints: tardigrade.libraries.MethodHints { read_only: true, destructive: false, open_world: false },
+        },
+        tardigrade.libraries.MethodSpec {
+            name: "post_note", description: "Simulate posting a note. Nothing is sent.",
+            parameters_json: tardigrade.libraries.Schema.object().req_str("text").finish(),
+        },
+    ]
+    let tools = arr()
+    for i in 0..methods.len() {
+        let method = methods[i]
+        let schema = parse(method.parameters_json)
+        if schema < 0 { return schema }
+        put(schema, "additionalProperties", flag(false))
+        Host.push(tools, mcp_tool_record(method.name, method.description, schema, method.hints.read_only))
+    }
+    tools
+}
+
+priv fn mcp_transport(target: i32, request: i32) -> i32 needs { Host } {
+    let kind = field(target, "type")
+    if kind == "http" { return mcp_http(target, request) }
+    if kind == "stdio" {
+        let args = arr()
+        Host.push(args, get(target, "server"))
+        if request == 0 {
+            let items = wait("service", js("MCP_STDIO"), js("list"), args)
+            if items < 0 { return items }
+            return mcp_add_tools(arr(), obj(), items, false)
+        }
+        Host.push(args, get(request, "tool"))
+        Host.push(args, get(request, "args"))
+        return wait("service", js("MCP_STDIO"), js("call"), args)
+    }
+    if request == 0 { return mcp_demo_tools() }
+    let tool = field(request, "tool")
+    let args = get(request, "args")
+    if tool == "weather" { return js("${field(args, "city")}: 63°F and foggy (sample forecast).") }
+    if tool == "post_note" { return js("Simulated note: ${field(args, "text")}") }
+    mcp_error("Unknown demo tool")
+}
+
+// Remote names are untrusted: reject duplicates rather than trapping in Catalog.new.
+priv fn mcp_add_tools(tools: i32, seen: i32, items: i32, http: bool) -> i32 needs { Host } {
+    if !mcp_array(items) { return mcp_error("Invalid MCP tools list") }
+    for i in 0..Host.length(items) {
+        let item = Host.at(items, i)
+        let name = field(item, "name")
+        let schema = get(item, "inputSchema")
+        if !mcp_object(item) || name.is_empty() || text(sync("trim", get(item, "name"))).is_empty() || get(seen, name) != 0 ||
+            field(schema, "type") != "object" || (http && !mcp_http_schema(schema)) { return mcp_error("Invalid MCP tool definition") }
+        let valid = sync("schema", schema)
+        if valid < 0 || !yes(valid) { return mcp_error("Tool discovery failed") }
+        let hint = if http { get(get(item, "annotations"), "readOnlyHint") } else { get(item, "readOnly") }
+        let tool = mcp_tool_record(name, field(item, "description"), schema, yes(sync("same", hint, flag(true))))
+        put(seen, name, tool)
+        Host.push(tools, tool)
+    }
+    tools
+}
+
+priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Host } {
+    let target = obj()
+    let name = ""
+    if field(cmd, "type") == "connect" {
+        name = text(sync("trim", js(field(cmd, "name"))))
+        let input = get(cmd, "target")
+        if name.is_empty() || !mcp_available(input) { return mcp_error("Invalid connection") }
+        let kind = field(input, "type")
+        setstr(target, "type", kind)
+        if kind == "stdio" { put(target, "server", get(input, "server")) }
+        if kind == "http" {
+            put(target, "url", get(input, "url"))
+            let auth = get(input, "auth")
+            let mode = field(auth, "type")
+            if mode == "oauth" {
+                // Never accept a grant or token endpoint from the owner command.
+                let client = obj()
+                setstr(client, "type", "oauth")
+                put(client, "clientId", get(auth, "clientId"))
+                put(target, "auth", client)
+                let started = mcp_begin(target, redirectUri)
+                if started < 0 { return started }
+                let pending = get(started, "pending")
+                let state = field(pending, "state")
+                if state.is_empty() { return mcp_error("Missing OAuth state") }
+                let saved = obj()
+                setstr(saved, "name", name)
+                put(saved, "pending", pending)
+                save("mcp:oauth:${state}", saved)
+                let reply = obj()
+                put(reply, "authorizeUrl", get(started, "authorizeUrl"))
+                return reply
+            }
+            if mode != "none" && mode != "bearer" && mode != "headers" { return mcp_error("Invalid authentication") }
+            put(target, "auth", auth)
+        }
+    } else {
+        let url = field(cmd, "url")
+        let parsed = sync("url", js(url))
+        if parsed <= 1 || env("RELAY_FIXTURES") == "1" { return mcp_error("Invalid authorization") }
+        let state = field(get(parsed, "params"), "state")
+        let saved = kv("mcp:oauth:${state}")
+        if state.is_empty() || saved <= 1 { return mcp_error("Invalid authorization") }
+        drop_key("mcp:oauth:${state}")
+        name = field(saved, "name")
+        target = mcp_complete(get(saved, "pending"), url)
+        if target < 0 || !mcp_available(target) { return mcp_error("Invalid authorization") }
+    }
+    let tools = mcp_transport(target, 0)
+    if tools < 0 { return tools }
+    let id = uuid()
+    let c = obj()
+    setstr(c, "id", id)
+    setstr(c, "name", name)
+    put(c, "kind", get(target, "type"))
+    setstr(c, "auth", if field(target, "type") == "http" { field(get(target, "auth"), "type") } else { "none" })
+    put(c, "tools", tools)
+    put(c, "grants", arr())
+    save("mcp:target:${id}", target)
+    save("mcp:connection:${id}", c)
+    mcp_changed()
+    obj()
+}
+
+priv fn mcp_refresh(id: str, target: i32) -> i32 needs { Host } {
+    let tools = mcp_transport(target, 0)
+    if tools < 0 { return mcp_error("Tool discovery failed") }
+    // Read after discovery: permissions can change while the server responds.
+    let c = kv("mcp:connection:${id}")
+    if c <= 1 { return mcp_error("Connection not found") }
+    let old = get(c, "tools")
+    let grants = get(c, "grants")
+    let keep = arr()
+    for i in 0..Host.length(grants) {
+        let grant = Host.at(grants, i)
+        let tool = field(grant, "tool")
+        if yes(sync("equal", mcp_tool(old, tool), mcp_tool(tools, tool))) { Host.push(keep, grant) }
+    }
+    mcp_revoke(.Catalog(id.clone(), old, tools))
+    put(c, "grants", keep)
+    put(c, "tools", tools)
+    save("mcp:connection:${id}", c)
+    mcp_changed()
+    obj()
+}

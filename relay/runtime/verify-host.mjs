@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { load, syncDecision } from '../client/web/view.mjs'
-import { loadState, saveState } from './transcript.ts'
+import '../plugins/wasm-loader.mjs'
+
+const { invoke } = await import('./dist/bridge.mjs')
 
 // The outbox may forget exactly the acknowledged command. Cross message and
 // retry evidence independently, including wrong author, target and stale ID.
@@ -49,32 +51,51 @@ for (const length of [0, 2, 11, 12]) for (const { n, mask } of edits) {
       put(key, value) { writes.push(key); rows.set(key, structuredClone(value)) },
       list: ({ prefix }) => [...rows.keys()].sort().filter(k => k.startsWith(prefix)).map(k => [k, structuredClone(rows.get(k))]),
     }
+    // Isolate transcript writes from the independent launcher migration.
+    const actor = { ctx: { storage: { kv }, getWebSockets: () => [] }, env: {}, local: { checkedLauncher: true } }
+    const snapshot = {}
+    const loadState = metadata => invoke(actor, 'relay_workspace_load', [metadata])
+    const saveState = (state, updates = [], metadata = snapshot) => invoke(actor, 'relay_workspace_save', [state, metadata, { updates }])
     const original = { revision: 1, messages: Array.from({ length }, (_, i) => ({ id: `m${i}` })),
-      runs: Array.from({ length: n }, (_, i) => ({ id: `r${i}`, status: 'queued' })) }
+      runs: Array.from({ length: n }, (_, i) => ({ id: `r${i}`, messageId: `m${i}`, status: 'queued' })) }
+    for (const { id, messageId } of original.runs) kv.put(id, { id, messageId, attempt: `attempt-${id}` })
     const expected = structuredClone(original)
     if (mode === 'legacy') kv.put('state', original)
-    else saveState(kv, original)
-    const current = mode === 'warm' ? original : loadState(kv)
+    else {
+      original.revision = 0
+      await saveState(original, [], mode === 'warm' ? snapshot : {})
+    }
+    const current = mode === 'warm' ? original : await loadState(snapshot)
     assert.deepEqual(current, expected)
-    for (const snapshot of [current, expected]) {
-      snapshot.revision++
-      for (const [i, run] of snapshot.runs.entries()) if (mask & (1 << i)) run.status = 'cancelled'
-      if (appendMessage) snapshot.messages.push({ id: 'new' })
-      if (appendRun) snapshot.runs.push({ id: 'new', status: 'running' })
+    const updates = []
+    for (const [index, run] of expected.runs.entries()) if (mask & (1 << index)) {
+      updates.push({ index, action: 'Cancel', attempt: '' })
+      run.status = 'cancelled'
+    }
+    if (appendMessage) for (const value of [current, expected]) value.messages.push({ id: 'new' })
+    if (appendRun) {
+      kv.put('new', { id: 'new', messageId: 'new', attempt: 'attempt-new' })
+      updates.push({ index: n, action: 'Submit', attempt: 'attempt-new' }, { index: n, action: 'Start', attempt: '' })
+      current.runs.push({ id: 'new', messageId: 'new', status: 'queued' })
+      expected.runs.push({ id: 'new', messageId: 'new', status: 'running' })
     }
     writes.length = 0
-    saveState(kv, current)
+    await saveState(current, updates)
+    expected.revision++
     const trace = JSON.stringify({ length, n, mask, mode, appendMessage, appendRun })
-    const changed = ['state']
+    const changed = ['state', 'ws:actor:1']
     for (const i of expected.messages.keys()) if (mode === 'legacy' || i >= length) changed.push(`message:${i}`)
     for (const i of expected.runs.keys()) if (mode === 'legacy' || i >= n || (mask & (1 << i))) changed.push(`run:${i}`)
     assert.deepEqual(writes.sort(), changed.sort(), trace)
-    assert.deepEqual(loadState(kv), expected, trace)
+    // Cold reads project checkpoint statuses, so also check the physical rows.
+    for (const [i, run] of expected.runs.entries()) assert.deepEqual(kv.get(`run:${i}`), run, trace)
+    assert.deepEqual(await loadState({}), expected, trace)
     transitions++
     writes.length = 0
-    saveState(kv, current)
-    assert.deepEqual(writes, ['state'], trace)
-    assert.deepEqual(loadState(kv), expected, trace)
+    await saveState(current)
+    expected.revision++
+    assert.deepEqual(writes.sort(), ['state', 'ws:actor:1'], trace)
+    assert.deepEqual(await loadState({}), expected, trace)
     transitions++
   }
 }

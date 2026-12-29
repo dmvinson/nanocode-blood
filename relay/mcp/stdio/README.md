@@ -19,7 +19,7 @@ Use offline servers that support Relay’s shared MCP `initialize` protocol thro
 
 ## Verify locally from `relay/`
 
-`bun test ./mcp/stdio/stdio.test.mjs` uses a real child process and substitutes local objects for Cloudflare bindings. To run those tests against the image and validate the service bundle with Docker and Buildx:
+Run `bun run build:worker` first to compile the Relay kernel and bindings. `bun test ./mcp/stdio/stdio.test.mjs` uses a real child process and substitutes local objects for Cloudflare bindings. To run those tests against the image and validate the service bundle with Docker and Buildx:
 
 ```sh
 docker build -t relay-stdio-test mcp/stdio

@@ -5,21 +5,20 @@
   "packageManager": "bun@1.4.4",
   "scripts": {
     "build": "bun run build:worker && bun run build:schedules && make -C client web",
-    "build:worker": "bun run build:kernel && sh plugins/build.sh",
+    "build:worker": "bun run build:kernel && sh plugins/build.sh && bun runtime/bindings.mjs",
     "build:schedules": "cd runtime && mkdir -p dist && blood build relay.schedules --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/schedules.wasm",
     "demo": "node demo.mjs",
     "check": "bun run build && bun run check:core && bun run check:cloudflare",
-    "check:core": "bun run verify && bun run typecheck && bun run test && bun runtime/history.sim.mjs 42 && bun runtime/replay-diagnostics.mjs 42 && bun run campaign --seeds 1000",
+    "check:core": "bun run verify && bun run test && bun runtime/history.sim.mjs 42 && bun runtime/replay-diagnostics.mjs 42 && bun run campaign --seeds 1000",
     "check:cloudflare": "sh isolation/check.sh && node --test provider/*.test.mjs mcp/transport/transport.test.mjs && node acceptance.mjs && bun run simulate:providers",
     "campaign": "bun runtime/campaign.mjs",
     "simulate:providers": "sh provider/scenarios/build.sh && node provider/stream-sim.mjs 42 && node provider/session-sim.mjs 42 && node provider/session-sim.mjs 42 local",
     "verify": "export BLOOD_NO_VERDICT_CACHE=1; (cd runtime && blood test --offline --engine native kernel/task_spec.blood) && (cd plugins && blood test --offline --seeds 64 domain/scenario_tests.blood) && bun runtime/verify.mjs",
     "simulate": "bun test --timeout 60000 -t 'seeded transcript simulation' ./runtime/tasks.test.mjs",
     "test": "(cd client && bun test ./view.test.mjs) && bun test --preload ./plugins/wasm-loader.mjs ./plugins/plugins.test.mjs && for f in mcp/manager/manager.test.mjs mcp/stdio/stdio.test.mjs runtime/notifications.test.mjs runtime/tasks.test.mjs; do bun test --timeout 60000 ./$f || exit 1; done",
-    "build:kernel": "cd runtime && mkdir -p dist && blood build relay.kernel --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/kernel.wasm",
+    "build:kernel": "cd runtime && sh tardigrade.sh && BLOOD_WASM_LD=$PWD/wasm-link.sh blood build relay.kernel --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/kernel.wasm",
     "dev": "bun run build:worker && bun client/build.mjs --dev",
     "watch:web": "make -C client watch",
-    "typecheck": "bun node_modules/typescript/bin/tsc --noEmit",
     "test:runtime": "bun test --timeout 60000 ./runtime/runtime.test.mjs"
   },
   "dependencies": {
@@ -27,10 +26,9 @@
     "jose": "6.3.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261225.1",
+    "astring": "^1.9.0",
     "esbuild": "0.28.2",
     "miniflare": "5.20261217.1",
-    "typescript": "7.1.2",
     "wrangler": "4.177.0"
   }
 }

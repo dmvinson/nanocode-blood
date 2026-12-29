@@ -1,0 +1,81 @@
+namespace relay.kernel
+
+priv fn mcp_http_envelope(id: i32, method: str, params: i32) -> i32 needs { Host } {
+    let message = obj()
+    setstr(message, "jsonrpc", "2.0")
+    if id != 0 { put(message, "id", int(id)) }
+    setstr(message, "method", method)
+    put(message, "params", params)
+    message
+}
+
+priv fn mcp_initialize() -> i32 needs { Host } {
+    let client = obj()
+    setstr(client, "name", "Relay")
+    setstr(client, "version", "1.0.0")
+    let params = obj()
+    setstr(params, "protocolVersion", "2025-11-25")
+    put(params, "capabilities", obj())
+    put(params, "clientInfo", client)
+    mcp_http_envelope(1, "initialize", params)
+}
+
+priv fn mcp_http_string(value: i32) -> bool needs { Host } {
+    text(sync("typeof", value)) == "string"
+}
+
+priv fn mcp_http_schema(schema: i32) -> bool needs { Host } {
+    if !mcp_object(schema) { return false }
+    let properties = get(schema, "properties")
+    if properties != 0 && !mcp_object(properties) { return false }
+    let required = get(schema, "required")
+    if required == 0 { return true }
+    if !mcp_array(required) { return false }
+    for i in 0..Host.length(required) {
+        if !mcp_http_string(Host.at(required, i)) { return false }
+    }
+    true
+}
+
+priv fn mcp_http_list(url: i32, headers: i32) -> i32 needs { Host } {
+    let tools = arr()
+    let names = obj()
+    let cursors = Vec.new<str>()
+    let params = obj()
+    while true {
+        let id = 2 + cursors.len().to_i32()
+        let page = mcp_http_post(url, headers, mcp_http_envelope(id, "tools/list", params), id)
+        if page < 0 { return page }
+        let added = mcp_add_tools(tools, names, get(page, "tools"), true)
+        if added < 0 { return added }
+        let cursor = get(page, "nextCursor")
+        if cursor == 0 { return tools }
+        let key = text(cursor)
+        if key.is_empty() || cursors.contains(key) || cursors.len() >= 39 {
+            return mcp_error("Invalid or excessive MCP pagination")
+        }
+        cursors.push(move key)
+        put(params, "cursor", cursor)
+    }
+    tools
+}
+
+priv fn mcp_http_result(result: i32) -> i32 needs { Host } {
+    if result < 0 { return result }
+    if yes(get(result, "isError")) { return mcp_error("MCP tool reported failure") }
+    let structured = get(result, "structuredContent")
+    if mcp_object(structured) { return sync("stringify", structured) }
+    let content = get(result, "content")
+    if !mcp_array(content) { return mcp_error("Invalid MCP tool result") }
+    let parts = Vec.new<str>()
+    for i in 0..Host.length(content) {
+        let item = Host.at(content, i)
+        if !mcp_object(item) || !mcp_http_string(get(item, "type")) { return mcp_error("Invalid MCP content") }
+        let kind = field(item, "type")
+        if kind == "text" {
+            if !mcp_http_string(get(item, "text")) { return mcp_error("Invalid MCP text") }
+            parts.push(field(item, "text"))
+        } else { parts.push("[${kind}]") }
+    }
+    js(std.text.join(parts, "\n"))
+}

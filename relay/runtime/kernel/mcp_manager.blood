@@ -1,0 +1,174 @@
+namespace relay.kernel
+
+priv fn mcp_error(message: str) -> i32 needs { Host } { -sync("error", js(message)) }
+priv fn mcp_array(value: i32) -> bool needs { Host } { yes(sync("isArray", value)) }
+priv fn mcp_object(value: i32) -> bool needs { Host } {
+    value > 1 && text(sync("typeof", value)) == "object" && !mcp_array(value)
+}
+
+priv fn mcp_contains(values: i32, name: str) -> bool needs { Host } {
+    for i in 0..Host.length(values) {
+        if text(Host.at(values, i)) == name { return true }
+    }
+    false
+}
+
+priv fn mcp_subset(ids: i32, grants: i32) -> bool needs { Host } {
+    for i in 0..Host.length(ids) {
+        if !mcp_contains(grants, text(Host.at(ids, i))) { return false }
+    }
+    true
+}
+
+priv fn mcp_servers() -> i32 needs { Host } {
+    let servers = sync("env", js("MCP_STDIO_SERVERS"))
+    if mcp_array(servers) && yes(sync("bound", js("MCP_STDIO"))) { return servers }
+    arr()
+}
+
+priv fn mcp_available(target: i32) -> bool needs { Host } {
+    let kind = field(target, "type")
+    if env("RELAY_FIXTURES") == "1" { return kind == "fixture" }
+    kind == "http" || (kind == "stdio" && text(sync("typeof", get(target, "server"))) == "string" &&
+        mcp_contains(mcp_servers(), field(target, "server")))
+}
+
+priv fn mcp_records(prefix: str) -> i32 needs { Host } {
+    let entries = sync("kv.list", js(prefix))
+    let records = arr()
+    for i in 0..Host.length(entries) { Host.push(records, Host.at(Host.at(entries, i), 1)) }
+    records
+}
+
+priv fn mcp_snapshot() -> i32 needs { Host } {
+    let result = obj()
+    let demo = env("RELAY_FIXTURES") == "1"
+    put(result, "connections", mcp_records("mcp:connection:"))
+    put(result, "requests", mcp_records("mcp:request:"))
+    put(result, "servers", if demo { arr() } else { mcp_servers() })
+    put(result, "fixtures", flag(demo))
+    result
+}
+
+priv fn mcp_changed() needs { Host } {
+    let state = workspace_state()
+    workspace_save(state)
+    let runs = get(state, "runs")
+    for i in 0..Host.length(runs) {
+        if field(Host.at(runs, i), "status") == "waiting" {
+            let _ = sync("alarm.start", sync("now"))
+            return
+        }
+    }
+}
+
+priv fn mcp_tool(tools: i32, name: str) -> i32 needs { Host } {
+    for i in 0..Host.length(tools) {
+        let tool = Host.at(tools, i)
+        if field(tool, "name") == name { return tool }
+    }
+    0
+}
+
+priv fn mcp_grant(grants: i32, bot: str, tool: str) -> i32 needs { Host } {
+    for i in 0..Host.length(grants) {
+        let grant = Host.at(grants, i)
+        if field(grant, "botId") == bot && field(grant, "tool") == tool { return i }
+    }
+    -1
+}
+
+// Only pending and uncertain have outgoing edges in the approval policy.
+priv fn mcp_step(request: i32, event: i32) -> bool needs { Host } {
+    let status = field(request, "status")
+    let source: i32 = if status == "pending" { 0 } else if status == "uncertain" { 3 } else { -1 }
+    let next = approval(source, event)
+    if next < 0 { return false }
+    let states = ["pending", "rejected", "invalidated", "uncertain", "running", "completed", "failed"]
+    setstr(request, "status", states[next.to_u64()])
+    true
+}
+
+priv enum McpRevocation {
+    Memory(str, str), Connection(str), Permission(str, str, str), Catalog(str, i32, i32)
+}
+
+priv fn mcp_matches(r: i32, change: McpRevocation) -> bool needs { Host } {
+    let connection = field(r, "connectionId")
+    let name = field(r, "tool")
+    match change {
+        .Memory(bot, memory) => field(r, "botId") == bot &&
+            (get(r, "memoryIds") <= 1 || mcp_contains(get(r, "memoryIds"), memory)),
+        .Connection(id) => connection == id,
+        .Permission(id, bot, tool) => connection == id && field(r, "botId") == bot && name == tool,
+        .Catalog(id, old, fresh) => connection == id && !yes(sync("equal", mcp_tool(old, name), mcp_tool(fresh, name))),
+    }
+}
+
+priv fn mcp_local(key: str) -> i32 needs { Host } {
+    let local = sync("local")
+    if get(local, key) == 0 { put(local, key, obj()) }
+    get(local, key)
+}
+
+priv fn mcp_revoke(change: McpRevocation) needs { Host } {
+    // In-flight preparations share the request object, never its invocation-local handle.
+    let preparing = mcp_local("mcpPreparing")
+    let keys = sync("keys", preparing)
+    for i in 0..Host.length(keys) {
+        let request = get(preparing, text(Host.at(keys, i)))
+        if mcp_matches(request, change) { let _ = mcp_step(request, 4) }
+    }
+    let requests = mcp_records("mcp:request:")
+    for i in 0..Host.length(requests) {
+        let request = Host.at(requests, i)
+        if mcp_matches(request, change) && mcp_step(request, 5) {
+            save("mcp:request:${field(request, "id")}", request)
+        }
+    }
+}
+
+priv fn mcp_invalidate(botId: str, memoryId: str) needs { Host } {
+    mcp_revoke(.Memory(botId.clone(), memoryId.clone()))
+}
+
+priv fn mcp_before(request: i32) -> bool needs { Host } {
+    if field(request, "status") == "invalidated" { return false }
+    Host.remove(mcp_local("mcpPreparing"), field(request, "connectionId"))
+    true
+}
+
+priv fn mcp_permission(cmd: i32, bots: i32) -> i32 needs { Host } {
+    let id = field(cmd, "connectionId")
+    let c = kv("mcp:connection:${id}")
+    if c <= 1 { return mcp_error("Connection not found") }
+    if field(cmd, "type") == "disconnect" {
+        drop_key("mcp:target:${id}")
+        drop_key("mcp:connection:${id}")
+        mcp_revoke(.Connection(id))
+    } else {
+        let bot = field(cmd, "botId")
+        let tool = field(cmd, "tool")
+        let mode = field(cmd, "mode")
+        let spec = mcp_tool(get(c, "tools"), tool)
+        if !mcp_contains(bots, bot) || spec == 0 || (mode != "off" && mode != "ask" && mode != "auto") ||
+            (mode == "auto" && !yes(get(spec, "readOnly"))) { return mcp_error("Invalid tool permission") }
+        let grants = get(c, "grants")
+        let index = mcp_grant(grants, bot, tool)
+        if index >= 0 {
+            if field(Host.at(grants, index), "mode") == mode { return obj() }
+            let _ = sync("splice", grants, int(index), int(1))
+        }
+        if mode != "off" {
+            let grant = obj()
+            setstr(grant, "botId", bot)
+            setstr(grant, "tool", tool)
+            setstr(grant, "mode", mode)
+            Host.push(grants, grant)
+        }
+        mcp_revoke(.Permission(id.clone(), bot, tool))
+        save("mcp:connection:${id}", c)
+    }
+    mcp_changed()
+    obj()
+}

@@ -2,17 +2,10 @@ namespace relay.kernel
 
 // Commit a complete serialized row or leave the cursor on it for the
 // next page. Only zoom continues within an original, in UTF-16 units.
-@export("relay_page")
-pub fn relay_page(used: i32, zoom: i32, end: i32, length: i32) -> i32 {
+priv fn page(used: i32, zoom: i32, end: i32, length: i32) -> i32 {
     if used > 8100 { return -1 }
     if zoom == 1 && end < length { return end }
     0
-}
-
-@export("relay_recent")
-pub fn relay_recent(remaining: i32, cost: i32) -> i32 {
-    if cost < 0 || cost > remaining { return -1 }
-    remaining - cost
 }
 
 // The smallest power of four that covers count in slots nodes. After one
@@ -20,6 +13,10 @@ pub fn relay_recent(remaining: i32, cost: i32) -> i32 {
 // stay the same or divide this one. Starting at zero keeps every node aligned.
 @export("relay_span")
 pub fn relay_span(count: i32, slots: i32) -> i32 {
+    span(count, slots)
+}
+
+priv fn span(count: i32, slots: i32) -> i32 {
     if count <= 0 || slots <= 0 { return -1 }
     loop (width: i32 = 1) {
         if (count - 1) / width < slots { break width }

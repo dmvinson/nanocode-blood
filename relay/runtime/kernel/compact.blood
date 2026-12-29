@@ -18,8 +18,7 @@ priv fn excerpt(text: [u8], limit: u64, mut out: Vec<u8>) {
 
 // The host sends one NUL-separated, permission-filtered span. Fold adjacent
 // turns four at a time, preserving the same partitions used by zoom.
-@export("relay_compact")
-pub fn compact(input: [u8], mut out: [u8]) -> i32 {
+priv fn compact(input: [u8], mut out: [u8]) -> i32 {
     let nodes = Vec.new<Vec<u8>>()
     let start: u64 = 0
     for i in 0..=input.len() {

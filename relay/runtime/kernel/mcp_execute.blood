@@ -1,0 +1,112 @@
+namespace relay.kernel
+
+priv fn mcp_reply(request: i32) -> i32 needs { Host } {
+    let reply = obj()
+    put(reply, "request", request)
+    reply
+}
+
+priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i32) -> i32 needs { Host } {
+    let memories = get(task, "memoryIds")
+    if memories <= 1 { memories = arr() }
+    if Host.length(memories) > 0 {
+        let context = context_for(workspace_state(), field(task, "threadId"), field(task, "botId"))
+        if context < 0 || !mcp_subset(memories, get(context, "grants")) { return mcp_error("Memory access changed") }
+    }
+    let deciding = field(cmd, "type") == "decide"
+    let request = obj()
+    if deciding {
+        request = kv("mcp:request:${field(cmd, "requestId")}")
+        if request <= 1 || text(sync("typeof", get(cmd, "approve"))) != "boolean" {
+            return mcp_error("Not a pending request")
+        }
+    } else {
+        setstr(request, "id", uuid())
+        put(request, "connectionId", get(cmd, "connectionId"))
+        put(request, "botId", get(cmd, "botId"))
+        put(request, "tool", get(cmd, "tool"))
+        put(request, "args", get(cmd, "args"))
+        put(request, "memoryIds", memories)
+        setstr(request, "status", "pending")
+    }
+    let id = field(request, "connectionId")
+    let bot = field(request, "botId")
+    let tool = field(request, "tool")
+    let args = get(request, "args")
+    let c = kv("mcp:connection:${id}")
+    if c <= 1 { return mcp_error("Connection not found") }
+    let grants = get(c, "grants")
+    let index = mcp_grant(grants, bot, tool)
+    let auto = index >= 0 && field(Host.at(grants, index), "mode") == "auto"
+    let spec = mcp_tool(get(c, "tools"), tool)
+    let event: i32 = if deciding { if yes(get(cmd, "approve")) { 2 } else { 3 } } else if auto { 1 } else { 0 }
+    if !mcp_step(request, event) { return mcp_error("Not a pending request") }
+    if !mcp_contains(bots, bot) || index < 0 || spec == 0 || (auto && !yes(get(spec, "readOnly"))) {
+        return mcp_error("Tool access denied")
+    }
+    let ledger = "mcp:invocation:${invocationKey}"
+    if !invocationKey.is_empty() {
+        let prior = text(kv(ledger))
+        if !prior.is_empty() {
+            let saved = kv("mcp:request:${prior}")
+            if field(saved, "connectionId") != id || field(saved, "botId") != bot || field(saved, "tool") != tool ||
+                !mcp_subset(get(saved, "memoryIds"), memories) || !yes(sync("equal", get(saved, "args"), args)) {
+                return mcp_error("Invocation changed during recovery")
+            }
+            return mcp_reply(saved)
+        }
+    }
+    if args == 0 { return mcp_error("Invalid tool arguments") }
+    let valid = sync("schema", get(spec, "inputSchema"), args)
+    if valid < 0 || !yes(valid) { return mcp_error("Invalid tool arguments") }
+    if !invocationKey.is_empty() { save(ledger, get(request, "id")) }
+    let key = "mcp:request:${field(request, "id")}"
+    if field(request, "status") == "uncertain" {
+        // Commit the no-replay marker before dispatch. Only live HTTP setup is revocable.
+        save(key, request)
+        mcp_changed()
+        let preparing = mcp_local("mcpPreparing")
+        if field(target, "type") == "http" { put(preparing, id, request) }
+        let result = mcp_transport(target, request)
+        Host.remove(preparing, id)
+        if result >= 0 {
+            put(request, "result", result)
+            let _ = mcp_step(request, 7)
+        } else if yes(get(spec, "readOnly")) { let _ = mcp_step(request, 6) }
+    }
+    save(key, request)
+    mcp_changed()
+    mcp_reply(request)
+}
+
+priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, task: i32) -> i32 needs { Host } {
+    let kind = field(cmd, "type")
+    if kind == "connect" || kind == "oauth.callback" {
+        let result = mcp_connect(cmd, redirectUri)
+        if result < 0 { return mcp_error("Could not connect to MCP server") }
+        return result
+    }
+    if kind == "disconnect" || kind == "grant" { return mcp_permission(cmd, bots) }
+    if kind != "refresh" && kind != "call" && kind != "decide" { return mcp_error("Invalid MCP command") }
+    let id = if kind == "decide" { field(kv("mcp:request:${field(cmd, "requestId")}"), "connectionId") }
+        else { field(cmd, "connectionId") }
+    if id.is_empty() { return mcp_error("Unknown connection or request") }
+
+    // Serialize token rotation per connection. Revocation never joins this queue.
+    let queue = mcp_local("mcpQueue")
+    let previous = get(queue, id)
+    let ticket = sync("deferred")
+    put(queue, id, ticket)
+    if previous > 1 { let _ = wait("settle", get(previous, "promise")) }
+    let target = kv("mcp:target:${id}")
+    let reply = if !mcp_available(target) { mcp_error("Server unavailable in this workspace") } else {
+        let result = if kind == "refresh" { mcp_refresh(id, target) }
+            else { mcp_invoke(cmd, bots, target, invocationKey, task) }
+        // A refresh may succeed before an RPC fails. Never restore a disconnected target.
+        if kv("mcp:connection:${id}") > 1 { save("mcp:target:${id}", target) }
+        result
+    }
+    if yes(sync("same", get(queue, id), ticket)) { Host.remove(queue, id) }
+    let _ = sync("resolve", ticket)
+    reply
+}
