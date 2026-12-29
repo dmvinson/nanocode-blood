@@ -4,6 +4,10 @@ namespace relay.kernel
 // neither publish partial output nor finish, even after a reassignment.
 @export("relay_transition")
 pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
+    transition(status, event, current)
+}
+
+priv fn transition(status: i32, event: i32, current: i32) -> i32 {
     if current != 1 { return -1 }
     if status == -1 && event == 0 { return 0 } // submit
     if (status == 3 || status == 4) && event == 9 { return 0 } // retry
@@ -20,23 +24,14 @@ pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
     -1
 }
 
-// A receipt belongs to the original send or retry, never the latest attempt.
-// 0 conflicts, 1 replays, 2 also repairs a lost dispatch alarm.
-@export("relay_receipt")
-pub fn relay_receipt(retry: i32, original_retry: i32, same: i32, status: i32) -> i32 {
-    if retry != original_retry || same != 1 { return 0 }
-    if status == 0 { return 2 }
-    1
-}
-
 // -2: wait was already committed but its alarm may have been lost.
 @export("relay_publish")
 pub fn relay_publish(status: i32, current: i32, approval: i32, same_request: i32, failed: i32) -> i32 {
     if approval == 1 {
         if status == 5 && same_request == 1 { return -2 }
-        return relay_transition(status, 7, current)
+        return transition(status, 7, current)
     }
-    relay_transition(status, if failed == 1 { 6 } else { 5 }, current)
+    transition(status, if failed == 1 { 6 } else { 5 }, current)
 }
 
 // Request states use the ABI order in policy.ts. Only a live preparation

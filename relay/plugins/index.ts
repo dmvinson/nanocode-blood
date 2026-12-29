@@ -1,5 +1,6 @@
 import type { AppCommand, Launcher, Plugin, State } from '../contract.ts'
 import { historyFor, visibleTurns } from '../runtime/history.ts'
+import { dispatchJson } from '../runtime/blood.ts'
 import module from './dist/plugins.wasm'
 
 // Presentation only. The installed Blood view owns routes, live values and actions.
@@ -43,25 +44,12 @@ function dispatch(state: State, command: AppCommand | Recall): Records | Recalle
     records.pack = records.pack.map(item => ({ ...item, label: item.label.trim() }))
   }
   const { type, ...args } = command
-  const input = new TextEncoder().encode(JSON.stringify({ records, command: {
+  // A tailored list expands up to 100 labels into records with IDs and check states.
+  const result = dispatchJson(module, 'relay_dispatch', { records, command: {
     name: '', botIds: [], itemId: '', campId: '', text: '', botId: '', memoryId: '',
     approvalId: '', label: '', cost: 0, expenseId: '', ...args, kind: type,
     uid: CREATES_IDS.has(type) ? crypto.randomUUID() : '',
-  } }))
-  // A fresh instance owns all scratch memory for this synchronous call.
-  const wasm = new WebAssembly.Instance(module).exports as {
-    memory: WebAssembly.Memory
-    blood_alloc(size: number, align: number): number
-    relay_dispatch(ptr: number, length: number, out: number, capacity: number): number
-  }
-  const ptr = wasm.blood_alloc(input.length, 16)
-  // A tailored list expands up to 100 labels into records with IDs and check states.
-  const capacity = input.length * 2 + (type === 'pack.create' ? 10240 : 2048)
-  const out = wasm.blood_alloc(capacity, 16)
-  new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input)
-  const length = wasm.relay_dispatch(ptr, input.length, out, capacity)
-  if (length <= 0) throw new Error('Invalid plugin input or output')
-  const result = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, out, length)))
+  } }, type === 'pack.create' ? 10240 : 2048)
   if (typeof result === 'string') throw new Error(result)
   return result
 }

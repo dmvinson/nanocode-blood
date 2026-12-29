@@ -1,11 +1,11 @@
 import type { ProviderInput, State } from '../contract'
 import kernel from './dist/kernel.wasm'
 import { policy } from './policy'
+import { exchange } from './blood'
 
 type Turn = State['messages']
 type History = ProviderInput['history']
 const encoder = new TextEncoder()
-const decoder = new TextDecoder('utf-8', { fatal: true })
 
 // A reply may arrive after a later prompt. Anchor the cutoff at its parent,
 // so recovering an older assignment never exposes future turns.
@@ -30,16 +30,7 @@ function summarize(turns: Turn[]) {
     const text = turn.map(m => `${m.author}: ${m.text}`).join(' ')
     return (text.length > 1024 ? text.slice(0, 512) + text.slice(-512) : text).replace(/[\x00-\x1f]/g, ' ')
   }).join('\0'))
-  const wasm = new WebAssembly.Instance(kernel).exports as {
-    memory: WebAssembly.Memory
-    blood_alloc(size: number, align: number): number
-    relay_compact(ptr: number, length: number, out: number, capacity: number): number
-  }
-  const ptr = wasm.blood_alloc(bytes.length, 16)
-  const out = wasm.blood_alloc(512, 16)
-  new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes)
-  const length = wasm.relay_compact(ptr, bytes.length, out, 512)
-  const excerpt = decoder.decode(new Uint8Array(wasm.memory.buffer, out, length))
+  const excerpt = exchange(kernel, 'relay_compact', bytes, 512)
   const dates = first.createdAt == null || last.createdAt == null ? '' :
     ` ${new Date(first.createdAt).toISOString()} to ${new Date(last.createdAt).toISOString()}`
   return `[${turns.length} turns${dates}; history_zoom id=${first.id}:${last.id}]\n${excerpt}`

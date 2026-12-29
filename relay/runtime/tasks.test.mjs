@@ -397,6 +397,61 @@ test('a provider failure before publishing approval leaves the retry cancellable
   assert.equal(cancelled.runs[0].status, 'cancelled')
 })
 
+test('reassignment fences the open stream even when the replacement has the same DM grants', async t => {
+  let now = 1700000000000, serial = 0
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
+  let opened
+  const { request, workspace, latest } = setup(async function* (input, env, signal, invoke) {
+    yield { type: 'delta', text: 'Reading' }
+    const close = Promise.withResolvers()
+    const call = (name, args) => invoke(input.tools.find(tool => tool.name === name), args)
+    opened.resolve({ close: close.resolve, search: () => call('history_search', { query: 'Itinerary' }),
+      weather: city => call('weather', { city }) })
+    yield { type: 'delta', text: await close.promise }
+  })
+  async function start() {
+    await workspace.alarm()
+    opened = Promise.withResolvers()
+    const run = latest()
+    const done = run.alarm()
+    const stream = await Promise.race([opened.promise, done])
+    assert.ok(stream, 'provider must open before the alarm finishes')
+    return { ...stream, done, assignment: run.ctx.storage.kv.get('assignment') }
+  }
+  await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
+  const connectionId = (await request()).mcp.connections[0].id
+  await request({ type: 'grant', connectionId, botId: 'scout', tool: 'weather', mode: 'auto' }, 'mcp')
+  const send = { type: 'message.send', threadId: 'scout', botId: 'scout' }
+  const prior = await request({ ...send, text: 'Itinerary' })
+  await request({ type: 'run.cancel', runId: prior.runs.at(-1).id })
+  const sent = await request({ ...send, text: 'Trip' })
+  const old = await start()
+  // Keep DM membership and tool permissions valid so only the attempt can fence these RPCs.
+  await request({ type: 'run.reassign', runId: sent.runs.at(-1).id, botId: 'scout' })
+  const current = await start()
+  assert.notEqual(old.assignment.attempt, current.assignment.attempt)
+  const running = await request()
+  assert.equal(running.runs.at(-1).status, 'running')
+  assert.equal(running.runs.at(-1).text, 'Reading')
+  assert.equal(await workspace.claim(old.assignment), null)
+  await assert.rejects(old.search(), /Inactive assignment/)
+  await assert.rejects(old.weather('Monterey'), /Inactive assignment/)
+  now += 250 // let the late delta pass the Run's progress throttle
+  old.close(' stale')
+  await old.done
+  assert.deepEqual(await request(), running)
+  assert.match((await current.search()).result, /Itinerary/)
+  const weather = await current.weather('Carmel')
+  assert.match(weather.result, /Carmel/)
+  current.close(` ${weather.result}`)
+  await current.done
+  const final = await request()
+  assert.equal(final.runs.at(-1).status, 'completed')
+  assert.deepEqual(final.mcp.requests.map(r => r.id), [weather.id])
+  assert.deepEqual(final.messages.slice(sent.messages.length).map(m => m.text), [`Reading ${weather.result}`])
+})
+
 test('connect failure retries the same message; DM handoff receives only the prompt', async () => {
   const inputs = []
   const { request, workspace, latest } = setup(async function* (input) {

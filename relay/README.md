@@ -2,6 +2,14 @@
 
 Messages and Apps use the same owner-only Cloudflare workspace. The browser and Apple hosts render a shared Blood client. Blood also compiles to WebAssembly for task transitions and app rules. The Worker handles authentication, storage, alarms, and provider I/O.
 
+## Chat command boundary
+
+`Workspace.fetch` reads the matching receipt, run, assignment and thread in one synchronous storage turn. It sends `relay_command` just the relevant IDs, membership, lock, text measurements and payload comparisons. Message text, attachment bytes, credentials and provider checkpoints stay outside this call. The Worker still loads the whole transcript for the owner view.
+
+`runtime/kernel/command.blood` chooses one outcome for send, retry, cancel and reassign. Rejection returns an HTTP error without a write. Replay can request a wakeup without replacing an attempt. A commit supplies a run patch, assignment, optional receipt and instructions to discard a checkpoint, wake the queue or stop the previous attempt. The Worker applies the writes before yielding. A successful plan does not guarantee that Cloudflare accepted the alarm.
+
+`runtime/blood.ts` handles the buffer exchange for these commands, plugin dispatch and history compaction. Each call gets its own scratch memory. `runtime/policy.ts` shares one instance for scalar calls that do not allocate.
+
 ## Try the local build
 
 Use Bun 1.4.4, Make, Clang and LLD (including `wasm-ld`), and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). Keep the compiler's `std-store` next to its executable and add that directory to `PATH`. From `relay/`:
@@ -77,6 +85,8 @@ The campaign samples one chat and approval journey with selected interleavings. 
 ## What the checks cover
 
 `bun run verify` checks the production Blood transition function against an independent protocol for all 140 combinations of state, event and attempt validity. Every reachable state has a path to completion. This assumes the host reports attempt validity correctly and preserves state on rejection. It does not guarantee fair scheduling or eventual delivery.
+
+The same gate checks 504 command cases: seven source states, three membership arrangements, two invocation lock states and twelve command/receipt combinations. It checks that only a matching receipt can replay, only queued replays wake the queue, and replacement attempts preserve the invocation ledger. This finite model assumes valid host projections, fixed IDs and a valid text payload. It does not verify storage or JSON decoding.
 
 The bounded gate also checks 1,280 recall observations for one fact, two possible recipients and an unknown identity, plus 120 simulated-send transitions for one proposal. It checks 5,184 Wasm receipt decisions against initial, newer, equal and older snapshots, and 1,824 transcript transitions including legacy migration and positions 2 and 10. Storage assumes synchronous copying, complete saves, append-only messages and stable run positions. These counts cover the specified finite domains only. A missing or incomplete verdict fails the gate.
 

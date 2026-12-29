@@ -1,0 +1,107 @@
+namespace relay.kernel
+
+// The host reads one run, one receipt and one thread. Text, binary data and
+// provider checkpoints stay in storage; equality is exact, not a digest.
+@derive(std.Json)
+priv struct RunCommand {
+    kind: str, runId: str = "", botId: str = "", threadId: str = "", members: Vec<str>,
+    units: i32 = -1, blank: bool = true, attached: bool = false, validFile: bool = true,
+    receiptId: str = "", receiptBot: str = "", originalThread: str = "", samePayload: bool = false,
+    status: i32, invoking: bool, attempt: str = "", ledger: str = "", step: Option<u64>,
+    clientId: str = "", messageId: str = "", fresh: str = "",
+}
+
+@derive(std.Json)
+priv struct Rejection { status: i32, error: str }
+@derive(std.Json)
+priv struct Replay { event: str, replay: str, wake: bool }
+@derive(std.Json)
+priv struct RunPatch {
+    status: str, text: str = "",
+    @std.Json(omit_empty: true) botId: str = "",
+    @std.Json(omit_empty: true) retryClientId: str = "",
+}
+@derive(std.Json)
+priv struct Assignment {
+    id: str, messageId: str, attempt: str,
+    @std.Json(omit_empty: true) ledger: str = "",
+    @std.Json(omit_empty: true) step: Option<u64>,
+}
+@derive(std.Json)
+priv struct Receipt { runId: str, @std.Json(omit_empty: true) botId: str = "" }
+@derive(std.Json)
+priv struct Change {
+    event: str, patch: RunPatch, assignment: Assignment, receipt: Option<Receipt>,
+    wake: bool, stop: str = "", clearResume: bool = false,
+}
+
+priv enum Decision { Reject(Rejection), Replay(Replay), Commit(Change) }
+
+priv fn reject(status: i32, error: str) -> Decision {
+    .Reject(Rejection { status, error: error.clone() })
+}
+
+priv fn decide(c: RunCommand) -> Decision {
+    let send = c.kind == "message.send"
+    let retry = c.kind == "run.retry"
+    if !c.receiptId.is_empty() {
+        // The original recipient, not today's assignment, owns the receipt.
+        let same = if retry { c.receiptBot.is_empty() && c.receiptId == c.runId }
+            else { send && !c.receiptBot.is_empty() && c.receiptBot == c.botId &&
+                c.originalThread == c.threadId && c.validFile && c.samePayload }
+        if !same { return reject(409, "clientId already used") }
+        return .Replay(Replay { event: if retry { "retry" } else { "send" }, replay: c.receiptId.clone(), wake: c.status == 0 })
+    }
+    let assignment = Assignment { id: c.runId.clone(), messageId: c.messageId.clone(), attempt: c.fresh.clone(), step: .None }
+    if send {
+        if !c.members.contains(c.botId) || c.units < 0 || c.units > 16000 || (c.blank && !c.attached) || !c.validFile {
+            return reject(400, "Invalid message or recipient")
+        }
+        let receipt: Option<Receipt> = if c.clientId.is_empty() { .None } else {
+            .Some(Receipt { runId: c.runId.clone(), botId: c.botId.clone() })
+        }
+        return .Commit(Change { event: "send", patch: RunPatch { status: "queued", botId: c.botId.clone() },
+            wake: true, assignment, receipt })
+    }
+    if c.status < 0 { return reject(404, "Unknown run") }
+    let change = c.kind == "run.reassign"
+    let event: i32 = if retry { 9 } else if change { 3 } else if c.kind == "run.cancel" { 2 } else { -1 }
+    let dest = transition(c.status, event, 1)
+    if dest < 0 { return reject(409, "Invalid run transition") }
+    if !retry && c.invoking { return reject(409, "Tool request in progress") }
+    if change {
+        if c.botId.is_empty() { return reject(400, "Unknown bot") }
+        let dm = c.members.len() == 1 && c.members[0] == c.threadId
+        if !dm && !c.members.contains(c.botId) { return reject(403, "Not a group member") }
+    }
+    if dest == 3 {
+        assignment.attempt = c.attempt.clone()
+        return .Commit(Change { event: "cancel", patch: RunPatch { status: "cancelled" },
+            wake: false, stop: c.attempt.clone(), assignment, receipt: .None })
+    }
+    // A replacement gets a fresh attempt but retains the invocation ledger.
+    assignment.ledger = if c.ledger.is_empty() { c.attempt.clone() } else { c.ledger.clone() }
+    assignment.step = if change { .Some(0) } else { c.step }
+    let patch = RunPatch { status: "queued" }
+    let receipt: Option<Receipt> = .None
+    if retry {
+        patch.retryClientId = c.clientId.clone()
+        receipt = .Some(Receipt { runId: c.runId.clone() })
+    } else { patch.botId = c.botId.clone() }
+    .Commit(Change { event: if retry { "retry" } else { "reassign" }, patch, wake: true,
+        stop: c.attempt.clone(), clearResume: change, assignment, receipt })
+}
+
+@export("relay_command")
+pub fn command(input: [u8], mut out: [u8]) -> i32 {
+    let json = std.text.from_utf8_slice(input) ?? ""
+    let c = try { std.json.decode<RunCommand>(json)? } catch { std.json.Bad { .. } => return 0 }
+    let result = match decide(c) {
+        .Reject(reason) => std.json.encode(reason),
+        .Replay(replay) => std.json.encode(replay),
+        .Commit(change) => std.json.encode(change),
+    }
+    if result.len() > out.len() { return -1 }
+    for i in 0..result.len() { out[i] = result.byte(i) }
+    result.len().to_i32()
+}

@@ -10,7 +10,6 @@ export const policy = new WebAssembly.Instance(kernel).exports as {
   relay_span(count: number, slots: number): number
   relay_evict(size: number, ambient: number, oldest: number, turn: boolean): number
   relay_transition(status: number, event: number, current: boolean): number
-  relay_receipt(retry: boolean, originalRetry: boolean, same: boolean, status: number): number
   relay_publish(status: number, current: boolean, approval: boolean, sameRequest: boolean, failed: boolean): number
   relay_approval(status: number, event: number): number
   relay_resume(status: number, deciding: boolean): number

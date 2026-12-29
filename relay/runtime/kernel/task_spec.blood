@@ -49,3 +49,50 @@ test "run protocol: exhaustive conformance and recoverability" {
         assert path[vertex * 7 + 3] // completion possible, not inevitable
     }
 }
+
+// Every command outcome in this finite workspace must respect both the run
+// protocol and the original receipt. A replay may wake but never replace work.
+test "command effects across receipts, membership and invocation locks" {
+    let kinds = ["message.send", "run.retry", "run.cancel", "run.reassign"]
+    let checked: u64 = 0
+    for op in 0..4 {
+        for source in 0..7 {
+            for scope in 0..3 { // member, group outsider, DM handoff
+                for lock in 0..2 {
+                    for key in 0..5 { // fresh, send, retry, changed payload, different run
+                        if op >= 2 && key != 0 { continue }
+                        let members = Vec.new<str>()
+                        members.push("a")
+                        if scope == 0 { members.push("b") }
+                        let thread = if scope == 2 { "a" } else { "group" }
+                        let command = RunCommand { kind: kinds[op].clone(), status: source.to_i32() - 1,
+                            members, botId: "b", threadId: thread.clone(), originalThread: thread,
+                            invoking: lock == 1, units: 4, blank: false, clientId: "client", runId: "run",
+                            receiptId: if key == 0 { "" } else if key == 4 { "other" } else { "run" },
+                            receiptBot: if key == 1 || key == 3 { "b" } else { "" }, samePayload: key != 3,
+                            attempt: "old", fresh: "new", ledger: "first", step: .Some(3) }
+                        let replay = (op == 0 && key == 1) || (op == 1 && key == 2)
+                        let active = (source == 1 || source == 2) && lock == 0
+                        let commit = key == 0 && ((op == 0 && scope == 0) || (op == 1 && (source == 4 || source == 5)) ||
+                            (op == 2 && active) || (op == 3 && active && scope != 1))
+                        match decide(command) {
+                            .Reject(_) => { assert !commit && !replay },
+                            .Replay(r) => { assert replay && r.wake == (source == 1) && r.replay == "run" },
+                            .Commit(change) => {
+                                assert commit && change.wake == (op != 2) && change.clearResume == (op == 3)
+                                assert change.stop.is_empty() == (op == 0)
+                                assert (change.receipt is .Some(_)) == (op < 2)
+                                if op == 1 || op == 3 {
+                                    assert change.assignment.ledger == "first" && change.assignment.attempt == "new"
+                                    assert (change.assignment.step ?? 99) == (if op == 3 { 0 } else { 3 })
+                                }
+                            },
+                        }
+                        checked += 1
+                    }
+                }
+            }
+        }
+    }
+    assert checked == 504
+}

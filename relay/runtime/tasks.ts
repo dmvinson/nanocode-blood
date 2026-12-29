@@ -13,10 +13,17 @@ import { historyFor, visibleTurns } from './history'
 import { historyTools, retrieve } from './retrieval'
 import { loadState, saveState } from './transcript'
 import { policy, requestStates } from './policy.ts'
+import { dispatchJson } from './blood'
+import kernel from './dist/kernel.wasm'
 
 type Task = State['runs'][number]
 type Assignment = { id: string; attempt: string; messageId: string; ledger?: string; step?: number }
-type Receipt = { runId: string; botId?: string } | { type: 'pack.add' | 'expense.add'; label: string; cost?: number }
+type RunReceipt = { runId: string; botId?: string }
+type Receipt = RunReceipt | { type: 'pack.add' | 'expense.add'; label: string; cost?: number }
+type RunPlan = { status: number; error: string } | { event: 'send' | 'retry'; replay: string; wake: boolean }
+  | { event: 'send' | 'retry' | 'cancel' | 'reassign'; wake: boolean; stop: string; clearResume: boolean
+      assignment: Assignment; receipt: RunReceipt | null
+      patch: { status: 'queued' | 'cancelled'; text: ''; botId?: string; retryClientId?: string } }
 type Checkpoint = { continuation: string; toolResult?: string }
 type Output = { text: string; pack: boolean; items?: string[]; failed: boolean; code?: 'connect'
   timing?: { start: number; end: number; first?: number; lostProgress?: boolean; connect?: boolean }
@@ -151,91 +158,75 @@ export class Workspace extends DurableObject<Env> {
     let stop: string | undefined
     const { kv } = this.ctx.storage
     const add = cmd.type === 'pack.add' || cmd.type === 'expense.add'
+    let receipt: RunReceipt | undefined
     if (cmd.type === 'run.retry' || ((cmd.type === 'message.send' || add) && cmd.clientId !== undefined)) {
       const { clientId } = cmd
-      if (typeof clientId !== 'string' || !clientId.trim() || clientId.length > 200) return error(400, 'Invalid clientId')
-      const receipt = kv.get<Receipt>('client:' + clientId)
-      if (receipt) {
-        if (add || 'type' in receipt) {
-          const matches = add && 'type' in receipt && receipt.type === cmd.type && receipt.label === cmd.label &&
-            (cmd.type === 'pack.add' || receipt.cost === cmd.cost)
-          return matches ? this.ownerView(state) : error(409, 'clientId already used')
-        }
-        const message = cmd.type === 'message.send' && state.messages.find(m => m.clientId === clientId)
-        const same = cmd.type === 'run.retry' ? receipt.runId === cmd.runId
-          : message && receipt.botId === cmd.botId && message.threadId === cmd.threadId && message.text === cmd.text &&
-            (cmd.attachment === undefined || validAttachment(cmd.attachment)) &&
-            message.attachment?.name === cmd.attachment?.name && message.attachment?.type === cmd.attachment?.type &&
-            (!message.attachment || kv.get('file:' + message.id) === cmd.attachment?.data)
-        const run = state.runs.find(r => r.id === receipt.runId)
-        const replay = policy.relay_receipt(cmd.type === 'run.retry', !receipt.botId, !!same, run ? statuses.indexOf(run.status) : -1)
-        // A late receipt can refer to an older attempt than the current assignment.
-        if (!replay) return error(409, 'clientId already used')
-        this.diagnostics.record(cmd.type === 'run.retry' ? 'retry' : 'send', 'replay', { id: receipt.runId })
-        if (replay === 2) await this.ctx.storage.setAlarm(Date.now())
-        return this.ownerView(state)
+      if (typeof clientId !== 'string' || !clientId.trim() || clientId.length > 200 || /[\uD800-\uDFFF]/u.test(clientId)) return error(400, 'Invalid clientId')
+      const found = kv.get<Receipt>('client:' + clientId)
+      if (found && (add || 'type' in found)) {
+        const matches = add && 'type' in found && found.type === cmd.type && found.label === cmd.label &&
+          (cmd.type === 'pack.add' || found.cost === cmd.cost)
+        return matches ? this.ownerView(state) : error(409, 'clientId already used')
       }
+      receipt = found
     }
     switch (cmd.type) {
-      case 'message.send': {
-        const { threadId, botId, text, clientId, attachment } = cmd
-        const thread = state.threads.find(t => t.id === threadId)
-        if (!thread?.botIds.includes(botId) || typeof text !== 'string' || (!text.trim() && !attachment) || text.length > 16000 ||
-            (attachment !== undefined && !validAttachment(attachment))) {
-          return error(400, 'Invalid message or recipient')
-        }
-        const id = crypto.randomUUID()
-        const messageId = crypto.randomUUID()
-        // Keep binaries out of the transcript and the owner response.
-        if (attachment) kv.put('file:' + messageId, attachment.data)
-        state.messages.push({ id: messageId, threadId, author: 'user', text, clientId, createdAt: Date.now(),
-          attachment: attachment && { name: attachment.name, type: attachment.type, data: '' } })
-        state.runs.push({ id, messageId, threadId, botId, text: '', status: next(undefined, 'submit') })
-        const assignment = { id, messageId, attempt: crypto.randomUUID() }
-        kv.put(id, assignment)
-        authenticated(assignment)
-        this.diagnostics.record('send', 'queued', assignment)
-        if (clientId) kv.put('client:' + clientId, { runId: id, botId })
-        dispatch = true
-        break
-      }
+      case 'message.send':
       case 'run.retry':
       case 'run.cancel':
       case 'run.reassign': {
-        const task = state.runs.find(r => r.id === cmd.runId)
-        if (!task) return error(404, 'Unknown run')
-        const event = cmd.type === 'run.cancel' ? 'cancel' : cmd.type === 'run.retry' ? 'retry' : 'reassign'
-        const status = next(task, event)
-        if (!status) return error(409, 'Invalid run transition')
-        if (event !== 'retry' && kv.get('invoking:' + task.id)) return error(409, 'Tool request in progress')
-        const assignment = kv.get<Assignment>(task.id)!
-        stop = assignment.attempt
-        if (cmd.type === 'run.reassign') {
-          if (!state.bots.some(b => b.id === cmd.botId)) return error(400, 'Unknown bot')
-          const thread = state.threads.find(t => t.id === task.threadId)!
-          const dm = thread.botIds.length === 1 && thread.id === thread.botIds[0]
-          if (!dm && !thread.botIds.includes(cmd.botId)) return error(403, 'Not a group member')
-          task.botId = cmd.botId
-          kv.delete('resume:' + task.id)
-          assignment.step = 0
+        const send = cmd.type === 'message.send'
+        const create = send && !receipt
+        const requested = send ? undefined : cmd.runId
+        const id = receipt?.runId ?? requested
+        const task = id ? state.runs.find(r => r.id === id) : undefined
+        const prior = task && !receipt ? kv.get<Assignment>(task.id) : undefined
+        const thread = state.threads.find(t => t.id === (send ? cmd.threadId : task?.threadId))
+        const bot = send || cmd.type === 'run.reassign' ? state.bots.find(b => b.id === cmd.botId) : undefined
+        const clientId = send || cmd.type === 'run.retry' ? cmd.clientId : undefined
+        const original = send && receipt ? state.messages.find(m => m.clientId === cmd.clientId) : undefined
+        const file = send ? cmd.attachment : undefined
+        const text = send && typeof cmd.text === 'string' ? cmd.text : undefined
+        const plan: RunPlan = dispatchJson(kernel, 'relay_command', {
+          kind: cmd.type, clientId, botId: bot?.id, threadId: thread?.id, members: thread?.botIds ?? [],
+          runId: create ? crypto.randomUUID() : requested === receipt?.runId ? receipt?.runId : prior?.id,
+          messageId: create ? crypto.randomUUID() : prior?.messageId,
+          fresh: !receipt && cmd.type !== 'run.cancel' ? crypto.randomUUID() : undefined,
+          units: text?.length, blank: !text?.trim(), attached: !!file, validFile: file === undefined || validAttachment(file),
+          receiptId: receipt?.runId, receiptBot: receipt?.botId, originalThread: original?.threadId,
+          samePayload: !!original && original.text === text && original.attachment?.name === file?.name &&
+            original.attachment?.type === file?.type && (!original.attachment || kv.get('file:' + original.id) === file?.data),
+          status: task ? statuses.indexOf(task.status) : -1, invoking: !!prior && !!kv.get('invoking:' + id),
+          attempt: prior?.attempt, ledger: prior?.ledger, step: prior?.step,
+        })
+        if ('error' in plan) return error(plan.status, plan.error)
+        if ('replay' in plan) {
+          this.diagnostics.record(plan.event, 'replay', { id: plan.replay })
+          if (plan.wake) await this.ctx.storage.setAlarm(Date.now())
+          return this.ownerView(state)
         }
-        if (cmd.type === 'run.retry') {
-          task.retryClientId = cmd.clientId
-          kv.put('client:' + cmd.clientId, { runId: task.id })
+        dispatch = plan.wake
+        stop = plan.stop
+        const { assignment, patch } = plan
+        if (send) {
+          const { id, messageId } = assignment
+          const { threadId, text } = cmd
+          if (file) kv.put('file:' + messageId, file.data)
+          state.messages.push({ id: messageId, threadId, author: 'user', text, clientId, createdAt: Date.now(),
+            attachment: file && { name: file.name, type: file.type, data: '' } })
+          state.runs.push({ id, messageId, threadId, botId: patch.botId!, text: patch.text, status: patch.status })
+        } else {
+          if (!task || !prior) throw new Error('Missing run assignment')
+          delete task.code
+          delete task.requestId
+          Object.assign(task, patch)
         }
-        if (status === 'queued') {
-          assignment.ledger ??= assignment.attempt
-          assignment.attempt = crypto.randomUUID()
-          kv.put(task.id, assignment)
-          dispatch = true
-        }
+        if (plan.clearResume) kv.delete('resume:' + assignment.id)
+        if (plan.receipt) kv.put('client:' + clientId, plan.receipt)
+        if (dispatch) kv.put(assignment.id, assignment)
         authenticated(assignment)
-        this.diagnostics.record(event, status, assignment)
-        if (status === 'cancelled') this.diagnostics.checkpoint()
-        delete task.code
-        delete task.requestId
-        task.status = status
-        task.text = ''
+        this.diagnostics.record(plan.event, patch.status, assignment)
+        if (patch.status === 'cancelled') this.diagnostics.checkpoint()
         break
       }
       case 'executor.read': {
