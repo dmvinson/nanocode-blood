@@ -1,0 +1,8 @@
+Package {
+    name: "probe"
+    entry: "probe.root"
+    deps: []
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["probe_*"] }
+}

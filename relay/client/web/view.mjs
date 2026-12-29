@@ -1,0 +1,29 @@
+export async function load(bytes) {
+  const {
+    instance: { exports: w },
+  } = await WebAssembly.instantiate(bytes)
+  w.__wasm_call_ctors()
+  return (request) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(request))
+    const input = w.blood_alloc(bytes.length, 16)
+    new Uint8Array(w.memory.buffer, input, bytes.length).set(bytes)
+    let capacity = Math.max(16384, bytes.length * 2)
+    try {
+      for (;;) {
+        const output = w.blood_alloc(capacity, 16)
+        let size
+        try {
+          size = w.relay_view(input, bytes.length, output, capacity)
+          if (size <= 0) throw Error('Unexpected workspace data')
+          if (size <= capacity)
+            return JSON.parse(new TextDecoder().decode(new Uint8Array(w.memory.buffer, output, size)))
+        } finally {
+          w.blood_free(output, capacity)
+        }
+        capacity = size
+      }
+    } finally {
+      w.blood_free(input, bytes.length)
+    }
+  }
+}

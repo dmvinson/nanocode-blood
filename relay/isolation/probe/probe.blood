@@ -1,0 +1,4 @@
+namespace probe
+
+@export("probe_version")
+pub fn probe_version() -> i32 { 1 }

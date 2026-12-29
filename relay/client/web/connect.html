@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ChatGPT · Relay</title>
+<link rel="stylesheet" href="/relay.css">
+<style>
+  article{width:min(100% - 40px,480px);margin:10vh auto}
+  h1{margin:30px 0 12px;font-size:32px;letter-spacing:-1px}
+  p{color:#bbb}a{display:inline-block;padding-left:0}
+  form{flex-direction:column;align-items:stretch}input{width:100%}
+</style>
+<article>
+  <a href="/">← Relay</a>
+  <h1>ChatGPT</h1>
+  <p>Use your subscription for Relay conversations. Relay won’t switch to API billing.</p>
+  <p id="status" role="status">Checking connection…</p>
+  <button class="primary" id="begin" hidden>Sign in with ChatGPT</button>
+  <form hidden autocomplete="off">
+    <a id="authorize" target="_blank" rel="noopener noreferrer">Continue to OpenAI ↗</a>
+    <label for="callback">After sign-in, copy the full callback URL from the address bar, even if the local page fails to load. Paste it here within ten minutes.</label>
+    <input required type="password" autocomplete="off" id="callback" placeholder="Callback URL">
+    <button class="primary">Connect account</button>
+  </form>
+  <button class="primary" id="disconnect" hidden>Disconnect ChatGPT</button>
+</article>
+<script type="module">
+  const $ = id => document.getElementById(id)
+  const form = document.querySelector('form')
+  async function update(path = '', method = 'GET', body) {
+    $('begin').hidden = $('disconnect').hidden = form.hidden = true
+    $('status').textContent = 'Checking connection…'
+    try {
+      const response = await fetch('/api/credential' + path, {
+        method, redirect: 'error', cache: 'no-store',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })
+      if (!response.ok) {
+        $('status').textContent = path ? 'Sign-in failed. Start again to get a fresh link.' : 'Sign-in is unavailable in this workspace.'
+        $('begin').hidden = !path
+        return
+      }
+      const result = await response.json()
+      if (result.url) {
+        $('authorize').href = result.url
+        $('status').textContent = 'Open the sign-in page in a new tab.'
+        form.hidden = false
+      } else {
+        $('status').textContent = result.connected ? 'Connected to ChatGPT.' : 'No account connected.'
+        $('begin').hidden = result.connected
+        $('disconnect').hidden = !result.connected
+      }
+    } catch { $('status').textContent = 'Can’t reach Relay. Reload to try again.' }
+  }
+  $('begin').onclick = () => update('/login', 'POST')
+  $('disconnect').onclick = () => update('', 'DELETE')
+  form.onsubmit = event => {
+    event.preventDefault()
+    const url = $('callback').value.trim()
+    form.reset()
+    update('/callback', 'POST', { url })
+  }
+  update()
+</script>
+</html>

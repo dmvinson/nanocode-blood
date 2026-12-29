@@ -1,0 +1,228 @@
+namespace relay.view
+
+// The transport owns the latest State; neither host computes app data or permissions.
+@derive(std.Json)
+priv struct Bot { id: str, name: str }
+@derive(std.Json)
+priv struct Room { id: str, name: str, botIds: Vec<str> }
+@derive(std.Json)
+priv struct Message { id: str, threadId: str, author: str, text: str, app: str = "" }
+@derive(std.Json)
+priv struct Run { id: str, threadId: str, botId: str, status: str, text: str }
+@derive(std.Json)
+priv struct Item { id: str, label: str, done: bool }
+@derive(std.Json)
+priv struct Camp { id: str, name: str, cost: f64 }
+@derive(std.Json)
+priv struct Expense { id: str, label: str, cost: f64 }
+@derive(std.Json)
+priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
+@derive(std.Json)
+priv struct Approval { id: str, text: str, status: str }
+@derive(std.Json)
+priv struct State {
+    bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
+    pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
+    note: str, memories: Vec<Memory>, approvals: Vec<Approval>,
+}
+@derive(std.Json)
+priv struct Request { state: State, page: str, thread: str }
+
+// Commands carry only fixed arguments. Editors bind the named field at submit time.
+@derive(std.Json)
+priv struct Action {
+    @std.Json(rename: "type") op: str = "",
+    @std.Json(omit_empty: true) text: str = "",
+    @std.Json(omit_empty: true) botId: str = "",
+    @std.Json(omit_empty: true) threadId: str = "",
+    @std.Json(omit_empty: true) itemId: str = "",
+    @std.Json(omit_empty: true) expenseId: str = "",
+    @std.Json(omit_empty: true) runId: str = "",
+    @std.Json(omit_empty: true) campId: str = "",
+    @std.Json(omit_empty: true) memoryId: str = "",
+    @std.Json(omit_empty: true) approvalId: str = "",
+    @std.Json(omit_empty: true) done: Option<bool> = Option.None,
+    @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
+}
+@derive(std.Json)
+priv struct Row {
+    kind: str, title: str, detail: str = "", target: str = "", key: str = "",
+    field: str = "", selected: bool = false, action: Action = Action {}, recipients: Vec<str> = Vec.new<str>(),
+}
+@derive(std.Json)
+priv struct Screen {
+    title: str, inbox: Vec<Row>, rows: Vec<Row>, bots: Vec<Bot>, pending: u64,
+}
+
+priv fn name(s: State, id: str) -> str {
+    for i in 0..s.bots.len() {
+        if s.bots[i].id == id { return s.bots[i].name.clone() }
+    }
+    id.clone()
+}
+
+priv fn money(n: f64) -> str {
+    let cents = (n * 100.0 + 0.5).to_u64()
+    let dollars = std.text.join(["$", "${cents / 100}"], "")
+    let rest = cents % 100
+    if rest == 0 { return dollars }
+    if rest < 10 { return "${dollars}.0${rest}" }
+    "${dollars}.${rest}"
+}
+
+priv fn render(req: Request) -> Screen {
+    let s = req.state
+    let page = req.page
+    let tid = req.thread
+    let v = Screen { title: "Messages", inbox: Vec.new<Row>(), rows: Vec.new<Row>(), bots: s.bots.clone(), pending: 0 }
+    let count = 0u64
+    for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }
+    let packed = "${count}/${s.pack.len()} packed"
+    let site = "Choose a campsite"
+    for i in 0..s.camps.len() { if s.camps[i].id == s.campId { site = s.camps[i].name.clone() } }
+    let total = 0.0f64
+    for i in 0..s.expenses.len() { total += s.expenses[i].cost }
+    let tiles = Vec.new<Row>()
+    tiles.push(Row { kind: "tile", title: "Trip planner", detail: site.clone(), target: "trip" })
+    tiles.push(Row { kind: "tile", title: "Pack list", detail: packed.clone(), target: "pack" })
+    tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
+    tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
+    for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
+    for i in 0..s.threads.len() {
+        let room = s.threads[i]
+        let preview = "Start a conversation"
+        for j in 0..s.messages.len() {
+            if s.messages[j].threadId == room.id { preview = s.messages[j].text.clone() }
+        }
+        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), selected: tid == room.id })
+    }
+    if page == "apps" {
+        v.title = "Apps"
+        v.rows.push(Row { kind: "hero", title: "Big Sur weekend", detail: "${site} · ${money(total)}", target: "trip" })
+        v.rows.push(Row { kind: "heading", title: "Your apps", detail: "4 installed" })
+        for i in 0..tiles.len() { v.rows.push(tiles[i].clone()) }
+    } else if page == "trip" {
+        v.title = "Big Sur weekend"
+        v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
+        for i in 0..s.camps.len() {
+            let c = s.camps[i]
+            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: "trip.select", campId: c.id.clone() } })
+        }
+        for i in 1..tiles.len() { v.rows.push(tiles[i].clone()) }
+        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
+    } else if page == "pack" {
+        v.title = "Pack list"
+        v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
+        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: "pack.create" } }) }
+        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: "pack.add" } })
+        for i in 0..s.pack.len() {
+            let item = s.pack[i]
+            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: "pack.toggle", itemId: item.id.clone(), done: Option.Some(!item.done) } })
+            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: "pack.remove", itemId: item.id.clone() } })
+        }
+    } else if page == "expenses" {
+        v.title = "Expenses"
+        v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
+        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: "expense.add" } })
+        for i in 0..s.expenses.len() {
+            let e = s.expenses[i]
+            v.rows.push(Row { kind: "amount", title: e.label.clone(), detail: money(e.cost) })
+            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: "expense.remove", expenseId: e.id.clone() } }) }
+        }
+    } else if page == "notes" {
+        v.title = "Field notes"
+        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: "note.edit" } })
+        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: "send.propose" } })
+        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
+    } else if page == "approvals" {
+        v.title = "Approvals"
+        v.rows.push(Row { kind: "heading", title: "Simulated sends only", detail: "${v.pending} pending" })
+        for i in 0..s.approvals.len() {
+            let a = s.approvals[s.approvals.len() - 1 - i]
+            v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
+            if a.status == "pending" {
+                v.rows.push(Row { kind: "button", title: "Approve", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(true) } })
+                v.rows.push(Row { kind: "button", title: "Decline", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(false) } })
+            } else if a.status == "approved" {
+                v.rows.push(Row { kind: "button", title: "Simulate send", action: Action { op: "send.simulate", approvalId: a.id.clone() } })
+            }
+        }
+        v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
+    } else if page == "new" {
+        v.title = "New conversation"
+        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: "bot.create" } })
+        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: "group.create" } })
+    } else if page == "memory" {
+        v.title = "Private memory"
+        for i in 0..s.bots.len() {
+            let b = s.bots[i]
+            v.rows.push(Row { kind: "heading", title: b.name.clone() })
+            v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: "memory.add", botId: b.id.clone() } })
+            for j in 0..s.memories.len() {
+                let m = s.memories[j]
+                if m.botId != b.id { continue }
+                v.rows.push(Row { kind: "message", title: if m.sharedWith.is_empty() { "Private" } else { "Shared" }, detail: m.text.clone(), key: m.id.clone() })
+                for k in 0..s.bots.len() {
+                    let other = s.bots[k]
+                    if other.id == b.id { continue }
+                    let shared = false
+                    for z in 0..m.sharedWith.len() { if m.sharedWith[z] == other.id { shared = true } }
+                    v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { "memory.revoke" } else { "memory.share" }, memoryId: m.id.clone(), botId: other.id.clone() } })
+                }
+            }
+        }
+    } else {
+        for i in 0..s.threads.len() {
+            let room = s.threads[i]
+            if room.id != tid || room.botIds.is_empty() { continue }
+            v.title = room.name.clone()
+            for j in 0..s.messages.len() {
+                let m = s.messages[j]
+                if m.threadId != tid { continue }
+                v.rows.push(Row { kind: if m.author == "user" { "mine" } else { "message" }, title: name(s, m.author), detail: m.text.clone(), key: m.id.clone() })
+                for k in 0..tiles.len() {
+                    if tiles[k].target == m.app {
+                        let card = tiles[k].clone()
+                        card.kind = "card"
+                        if m.app == "trip" { card.detail = "${site} · ${packed}" }
+                        v.rows.push(move card)
+                    }
+                }
+            }
+            for j in 0..s.runs.len() {
+                let r = s.runs[j]
+                if r.threadId != tid || r.status == "completed" { continue }
+                v.rows.push(Row { kind: "message", title: "${name(s, r.botId)} · ${r.status}", detail: r.text.clone(), key: r.id.clone() })
+                if r.status == "queued" || r.status == "running" {
+                    v.rows.push(Row { kind: "button", title: "Cancel", action: Action { op: "run.cancel", runId: r.id.clone() } })
+                    for k in 0..s.bots.len() {
+                        let b = s.bots[k]
+                        if b.id != r.botId { v.rows.push(Row { kind: "button", title: "Reassign to ${b.name}", action: Action { op: "run.reassign", runId: r.id.clone(), botId: b.id.clone() } }) }
+                    }
+                }
+            }
+            if v.rows.is_empty() && tid == "scout" {
+                v.rows.push(Row { kind: "message", title: "Scout", detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
+                let prompt = "Make a packing list for Big Sur"
+                v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: "message.send", text: prompt.clone(), threadId: tid.clone(), botId: tid.clone() } })
+            } else if v.rows.is_empty() {
+                v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
+            }
+            if room.botIds.len() == 1 && room.botIds[0] == tid {
+                v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: "executor.read", threadId: tid.clone() } })
+            }
+            v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: "message.send", threadId: tid.clone(), botId: room.botIds[0].clone() } })
+        }
+    }
+    v
+}
+
+@export("relay_view")
+pub fn relay_view(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let json = try { std.json.encode(render(std.json.decode<Request>(raw)?)) } catch {
+        std.json.Bad { .. } => { return -1 },
+    }
+    if json.len() <= out.len() { for i in 0..json.len() { out[i] = json.byte(i) } }
+    json.len().to_i32()
+}

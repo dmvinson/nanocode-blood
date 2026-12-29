@@ -1,0 +1,1 @@
+Workspace { members: ["domain"], toolchain: "0.0.26" }

@@ -1,0 +1,62 @@
+import { createRemoteJWKSet, jwtVerify } from 'jose'
+import { credentialRequest, type ProviderEnv } from '../provider/index'
+import type { Workspace, Run } from './tasks'
+
+export { Workspace, Run } from './tasks'
+export { RelayCredentials } from '../provider/index'
+
+export interface Env extends ProviderEnv {
+  ASSETS: Fetcher
+  WORKSPACES: DurableObjectNamespace<Workspace>
+  RUNS: DurableObjectNamespace<Run>
+  ACCESS_TEAM?: string
+  ACCESS_AUD?: string
+  OWNER_EMAIL?: string
+  LOCAL_TOKEN?: string
+}
+
+let keys: ReturnType<typeof createRemoteJWKSet> | undefined
+
+async function owner(request: Request, env: Env) {
+  const { ACCESS_TEAM, ACCESS_AUD, OWNER_EMAIL, LOCAL_TOKEN } = env
+  if (!ACCESS_TEAM && !ACCESS_AUD && !OWNER_EMAIL && LOCAL_TOKEN &&
+      ['localhost', '127.0.0.1'].includes(new URL(request.url).hostname)) {
+    return request.headers.get('Authorization') === `Bearer ${LOCAL_TOKEN}` ||
+      request.headers.get('Cookie')?.split(/;\s*/).includes(`relay_local=${LOCAL_TOKEN}`)
+  }
+  const jwt = request.headers.get('Cf-Access-Jwt-Assertion')
+  if (!jwt || !ACCESS_TEAM || !ACCESS_AUD || !OWNER_EMAIL || !/^[a-z0-9-]+$/.test(ACCESS_TEAM)) return false
+  const issuer = `https://${ACCESS_TEAM}.cloudflareaccess.com`
+  keys ??= createRemoteJWKSet(new URL('/cdn-cgi/access/certs', issuer))
+  try {
+    const { payload } = await jwtVerify(jwt, keys, {
+      issuer, audience: ACCESS_AUD, algorithms: ['RS256'], requiredClaims: ['exp', 'sub'],
+    })
+    return payload.email === OWNER_EMAIL
+  } catch {
+    return false
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const { origin, pathname } = new URL(request.url)
+    const reject = (status: number, error: string) => Response.json({ error }, { status })
+    if (!await owner(request, env)) return reject(401, 'Owner sign-in required')
+    if (!pathname.startsWith('/api/')) return env.ASSETS.fetch(request)
+    const method = request.method
+    const source = request.headers.get('Origin')
+    if (source && source !== origin) return reject(403, 'Cross-origin request')
+    if (method === 'POST' && request.headers.get('Content-Type')?.split(';')[0] !== 'application/json') {
+      return reject(415, 'Expected application/json')
+    }
+    if (pathname === '/api/credential' || pathname.startsWith('/api/credential/')) {
+      return credentialRequest(request, env)
+    }
+    if ((method === 'GET' && (pathname === '/api/state' || pathname === '/api/events')) ||
+        (method === 'POST' && pathname === '/api/command')) {
+      return env.WORKSPACES.getByName('owner').fetch(request)
+    }
+    return reject(404, 'Unknown endpoint')
+  },
+} satisfies ExportedHandler<Env>

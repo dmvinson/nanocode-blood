@@ -1,0 +1,17 @@
+namespace relay.kernel
+
+// The host maps status/event names to these ABI indices. A stale attempt may
+// neither publish partial output nor finish, even after a reassignment.
+@export("relay_transition")
+pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
+    if current != 1 { return -1 }
+    if status == -1 && event == 0 { return 0 } // submit
+    if status != 0 && status != 1 { return -1 }
+    if event == 1 { return 1 } // start or recover
+    if event == 2 { return 3 } // cancel
+    if event == 3 { return 0 } // reassign
+    if status == 1 && event == 4 { return 1 } // progress
+    if status == 1 && event == 5 { return 2 } // complete
+    if status == 1 && event == 6 { return 4 } // fail
+    -1
+}

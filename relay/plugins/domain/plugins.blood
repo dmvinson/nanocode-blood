@@ -1,0 +1,216 @@
+namespace relay.plugins
+
+@derive(std.Json)
+priv struct Bot { id: str, name: str }
+@derive(std.Json)
+priv struct Thread { id: str, name: str, botIds: Vec<str> }
+@derive(std.Json)
+priv struct Item { id: str, label: str, done: bool = false }
+@derive(std.Json)
+priv struct Camp { id: str, name: str, cost: u64 }
+@derive(std.Json)
+priv struct Expense { id: str, label: str, cost: f64 }
+@derive(std.Json)
+priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
+@derive(std.Json)
+priv struct Approval { id: str, text: str, status: str }
+
+// The workspace keeps revisions, transcripts and runs outside the app reducer.
+@derive(std.Json)
+priv struct Records {
+    bots: Vec<Bot>, threads: Vec<Thread>, pack: Vec<Item>, camps: Vec<Camp>,
+    campId: str, expenses: Vec<Expense>, note: str, memories: Vec<Memory>, approvals: Vec<Approval>,
+}
+
+@derive(std.Json)
+priv struct Command {
+    kind: str, name: str, botIds: Vec<str>, itemId: str, done: Option<bool>,
+    campId: str, text: str, botId: str, memoryId: str, approvalId: str, approve: Option<bool>,
+    label: str, cost: f64, expenseId: str, uid: str,
+}
+
+priv fn includes(ids: Vec<str>, id: str) -> bool {
+    for candidate in ids { if candidate == id { return true } }
+    false
+}
+
+priv fn known(records: Records, id: str) -> bool {
+    for bot in records.bots { if bot.id == id { return true } }
+    false
+}
+
+priv fn recall(records: Records, thread: str, bot: str) -> Vec<str> {
+    let facts = Vec.new<str>()
+    // DM IDs equal bot IDs. Membership in a group never imports DM grants.
+    if thread != bot || !known(records, bot) { return move facts }
+    for fact in records.memories {
+        if fact.botId == bot || includes(fact.sharedWith, bot) { facts.push(fact.text.clone()) }
+    }
+    move facts
+}
+
+priv fn edit(mut records: Records, text: str) {
+    if records.note == text { return }
+    records.note = text.clone()
+    for request in mut records.approvals {
+        if request.status == "pending" || request.status == "approved" { request.status = "invalidated" }
+    }
+}
+
+priv fn proposal(note: str) -> str {
+    "Simulated send from owner@relay.test to big-sur@relay.test\n\n$note"
+}
+
+priv fn apply(mut r: Records, c: Command) -> str {
+    if c.kind == "bot.create" || c.kind == "group.create" {
+        let name = c.name.trim()
+        if name.is_empty() { return "Name required" }
+        let id = "group-${r.threads.len()}"
+        let members = Vec.new<str>()
+        if c.kind == "bot.create" {
+            id = "bot-${r.bots.len()}"
+            r.bots.push(Bot { id: id.clone(), name: name.clone() })
+            members.push(id.clone())
+        } else {
+            for bot in c.botIds {
+                if !known(r, bot) || includes(members, bot) { return "Invalid group member" }
+                members.push(bot.clone())
+            }
+            if members.is_empty() { return "Choose a bot" }
+        }
+        r.threads.push(Thread { id: move id, name: name.clone(), botIds: move members })
+        return ""
+    }
+    if c.kind == "pack.create" {
+        if r.pack.is_empty() {
+            r.pack = [Item { id: "tent", label: "Tent" }, Item { id: "bag", label: "Sleeping bag" },
+                      Item { id: "light", label: "Headlamp" }, Item { id: "water", label: "Water bottle" },
+                      Item { id: "layers", label: "Warm layers" }, Item { id: "food", label: "Trail snacks" }]
+        }
+        return ""
+    }
+    if c.kind == "pack.add" || c.kind == "expense.add" {
+        let label = c.label.trim()
+        if label.is_empty() { return "Label required" }
+        if c.kind == "pack.add" {
+            r.pack.push(Item { id: c.uid.clone(), label: label.clone() })
+        } else {
+            if c.cost <= 0.0 { return "Positive cost required" }
+            r.expenses.push(Expense { id: c.uid.clone(), label: label.clone(), cost: c.cost })
+        }
+        return ""
+    }
+    if c.kind == "expense.remove" {
+        if c.expenseId == "camp" { return "Select a campsite instead" }
+        for i in 0..r.expenses.len() {
+            if r.expenses[i].id == c.expenseId {
+                let _ = r.expenses.remove(i) ?? return "Unknown expense"
+                return ""
+            }
+        }
+        return "Unknown expense"
+    }
+    if c.kind == "pack.remove" {
+        for i in 0..r.pack.len() {
+            if r.pack[i].id == c.itemId {
+                let _ = r.pack.remove(i) ?? return "Unknown item"
+                return ""
+            }
+        }
+        return "Unknown item"
+    }
+    if c.kind == "pack.toggle" {
+        let .Some(done) = c.done else { return "Choose a packing state" }
+        for item in mut r.pack {
+            if item.id == c.itemId { item.done = done; return "" }
+        }
+        return "Unknown item"
+    }
+    if c.kind == "trip.select" {
+        if r.campId == c.campId && !r.campId.is_empty() { return "" }
+        for i in 0..r.camps.len() {
+            if r.camps[i].id == c.campId {
+                let camp = r.camps[i].clone()
+                let note = "Let's camp at ${camp.name}. The site costs $$${camp.cost}. Who can bring a stove?"
+                r.campId = camp.id.clone()
+                for expense in mut r.expenses {
+                    if expense.id == "camp" {
+                        expense.label = camp.name.clone()
+                        expense.cost = camp.cost.to_f64()
+                    }
+                }
+                edit(mut r, note)
+                return ""
+            }
+        }
+        return "Unknown campsite"
+    }
+    if c.kind == "note.edit" { edit(mut r, c.text); return "" }
+    if c.kind == "memory.add" {
+        if !known(r, c.botId) || c.text.trim().is_empty() { return "Choose a bot and fact" }
+        let id = "memory-${r.memories.len()}"
+        r.memories.push(Memory { id: move id, botId: c.botId.clone(), text: c.text.clone(), sharedWith: [] })
+        return ""
+    }
+    if c.kind == "memory.share" || c.kind == "memory.revoke" {
+        if !known(r, c.botId) { return "Unknown recipient" }
+        for i in 0..r.memories.len() {
+            if r.memories[i].id == c.memoryId {
+                if r.memories[i].botId == c.botId { return "Cannot change memory owner" }
+                let audience = Vec.new<str>()
+                for bot in r.memories[i].sharedWith { if bot != c.botId { audience.push(bot.clone()) } }
+                if c.kind == "memory.share" { audience.push(c.botId.clone()) }
+                r.memories[i].sharedWith = move audience
+                return ""
+            }
+        }
+        return "Unknown memory"
+    }
+    if c.kind == "send.propose" {
+        if r.note.trim().is_empty() { return "Write a note first" }
+        for request in r.approvals {
+            if request.status == "pending" || request.status == "approved" { return "" }
+        }
+        let id = "send-${r.approvals.len()}"
+        r.approvals.push(Approval { id: move id, text: proposal(r.note), status: "pending" })
+        return ""
+    }
+    if c.kind == "approval.decide" || c.kind == "send.simulate" {
+        for request in mut r.approvals {
+            if request.id == c.approvalId {
+                if c.kind == "send.simulate" && request.status == "sent" { return "" }
+                if request.text != proposal(r.note) { return "Draft changed" }
+                if c.kind == "approval.decide" {
+                    if request.status != "pending" { return "Already resolved" }
+                    let .Some(approve) = c.approve else { return "Choose a decision" }
+                    request.status = if approve { "approved" } else { "rejected" }
+                } else {
+                    if request.status != "approved" { return "Approval required" }
+                    // This row is the simulated mailbox receipt. No separate external side effect.
+                    request.status = "sent"
+                }
+                return ""
+            }
+        }
+        return "Unknown approval"
+    }
+    "Unknown command"
+}
+
+@derive(std.Json)
+priv struct Input { records: Records, command: Command }
+
+@export("relay_dispatch")
+pub fn dispatch(input: [u8], mut out: [u8]) -> i32 {
+    let json = std.text.from_utf8_slice(input) ?? ""
+    let data: Input = try { std.json.decode<Input>(json)? } catch { std.json.Bad { .. } => return 0 }
+    let result = if data.command.kind == "recall" {
+        std.json.encode(recall(data.records, data.command.name, data.command.botId))
+    } else {
+        let error = apply(mut data.records, data.command)
+        if error.is_empty() { std.json.encode(data.records) } else { std.json.encode(error) }
+    }
+    if result.len() > out.len() { return -1 }
+    for i in 0..result.len() { out[i] = result.byte(i) }
+    result.len().to_i32()
+}

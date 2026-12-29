@@ -1,0 +1,16 @@
+{
+  "name": "relay-private",
+  "main": "runtime/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "./client/dist", "binding": "ASSETS", "run_worker_first": true },
+  "durable_objects": {
+    "bindings": [
+      { "name": "WORKSPACES", "class_name": "Workspace" },
+      { "name": "RUNS", "class_name": "Run" },
+      { "name": "CREDENTIALS", "class_name": "RelayCredentials" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workspace", "Run", "RelayCredentials"] }]
+}

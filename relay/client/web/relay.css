@@ -1,0 +1,520 @@
+* {
+  box-sizing: border-box;
+  min-width: 0;
+}
+[hidden] {
+  display: none !important;
+}
+:empty#notice,
+#composer:empty,
+.library aside,
+.apps #back,
+main:not(.library) #back {
+  display: none;
+}
+:root {
+  color-scheme: dark;
+  --line: 1px solid #2a2a2a;
+  --muted: #aaa;
+  font:
+    15px/1.5 Arial,
+    sans-serif;
+  background: #0b0b0b;
+  color: #f6f6f6;
+}
+body,
+section,
+aside {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin: 0;
+}
+body {
+  height: 100dvh;
+}
+main,
+nav,
+strong,
+.bar,
+.message,
+.thread,
+form,
+.check,
+.choice,
+.card,
+.heading .copy,
+.amount .copy,
+.choice .copy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+main {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+  gap: 0;
+}
+section,
+#scroll,
+#inbox,
+.copy,
+h1,
+h2,
+form :is(textarea, input:not([type='checkbox'])) {
+  flex: 1;
+}
+#scroll,
+#inbox {
+  overflow: auto;
+}
+header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 10px 24px;
+  border-bottom: var(--line);
+}
+strong {
+  font-size: 23px;
+  letter-spacing: -1px;
+}
+nav {
+  gap: 4px;
+}
+a,
+button {
+  color: inherit;
+  text-decoration: none;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  border-radius: 8px;
+  padding: 9px 14px;
+  text-align: left;
+}
+header a,
+aside > a,
+.tool,
+.remove,
+#back {
+  font-size: 14px;
+  color: var(--muted);
+}
+#approvals {
+  justify-self: end;
+}
+a:hover,
+button:hover,
+[aria-current='true'],
+[aria-pressed='true'] {
+  color: white;
+  background: #232323;
+}
+#notice {
+  background: #333;
+  padding: 8px 20px;
+}
+aside {
+  width: clamp(270px, 25vw, 345px);
+  background: #101010;
+  border-right: var(--line);
+  padding: 0 10px;
+}
+h1,
+h2 {
+  font-size: 21px;
+  letter-spacing: -0.7px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.bar {
+  padding: 12px 24px;
+  min-height: 68px;
+  border-bottom: var(--line);
+}
+aside .bar {
+  padding: 8px 10px;
+  border: 0;
+}
+aside .bar a {
+  font-size: 22px;
+  padding: 4px 9px;
+}
+aside > a {
+  padding: 17px;
+  border-top: var(--line);
+}
+input,
+textarea,
+select {
+  font: inherit;
+  background: #171717;
+  border: 1px solid #333;
+  padding: 10px 14px;
+  border-radius: 9px;
+  color: white;
+  accent-color: white;
+}
+#search {
+  margin: 0 8px 15px;
+  font-size: 14px;
+}
+.thread {
+  padding: 14px 10px;
+  margin-bottom: 3px;
+}
+.avatar {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  image-rendering: pixelated;
+}
+.copy {
+  overflow-wrap: anywhere;
+}
+.copy span {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+}
+.thread span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#rows,
+#composer {
+  width: min(100% - 52px, 760px);
+  margin: auto;
+  padding: 22px 0;
+}
+.mine,
+.message {
+  margin: 20px 0;
+  align-items: start;
+}
+.mine {
+  background: #222;
+  border-radius: 15px 15px 3px 15px;
+  padding: 11px 16px;
+  max-width: 80%;
+  width: fit-content;
+  margin-left: auto;
+}
+.message .copy span,
+.mine .copy span {
+  white-space: pre-wrap;
+  color: #eee;
+  font-size: 16px;
+  line-height: 1.6;
+}
+.message b {
+  display: block;
+  margin-bottom: 5px;
+}
+.card,
+.button,
+.link,
+.tile,
+.choice {
+  border: 1px solid #343434;
+  margin: 5px 6px 5px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+}
+.card {
+  margin: 0 0 12px 48px;
+  padding: 16px;
+  min-width: 45%;
+  background: #141414;
+}
+.card:after,
+.tile:after {
+  content: '↗';
+  color: #bbb;
+  margin-left: auto;
+}
+.compose {
+  background: #161616;
+  border: 1px solid #383838;
+  border-radius: 12px;
+  align-items: end;
+  padding: 10px;
+}
+textarea {
+  resize: vertical;
+  min-height: 54px;
+  font-size: 16px;
+}
+.compose textarea {
+  border: 0;
+  background: none;
+  resize: none;
+  padding: 5px 8px;
+  field-sizing: content;
+  max-height: 26vh;
+}
+.primary,
+.hero .copy:after {
+  background: #fafafa;
+  color: black;
+  font-weight: bold;
+  text-align: center;
+}
+.primary:hover {
+  background: #ddd;
+  color: black;
+}
+.compose button {
+  font-size: 23px;
+  padding: 1px;
+  width: 36px;
+  height: 36px;
+}
+.library .bar,
+.library #rows {
+  width: min(100% - 56px, 740px);
+  margin: 0 auto;
+  border: none;
+  padding: 30px 0 0;
+}
+.library #rows {
+  padding-bottom: 50px;
+}
+.library h1 {
+  font-weight: 500;
+  font-size: clamp(34px, 4vw, 56px);
+  letter-spacing: -0.055em;
+  line-height: 1.1;
+}
+.apps .bar,
+.apps #rows {
+  width: min(100% - 56px, 1016px);
+}
+.apps #rows {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 15px;
+}
+.hero,
+.poster {
+  background:
+    linear-gradient(90deg, #141414 30%, transparent 66%),
+    url(coast.png) right center/70% auto no-repeat #141414;
+  image-rendering: pixelated;
+  display: flex;
+  align-items: center;
+  min-height: 245px;
+  border: 1px solid #333;
+  border-radius: 15px;
+  grid-column: 1/-1;
+  padding: 30px;
+}
+.hero:hover,
+.tile:hover {
+  border-color: #888;
+}
+.hero .copy:before {
+  content: 'Trip planner';
+  font: 13px monospace;
+  color: #ccc;
+}
+.hero .copy:after {
+  content: 'Open trip  ↗';
+  display: block;
+  width: fit-content;
+  padding: 10px 16px;
+  border-radius: 8px;
+  margin-top: 22px;
+  font-size: 13px;
+}
+.hero b,
+.poster b {
+  display: block;
+  font-weight: 500;
+  font-size: clamp(28px, 3.5vw, 46px);
+  letter-spacing: -0.06em;
+}
+.heading {
+  grid-column: 1/-1;
+  margin-top: 15px;
+  font-size: 21px;
+}
+.heading b,
+.amount b,
+.choice b,
+.check b {
+  font-weight: 500;
+  flex: 1;
+}
+.tile {
+  vertical-align: top;
+  background: #141414;
+  padding: 18px;
+  border-radius: 14px;
+  margin: 0;
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: start;
+}
+.tile:after {
+  position: absolute;
+  top: 15px;
+  right: 18px;
+}
+.tile b {
+  font-weight: 500;
+  font-size: 19px;
+  letter-spacing: -0.5px;
+}
+.tile span:not(.glyph),
+.hero span,
+.heading span {
+  font: 13px/1.6 monospace;
+}
+.glyph {
+  font: 42px/1.25 monospace;
+}
+.trip .tile {
+  margin: 10px 5px 12px 0;
+}
+.choice {
+  display: flex;
+  width: 100%;
+  padding: 18px;
+}
+.choice[aria-pressed='true']:before {
+  content: '✓';
+}
+.check,
+.amount {
+  padding: 16px 4px;
+  border-bottom: var(--line);
+  border-radius: 0;
+  width: 100%;
+  font-size: 17px;
+  padding-right: 52px;
+}
+.check:before {
+  content: ' ';
+  width: 18px;
+  height: 18px;
+  border: 1px solid #777;
+  border-radius: 4px;
+  flex: none;
+}
+.check[aria-checked='true']:before {
+  content: '✓';
+  background: white;
+  text-align: center;
+  color: black;
+  line-height: 18px;
+}
+.check[aria-checked='true'] b {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.remove {
+  float: right;
+  position: relative;
+  top: -55px;
+  margin-bottom: -52px;
+  font-size: 20px;
+}
+form:not(.compose) {
+  margin: 25px 0;
+}
+.group {
+  flex-wrap: wrap;
+}
+.editor {
+  flex-direction: column;
+  align-items: end;
+}
+.editor textarea {
+  width: 100%;
+  min-height: 33vh;
+  padding: 18px;
+}
+[type='number'] {
+  max-width: 112px;
+}
+@media (max-width: 760px) {
+  header {
+    padding: 8px 12px;
+    grid-template-columns: auto 1fr auto;
+  }
+  nav {
+    justify-content: center;
+  }
+  header a {
+    padding: 9px;
+    font-size: 13px;
+  }
+  strong span,
+  aside,
+  .inbox section {
+    display: none;
+  }
+  .inbox aside {
+    display: flex;
+    width: 100%;
+  }
+  main:not(.library) #back {
+    display: block;
+    padding: 6px;
+  }
+  .bar {
+    padding: 9px 15px;
+    min-height: 58px;
+  }
+  #rows,
+  #composer,
+  .library .bar,
+  .library #rows {
+    width: calc(100% - 32px);
+  }
+  #rows,
+  #composer {
+    padding: 10px 0;
+  }
+  .apps #rows {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .hero,
+  .poster {
+    padding: 18px;
+    align-items: end;
+    background-size: 100% auto;
+    background-position: top;
+    background-image: linear-gradient(transparent 15%, #141414 75%), url(coast.png);
+  }
+  .tile {
+    padding: 14px;
+  }
+  .tile b {
+    font-size: 17px;
+  }
+  .glyph {
+    font-size: 34px;
+  }
+  #find {
+    width: 50%;
+  }
+  .card {
+    max-width: calc(100% - 48px);
+  }
+  .tool {
+    font-size: 12px;
+    padding: 4px;
+  }
+  form {
+    gap: 6px;
+  }
+}

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
+  />
+  <title>Relay</title>
+  <link rel="preload" as="image" href="/coast.png" />
+  <link rel="stylesheet" href="/relay.css" />
+  <script type="module" src="/host.mjs"></script>
+  <header>
+    <strong
+      ><svg width="26" height="26" aria-hidden="true">
+        <path fill="white" d="M0 8h5V3h20v6h-5v5h-5v4h6v5h-9v-5H7v5H1V12h11V8Z" /></svg
+      ><span>Relay</span></strong
+    >
+    <nav><a href="#chat" id="messages">Messages</a><a href="#apps" id="apps">Apps</a></nav>
+    <a href="#approvals" id="approvals">Approvals</a>
+  </header>
+  <div role="alert" id="notice"></div>
+  <main hidden>
+    <aside>
+      <div class="bar">
+        <h2>Messages</h2>
+        <a href="#new" aria-label="New conversation">＋</a>
+      </div>
+      <input
+        type="search"
+        id="search"
+        aria-label="Search conversations"
+        placeholder="Search conversations"
+      />
+      <div id="inbox"></div>
+      <a href="/connect" id="connection" hidden>ChatGPT ↗</a>
+      <a href="#memory">Private memory ↗</a>
+    </aside>
+    <section>
+      <div class="bar">
+        <a id="back" href="#inbox" aria-label="Back">←</a>
+        <h1></h1>
+        <input type="search" id="find" aria-label="Find an app" placeholder="Find an app" />
+        <div id="tools"></div>
+      </div>
+      <div id="scroll"><div id="rows"></div></div>
+      <div id="composer"></div>
+    </section>
+  </main>
+</html>
