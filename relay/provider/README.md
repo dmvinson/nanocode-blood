@@ -30,13 +30,14 @@ The ChatGPT adapter accepts only direct subscription grants and sends requests t
 
 This starts a **separate, empty workspace** on the subscriber’s own always-on computer. It does not migrate or sync the existing Cloudflare workspace. Do not run it in a VM hosted elsewhere, a managed service, or a cloud-synced home directory. Keep the disk encrypted and exclude `~/.relay-local` from remote backups. This directory contains the workspace, API keys and rotating ChatGPT session. Disconnect before decommissioning the host. Revocation and expired refresh tokens still require sign-in.
 
-After `npm ci` and `npm run build` in `relay/`, set `ACCESS_TEAM`, `ACCESS_AUD`, `OWNER_EMAIL` and `WORKSPACE_ORIGIN` (the exact private HTTPS origin, no trailing slash). Run `node provider/local.mjs`. This uses standalone workerd with experimental asset support and binds only to loopback port 8787. It requires an owner-only Access ingress preserving Host, signed assertions and WebSocket upgrades. The launcher provisions nothing. The native builds pin the managed hostname in `ios/Workspace.swift`; a local deployment needs builds pinned to that same private origin as the browser. Keep the local entry point out of managed builds. The local launcher does not configure Executor, push notifications or remote stdio.
+After `bun install --frozen-lockfile` and `bun run build` in `relay/`, set `ACCESS_TEAM`, `ACCESS_AUD`, `OWNER_EMAIL` and `WORKSPACE_ORIGIN` (the exact private HTTPS origin, no trailing slash). Run `bun provider/local.mjs`. This uses standalone workerd with experimental asset support and binds only to loopback port 8787. It requires an owner-only Access ingress preserving Host, signed assertions and WebSocket upgrades. The launcher provisions nothing. The native builds pin the managed hostname in `ios/Workspace.swift`; a local deployment needs builds pinned to that same private origin as the browser. Keep the local entry point out of managed builds. The local launcher does not configure Executor, push notifications or remote stdio.
 
 ## Replaying controlled failures
 
 From `relay/` with the repository’s pinned Blood compiler and dependencies:
 
 ```sh
+bun run build:kernel
 sh provider/scenarios/build.sh
 node provider/stream-sim.mjs 42
 node provider/session-sim.mjs 42

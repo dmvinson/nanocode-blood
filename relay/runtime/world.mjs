@@ -23,14 +23,14 @@ function peer(name, trace) {
   let state, target = -1, outbox = [], signedOut = false
   function receive(input) {
     const current = state?.revision ?? -1
-    const result = syncDecision({ current, target, signedOut, outbox, pending: !!outbox.length, ...input })
+    const result = syncDecision({ current, target, signedOut, outbox, ...input })
     signedOut = result.signOut
     target = result.target
     if (result.apply) {
       check(input.state.revision > current, 'client applied stale revision')
       state = input.state
     }
-    outbox = outbox.filter(item => !result.confirmed.includes(item.clientId))
+    outbox = outbox.filter(item => !result.confirmed.includes(item.clientId) && !result.missing.includes(item.clientId))
     trace.push([name, state?.revision ?? -1, target, outbox.length])
     return result
   }
@@ -39,7 +39,13 @@ function peer(name, trace) {
     get state() { return state },
     get pending() { return outbox.length },
     get next() { return outbox[0] },
-    queue(command) { outbox.push(command) },
+    queue(intent) {
+      const { send } = syncDecision({ signedOut, outbox, intent })
+      check(send === intent.clientId, 'new intent gets its own receipt')
+      outbox.push(intent)
+      check(syncDecision({ outbox, intent: { ...intent, clientId: 'duplicate' } }).send === send,
+        'repeated action reuses its pending receipt')
+    },
     restart() {
       state = undefined
       target = -1
@@ -105,11 +111,11 @@ export async function run(seed, faults) {
   if (fault.has(1)) await restart()
   const offline = !ack || fault.has(0)
   if (offline) {
-    phone.receive({ status: 0, chat: true, command: true })
+    phone.receive({ status: 0, chat: true, command: true, clientId: send.clientId })
     phone.restart()
     check(phone.pending === 1, 'lost unacknowledged send')
     if (!ack) await request('command', phone.next) // restore a failed alarm, lose its reply
-  } else phone.receive({ status: 200, state: ack, chat: true, command: true })
+  } else phone.receive({ status: 200, state: ack, chat: true, command: true, clientId: send.clientId })
   await request('command', { ...send, text: 'different' }, 409)
   let run = await settle()
   if (fault.has(13)) {
@@ -121,7 +127,7 @@ export async function run(seed, faults) {
     desktop.queue(command)
     await request('command', command)
     await restart()
-    desktop.receive({ state: await request('command', command), status: 200, chat: true, command: true })
+    desktop.receive({ state: await request('command', command), status: 200, chat: true, command: true, clientId: command.clientId })
     run = await settle()
   }
   check(run.status === 'waiting' && count('model') === 1, 'model awaits owner')
@@ -165,7 +171,7 @@ export async function run(seed, faults) {
   check(completed.status === 'completed', 'resume reaches completion')
   check(count('model') === 2 && count('tools/call') === Number(permitted), 'model and tool call budget')
   check(world.pushes === 1 && inbox.storage.kv.get('apns').length === Number(!fault.has(15)), 'push registration lifecycle')
-  if (offline) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true })
+  if (offline) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true, clientId: send.clientId })
   const final = await request('state')
   const outcome = mode === 'reject' ? 'rejected' : !permitted ? 'invalidated' : fault.has(10) ? 'uncertain' : 'completed'
   check(final.mcp.requests.length === 1 && final.mcp.requests[0].status === outcome, 'durable tool outcome')

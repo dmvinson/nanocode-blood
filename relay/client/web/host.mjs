@@ -51,7 +51,7 @@ try {
       const command = { ...action, clientId }
       if (draftKey && (!drafts.has(draftKey) || drafts.get(draftKey).clientId === clientId))
         drafts.set(draftKey, command)
-      outbox.set(JSON.stringify(action), { action, command, draftKey, error: uncertain })
+      outbox.set(clientId, { action, command, draftKey, error: uncertain })
     }
   }
 } catch {
@@ -317,7 +317,7 @@ function widget(r, bots) {
     bubble.append(el('small', '', error || 'Sending…'))
     if (error) {
       const retry = el('button', '', 'Retry send')
-      retry.onclick = () => send(action, draftKey)
+      retry.onclick = () => send(action, draftKey, undefined, command.clientId)
       const dismiss = el('button', '', 'Dismiss')
       dismiss.onclick = () => {
         outbox.delete(r.key)
@@ -571,7 +571,6 @@ function finishSend(key, entry) {
     drafts.delete(entry.draftKey)
     if (thread === entry.command.threadId && $('.compose')) $('.compose textarea').value = ''
   }
-  saveChat()
 }
 
 function saving() {
@@ -579,17 +578,13 @@ function saving() {
   return busy
 }
 
-async function send(action, draftKey, input) {
+async function send(action, draftKey, input, retryId) {
   if (saving()) return
-  const key = JSON.stringify(chatAction(action))
-  const entry = outbox.get(key) ?? {
-    action,
-    draftKey,
-    command: {
-      ...action,
-      clientId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'),
-    },
-  }
+  const clientId = retryId ?? crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+  const { send: key } = decide({ intent: { ...action, clientId }, retry: !!retryId,
+    outbox: Array.from(outbox.values(), entry => entry.command) })
+  if (!key) return
+  const entry = outbox.get(key) ?? { action, draftKey, command: { ...action, clientId: key } }
   if (input) {
     entry.draftKey = draftKey
     input.value = ''
@@ -605,18 +600,14 @@ async function send(action, draftKey, input) {
   entry.trace ??= { run: uuid(entry.command.runId) }
   const ok = await request(entry.command, false, entry.trace)
   if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
-  if (outbox.get(key) !== entry) return
-  if (ok) {
-    finishSend(key, entry)
-  } else {
-    entry.error = $('#notice').textContent
-    if (action.type === 'message.send' && action.threadId === thread && $('.compose'))
-      $('#notice').textContent = ''
-    if (draftKey && !drafts.has(draftKey)) {
-      drafts.set(draftKey, entry.command)
-      saveChat()
-      if (thread === action.threadId && $('.compose')) $('.compose textarea').value = action.text
-    }
+  if (ok || outbox.get(key) !== entry) return
+  entry.error = $('#notice').textContent
+  if (action.type === 'message.send' && action.threadId === thread && $('.compose'))
+    $('#notice').textContent = ''
+  if (draftKey && !drafts.has(draftKey)) {
+    drafts.set(draftKey, entry.command)
+    saveChat()
+    if (thread === action.threadId && $('.compose')) $('.compose textarea').value = action.text
   }
   renderOutbox()
 }
@@ -628,12 +619,12 @@ function decide(input) {
 
 async function request(command, mcp = false, trace = {}) {
   if (signedOut || (command && saving())) return false
-  const action = command && chatAction(command)
+  const action = command ? chatAction(command) : undefined
   const responsePlan = (status, next) => decide({
     status, command: !!command, chat: !!action,
-    pending: !!action && outbox.get(JSON.stringify(action))?.command === command,
+    clientId: action ? command.clientId : undefined,
     state: next,
-    outbox: next && Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
+    outbox: (next || action) && Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
       ({ type, clientId, threadId, runId })),
   })
   if (command) busy = true
@@ -715,20 +706,11 @@ async function request(command, mcp = false, trace = {}) {
       const previous = state
       state = next
       try { render(trace) } catch (error) { state = previous; throw error }
-      // Only the first full snapshot can retire restored retries. A stale GET
-      // must never discard a retry queued against a more recent revision.
-      if (!previous) {
-        for (const [key, { command }] of outbox) {
-          if (command.type === 'run.retry' && !state.runs.some(run => run.id === command.runId)) {
-            outbox.delete(key)
-            saveChat()
-          }
-        }
-      }
     }
-    if (decision.confirmed.length) {
-      for (const [key, entry] of outbox)
-        if (decision.confirmed.includes(entry.command.clientId)) finishSend(key, entry)
+    if (decision.confirmed.length || decision.missing.length) {
+      for (const key of decision.missing) outbox.delete(key)
+      for (const key of decision.confirmed) finishSend(key, outbox.get(key))
+      saveChat()
       renderOutbox()
     }
     synced = true

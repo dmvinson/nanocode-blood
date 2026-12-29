@@ -1,4 +1,4 @@
-// Run from relay/ after npm run build. No remote deploy config enables this entry point.
+// Run from relay/ after bun run build. No remote deploy config enables this entry point.
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'

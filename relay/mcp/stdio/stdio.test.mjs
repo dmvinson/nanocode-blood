@@ -1,32 +1,23 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { registerHooks } from 'node:module'
+import { mock } from 'bun:test'
 import { Readable, Writable } from 'node:stream'
 import test from 'node:test'
 import { servers, stdioTransport } from './index.ts'
 
-// Use Node processes in place of the Cloudflare runtime. The actual Worker methods,
+// Use Bun processes in place of the Cloudflare runtime. The actual Worker methods,
 // protocol parser, child program and stdin/stdout pipes run on every invocation.
-const hooks = registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === 'cloudflare:workers') {
-      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(`
-        export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env } }
-        export class DurableObject extends WorkerEntrypoint {}`) }
-    }
-    return next(specifier === '../transport/protocol' ? specifier + '.ts' : specifier, context)
-  },
-})
+class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env } }
+mock.module('cloudflare:workers', () => ({ WorkerEntrypoint, DurableObject: class extends WorkerEntrypoint {} }))
 const { default: Service, Sandbox } = await import('./service.ts')
-hooks.deregister()
 
 test('without configuration Relay starts no server; both allowlists apply before launch', async () => {
   assert.deepEqual(servers({}), [])
   const target = { type: 'stdio', server: 'demo' }
   await assert.rejects(stdioTransport({}).list(target), /Unknown stdio/)
-  const service = new Service({}, { SERVERS: { demo: ['node', 'demo.mjs'] } })
-  const env = { MCP_STDIO: service, MCP_STDIO_SERVERS: ['constructor', 'node -e bad'] }
+  const service = new Service({}, { SERVERS: { demo: ['bun', 'demo.mjs'] } })
+  const env = { MCP_STDIO: service, MCP_STDIO_SERVERS: ['constructor', 'bun -e bad'] }
   await assert.rejects(stdioTransport(env).list(target), /Unknown stdio/)
   for (const server of servers(env)) {
     await assert.rejects(stdioTransport(env).call({ ...target, server }, 'echo', {}), /Unknown stdio/)
@@ -35,7 +26,7 @@ test('without configuration Relay starts no server; both allowlists apply before
 
 test('real stdio discovery, call and failure each shut down their own process', async () => {
   const image = process.env.RELAY_STDIO_TEST_IMAGE
-  const argv = image ? ['node', '/opt/relay/demo.mjs'] : [process.execPath, `${import.meta.dirname}/demo.mjs`]
+  const argv = image ? ['bun', '/opt/relay/demo.mjs'] : [process.execPath, `${import.meta.dirname}/demo.mjs`]
   const closed = []
   const SANDBOX = {
     newUniqueId: () => crypto.randomUUID(),

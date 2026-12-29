@@ -1,24 +1,15 @@
-import { registerHooks } from 'node:module'
+import { mock } from 'bun:test'
 import '../plugins/wasm-loader.mjs'
+
+mock.module('cloudflare:workers', () => ({
+  DurableObject: class { constructor(ctx, env) { this.ctx = ctx; this.env = env } },
+}))
 
 // Most scenarios supply a scripted stream. The cross-client world instead
 // runs the real account adapters and intercepts their outbound HTTP.
-const hooks = registerHooks({
-  resolve(id, context, next) {
-    if (id === 'cloudflare:workers' || id === '../provider/index') return { shortCircuit: true, url: `mock:${id}` }
-    return next(/^(?:\.\.?\/)+[\w/-]+$/.test(id) ? `${id}.ts` : id, context)
-  },
-  load(url, context, next) {
-    if (!url.startsWith('mock:')) return next(url, context)
-    return { shortCircuit: true, format: 'module', source: url === 'mock:cloudflare:workers'
-      ? 'export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } }'
-      : `import { providerFor as accounts } from '${new URL('../provider/index.ts', import.meta.url)}'
-         export { credentialRequest, RelayCredentials } from '${new URL('../provider/index.ts', import.meta.url)}'
-         export const providerFor = env => env.provider ?? accounts(env)` }
-  },
-})
+const { providerFor: accounts, ...provider } = await import('../provider/index.ts')
+mock.module('../provider/index.ts', () => ({ ...provider, providerFor: env => env.provider ?? accounts(env) }))
 export const { default: worker, Workspace, Run, RelayCredentials } = await import('./index.ts')
-hooks.deregister()
 
 export function context() {
   const data = new Map()

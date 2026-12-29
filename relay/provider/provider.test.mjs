@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { build } from 'esbuild'
+import { workerModules } from './worker-modules.mjs'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
 import { eventData } from '../sse.ts'
 
-const bundle = await build({
-  bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+const modules = await workerModules({
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { providerFor, credentialRequest } from './index.ts'
     export { RelayCredentials } from './index.ts'
@@ -63,7 +62,7 @@ test('SSE preserves data whitespace and UTF-8 across single-byte reads, and canc
 test('Responses handles mixed SSE endings and stops on cancellation, malformed or incomplete events', async t => {
   let body
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    modules, compatibilityDate: '2026-06-01',
     outboundService: () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
   }))
   t.after(() => mf.dispose())
@@ -90,7 +89,7 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
   const { privateKey, publicKey } = await generateKeyPair('RS256')
   let challenge, nonce, refreshes = 0, requests = 0, fail = false, denyScope = true
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    modules, compatibilityDate: '2026-06-01',
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
     async outboundService(req) {
       requests++
@@ -186,7 +185,7 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
 test('Responses replays auto and approved calls, without executing a pending action twice', async t => {
   const bodies = [], outputs = []
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    modules, compatibilityDate: '2026-06-01',
     async outboundService(req) {
       assert.equal(req.headers.get('authorization'), 'Bearer subscription')
       bodies.push(await req.json())

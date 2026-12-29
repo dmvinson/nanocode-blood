@@ -5,7 +5,7 @@
   "workers_dev": false,
   "preview_urls": false,
   "vars": {
-    "SERVERS": { "demo": ["node", "/opt/relay/demo.mjs"] }
+    "SERVERS": { "demo": ["bun", "/opt/relay/demo.mjs"] }
   },
   "durable_objects": {
     "bindings": [{ "name": "SANDBOX", "class_name": "Sandbox" }]

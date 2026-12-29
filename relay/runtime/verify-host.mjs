@@ -17,11 +17,14 @@ for (const author of ['user', 'bot']) for (const threadId of ['dm', 'group']) fo
     if (author === 'user' && threadId === 'dm' && messageId) acknowledged.add(`message.send:${messageId}`)
     if (id === 'r' && retryClientId) acknowledged.add(`run.retry:${retryClientId}`)
     for (const type of ['message.send', 'run.retry', 'unknown']) {
-      const outbox = ids.map(clientId => ({ type, clientId, threadId: 'dm', runId: 'r' }))
+      const outbox = ids.map(clientId => ({ type, clientId, threadId: 'dm', runId: 'r', sending: clientId === 'current' }))
       const expected = ids.filter(key => acknowledged.has(`${type}:${key}`))
-      for (const current of [4, 5, 6]) {
+      for (const current of [-1, 4, 5, 6]) {
         const result = syncDecision({ current, status: 200, state, outbox })
-        assert.equal(result.apply, current === 4)
+        assert.equal(result.apply, current < state.revision)
+        // A first snapshot can retire a restored retry, never one still in flight.
+        const orphan = current === -1 && type === 'run.retry' && id !== 'r'
+        assert.deepEqual(result.missing, orphan ? ['old'] : [])
         assert.deepEqual(result.confirmed, expected, JSON.stringify({ state, outbox, current }))
         receipts++
       }

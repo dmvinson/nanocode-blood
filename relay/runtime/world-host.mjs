@@ -10,7 +10,7 @@ export function check(ok, invariant) {
   if (!ok) throw Object.assign(new Error(invariant), { code: 'INVARIANT' })
 }
 
-// Worlds execute serially in a dedicated Node process. Restore even after a
+// Worlds execute serially in a dedicated Bun process. Restore even after a
 // failing replay: minimization runs many worlds in this same process.
 export function host(upstream, fault, trace) {
   const scope = new DisposableStack()
@@ -166,7 +166,7 @@ export function host(upstream, fault, trace) {
     replace(globalThis, 'setTimeout', deny('wall timer'))
     replace(globalThis, 'setInterval', deny('wall interval'))
     replace(AbortSignal, 'timeout', deadline)
-    // Node's Response disallows 101. Model only the Workers upgrade and frames.
+    // Model only the Workers upgrade and frames.
     replace(globalThis, 'WebSocketPair', class {
       constructor() {
         const client = { frames: [] }

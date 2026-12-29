@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 // Workspace, Run, Blood kernel and plugins on both sides of a cold restart.
 const seed = Number(process.argv[2] ?? process.env.SEED ?? 42)
 assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff)
-console.log(`Replay: node runtime/history.sim.mjs ${seed}`)
+console.log(`Replay: bun runtime/history.sim.mjs ${seed}`)
 let rng = seed
 const draw = () => rng = (Math.imul(1664525, rng) + 1013904223) >>> 0
 let serial = 0

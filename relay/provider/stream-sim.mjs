@@ -1,7 +1,7 @@
-// From relay/: sh provider/scenarios/build.sh && node provider/stream-sim.mjs [seed] [index]
+// From relay/: bun run build:kernel && sh provider/scenarios/build.sh && node provider/stream-sim.mjs [seed] [index]
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { build } from 'esbuild'
+import { workerModules } from './worker-modules.mjs'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
 import { endpoints, frames, models } from './upstream.mjs'
 
@@ -12,8 +12,7 @@ const { instance: { exports: plan } } = await WebAssembly.instantiate(wasm, {})
 const count = plan.scenario_count()
 assert.equal(count, 60)
 for (let s = 0; s < 240; s++) assert.equal(plan.scenario_check(s), 1)
-const bundle = await build({
-  bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+const modules = await workerModules({
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { providerFor, credentialRequest, RelayCredentials as Credentials } from './index.ts'
     import { installStreamSplits } from './upstream.mjs'
@@ -37,7 +36,7 @@ const bundle = await build({
 
 let provider, fault, split, calls, failure, reads
 const mf = new Miniflare(convertV4MiniflareOptions({
-  modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-12-01',
+  modules, compatibilityDate: '2026-12-01',
   durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
   async outboundService(req) {
     try {

@@ -28,7 +28,7 @@ try {
   execFileSync('blood', ['build', 'relay.view', '--offline', '--target', 'wasm32-unknown-unknown',
     '--emit', 'cdylib', '--opt', 'z', '-o', wasm], { ...options, cwd: 'client' })
   const verdict = execFileSync(process.execPath, ['runtime/verify-host.mjs', wasm], options)
-  assert.equal(verdict.trim(), 'receipt decisions=3888 transcript transitions=1824')
+  assert.equal(verdict.trim(), 'receipt decisions=5184 transcript transitions=1824')
   console.log('Finite conformance passed:', verdict.trim())
 } finally {
   rmSync(stage, { recursive: true, force: true })

@@ -134,7 +134,7 @@ try {
   assert.match(await reply('scout', 'post note Another'), /not enabled/)
   await mcp({ type: 'disconnect', connectionId })
   console.log('Relay: reconnect, restart, handoff, trip changes and simulated send passed')
-  const tests = spawn(process.execPath, ['--test', 'runtime/runtime.test.mjs', 'runtime/tasks.test.mjs'], {
+  const tests = spawn('bun', ['run', 'test:runtime'], {
     stdio: 'inherit', env: { ...process.env, LOCAL_TOKEN: token, PORT: String(worker.port) },
   })
   assert.equal((await once(tests, 'exit'))[0], 0)

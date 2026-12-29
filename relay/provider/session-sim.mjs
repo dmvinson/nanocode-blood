@@ -1,10 +1,10 @@
-// From relay/: node provider/session-sim.mjs [uint32 seed]. No build or network required.
+// From relay/: bun run build:kernel && node provider/session-sim.mjs [uint32 seed].
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { build } from 'esbuild'
+import { workerModules } from './worker-modules.mjs'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
 
@@ -19,8 +19,7 @@ function pick(items) {
 
 // Keep the production router, owner verification and SQLite DO. Replace only the
 // unrelated Blood workspace with a consumer of the same accessToken RPC as a run.
-const bundle = await build({
-  bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+const modules = await workerModules({
   plugins: [{ name: 'omit-kernel', setup(build) {
     build.onLoad({ filter: /runtime[/\\]tasks\.ts$/ }, () => ({ contents: 'export class Workspace {} export class Run {}' }))
   } }],
@@ -145,7 +144,7 @@ async function advance(seconds, callers = 0) {
 }
 async function boot() {
   mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
+    modules, compatibilityDate: '2026-06-01',
     bindings: { ACCESS_TEAM: 'sim', ACCESS_AUD: 'relay', OWNER_EMAIL: owner, WORKSPACE_ORIGIN: origin },
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
     resourcePersistencePath: store, outboundService,

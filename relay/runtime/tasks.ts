@@ -12,7 +12,7 @@ import { notificationRequest, notifyCompletion } from './notifications'
 import { historyFor, visibleTurns } from './history'
 import { historyTools, retrieve } from './retrieval'
 import { loadState, saveState } from './transcript'
-import kernel from './dist/kernel.wasm'
+import { policy, requestStates } from './policy.ts'
 
 type Task = State['runs'][number]
 type Assignment = { id: string; attempt: string; messageId: string; ledger?: string; step?: number }
@@ -23,11 +23,9 @@ type Output = { text: string; pack: boolean; items?: string[]; failed: boolean; 
   approval?: { requestId: string; continuation: string; step: number } }
 const statuses: Task['status'][] = ['queued', 'running', 'completed', 'cancelled', 'failed', 'waiting']
 const events = ['submit', 'start', 'cancel', 'reassign', 'progress', 'complete', 'fail', 'wait', 'resume', 'retry'] as const
-const transition = new WebAssembly.Instance(kernel).exports.relay_transition as
-  (status: number, event: number, current: number) => number
 
 function next(task: Task | undefined, event: typeof events[number], current = true) {
-  return statuses[transition(task ? statuses.indexOf(task.status) : -1, events.indexOf(event), Number(current))]
+  return statuses[policy.relay_transition(task ? statuses.indexOf(task.status) : -1, events.indexOf(event), current)]
 }
 
 function validAttachment(file: Attachment) {
@@ -163,16 +161,18 @@ export class Workspace extends DurableObject<Env> {
             (cmd.type === 'pack.add' || receipt.cost === cmd.cost)
           return matches ? this.ownerView(state) : error(409, 'clientId already used')
         }
-        const message = state.messages.find(m => m.clientId === clientId)
-        const matches = cmd.type === 'run.retry' ? !receipt.botId && receipt.runId === cmd.runId
+        const message = cmd.type === 'message.send' && state.messages.find(m => m.clientId === clientId)
+        const same = cmd.type === 'run.retry' ? receipt.runId === cmd.runId
           : message && receipt.botId === cmd.botId && message.threadId === cmd.threadId && message.text === cmd.text &&
             (cmd.attachment === undefined || validAttachment(cmd.attachment)) &&
             message.attachment?.name === cmd.attachment?.name && message.attachment?.type === cmd.attachment?.type &&
             (!message.attachment || kv.get('file:' + message.id) === cmd.attachment?.data)
+        const run = state.runs.find(r => r.id === receipt.runId)
+        const replay = policy.relay_receipt(cmd.type === 'run.retry', !receipt.botId, !!same, run ? statuses.indexOf(run.status) : -1)
         // A late receipt can refer to an older attempt than the current assignment.
-        if (!matches) return error(409, 'clientId already used')
+        if (!replay) return error(409, 'clientId already used')
         this.diagnostics.record(cmd.type === 'run.retry' ? 'retry' : 'send', 'replay', { id: receipt.runId })
-        if (state.runs.some(r => r.id === receipt.runId && r.status === 'queued')) await this.ctx.storage.setAlarm(Date.now())
+        if (replay === 2) await this.ctx.storage.setAlarm(Date.now())
         return this.ownerView(state)
       }
     }
@@ -204,9 +204,10 @@ export class Workspace extends DurableObject<Env> {
       case 'run.reassign': {
         const task = state.runs.find(r => r.id === cmd.runId)
         if (!task) return error(404, 'Unknown run')
-        const status = next(task, cmd.type === 'run.cancel' ? 'cancel' : cmd.type === 'run.retry' ? 'retry' : 'reassign')
+        const event = cmd.type === 'run.cancel' ? 'cancel' : cmd.type === 'run.retry' ? 'retry' : 'reassign'
+        const status = next(task, event)
         if (!status) return error(409, 'Invalid run transition')
-        if (cmd.type !== 'run.retry' && kv.get('invoking:' + task.id)) return error(409, 'Tool request in progress')
+        if (event !== 'retry' && kv.get('invoking:' + task.id)) return error(409, 'Tool request in progress')
         const assignment = kv.get<Assignment>(task.id)!
         stop = assignment.attempt
         if (cmd.type === 'run.reassign') {
@@ -222,17 +223,15 @@ export class Workspace extends DurableObject<Env> {
           task.retryClientId = cmd.clientId
           kv.put('client:' + cmd.clientId, { runId: task.id })
         }
-        if (cmd.type !== 'run.cancel') {
+        if (status === 'queued') {
           assignment.ledger ??= assignment.attempt
           assignment.attempt = crypto.randomUUID()
           kv.put(task.id, assignment)
           dispatch = true
         }
         authenticated(assignment)
-        if (cmd.type === 'run.cancel') {
-          this.diagnostics.record('cancel', 'cancelled', assignment)
-          this.diagnostics.checkpoint()
-        } else this.diagnostics.record(cmd.type === 'run.retry' ? 'retry' : 'reassign', 'queued', assignment)
+        this.diagnostics.record(event, status, assignment)
+        if (status === 'cancelled') this.diagnostics.checkpoint()
         delete task.code
         delete task.requestId
         task.status = status
@@ -290,11 +289,9 @@ export class Workspace extends DurableObject<Env> {
       if (!request) continue
       // MCP marks a write uncertain before network I/O. Only after a restart
       // with no live decision is that marker itself the final result.
-      if (this.deciding.has(request.id)) {
-        deciding = true
-        continue
-      }
-      if (request.status === 'pending' || request.status === 'running') continue
+      const resume = policy.relay_resume(requestStates.indexOf(request.status), this.deciding.has(request.id))
+      deciding ||= resume === -1
+      if (resume !== 1) continue
       const pending = kv.get<NonNullable<Output['approval']>>('pending:' + task.id)!
       const toolResult = toolOutput(request.tool, request)
       kv.put('resume:' + task.id, { continuation: pending.continuation, toolResult })
@@ -427,44 +424,42 @@ export class Workspace extends DurableObject<Env> {
 
   async finish(a: Assignment, output: Output, recovered = false) {
     const state = this.state()
-    const task = this.advance(state, a, 'progress')
-    if (!task) {
+    const task = state.runs.find(r => r.id === a.id)
+    const dest = policy.relay_publish(task ? statuses.indexOf(task.status) : -1,
+      this.ctx.storage.kv.get<Assignment>(a.id)?.attempt === a.attempt, !!output.approval,
+      task?.requestId === output.approval?.requestId, output.failed)
+    if (!task || dest < 0) {
       this.diagnostics.record('publish', 'stale', a)
-      // A prior wait publication may have committed before its alarm failed.
-      if (output.approval && state.runs.some(r => r.id === a.id && r.status === 'waiting' && r.requestId === output.approval?.requestId)) {
-        await this.ctx.storage.setAlarm(Date.now())
-      }
+      if (dest === -2) await this.ctx.storage.setAlarm(Date.now())
       return
     }
+    let status = statuses[dest]
     if (recovered) this.diagnostics.record('publish', 'recovered', a)
     if (output.timing) {
       const { start, end, first, lostProgress, connect } = output.timing
       if (first !== undefined) this.diagnostics.record('firstDelta', 'ok', a, first - start, first)
       if (lostProgress) this.diagnostics.record('progress', 'uncertain', a)
-      this.diagnostics.record('provider', connect ? 'connect' : output.failed ? 'failed' : output.approval ? 'waiting' : 'completed', a, end - start, end)
+      this.diagnostics.record('provider', connect ? 'connect' : status, a, end - start, end)
     }
     this.ctx.storage.kv.delete('invoking:' + task.id)
     // Old provider checkpoints may still request the fixture-only packing app.
     const pack = this.fixtures && output.pack
-    if (!output.approval && !output.failed && pack) {
+    if (status === 'completed' && pack) {
       // Plugin rejection is deterministic, even for a recovered checkpoint.
       // Leave storage and RPC errors outside this catch so publication retries.
       try { applyCommand(state, { type: 'pack.create', items: output.items }) }
-      catch { output = { failed: true, pack: false, text: 'Could not create the packing list. Try again.' } }
+      catch {
+        status = next(task, 'fail')
+        output = { failed: true, pack: false, text: 'Could not create the packing list. Try again.' }
+      }
     }
-    task.status = next(task, output.approval ? 'wait' : output.failed ? 'fail' : 'complete')
+    task.status = status
     task.text = output.text
-    if (output.approval) {
-      task.requestId = output.approval.requestId
+    if (status === 'waiting') {
+      task.requestId = output.approval!.requestId
       this.ctx.storage.kv.put('pending:' + task.id, output.approval)
-      this.save(state)
-      this.diagnostics.record('publish', 'waiting', a)
-      this.diagnostics.checkpoint()
-      // The decision may already have arrived between invoke and publication.
-      return this.ctx.storage.setAlarm(Date.now())
-    }
-    task.code = output.code
-    if (!output.failed) {
+    } else task.code = output.code
+    if (status === 'completed') {
       this.ctx.storage.kv.delete('resume:' + task.id)
       state.messages.push({ id: crypto.randomUUID(), replyTo: task.messageId, threadId: task.threadId, author: task.botId, createdAt: Date.now(),
         text: task.text, ...(task.memoryIds?.length ? { memoryIds: task.memoryIds } : {}),
@@ -472,9 +467,11 @@ export class Workspace extends DurableObject<Env> {
       delete task.memoryIds
     }
     this.save(state)
-    this.diagnostics.record('publish', output.failed ? 'failed' : 'completed', a)
+    this.diagnostics.record('publish', status, a)
     this.diagnostics.checkpoint()
-    if (!output.failed) {
+    // The decision may already have arrived between invoke and publication.
+    if (status === 'waiting') return this.ctx.storage.setAlarm(Date.now())
+    if (status === 'completed') {
       const started = Date.now()
       this.ctx.waitUntil(notifyCompletion(this.ctx, this.env, task.threadId).catch(() => 'failed' as const).then(outcome => {
         this.diagnostics.record('notification', outcome, a, Date.now() - started)

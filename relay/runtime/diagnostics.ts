@@ -1,7 +1,5 @@
-import kernel from './dist/kernel.wasm'
+import { policy } from './policy'
 
-const evict = new WebAssembly.Instance(kernel).exports.relay_evict as
-  (size: number, ambient: number, oldest: number, turn: number) => number
 const stages = ['auth', 'send', 'retry', 'reassign', 'cancel', 'dispatch', 'claim', 'provider',
   'firstDelta', 'progress', 'tool', 'approval', 'resume', 'publish', 'notification', 'mcp', 'sync', 'socket'] as const
 const outcomes = ['ok', 'failed', 'partial', 'skipped', 'queued', 'started', 'recovered', 'replay', 'stale',
@@ -41,7 +39,7 @@ export class Diagnostics {
     for (let i = 0; i < this.events.length; i++) {
       if (!this.events[i].run) { ambient++; oldest = i }
     }
-    const index = evict(this.events.length, ambient, oldest, Number(!!a))
+    const index = policy.relay_evict(this.events.length, ambient, oldest, !!a)
     if (index === -2) return
     if (index >= 0) this.events.splice(index, 1)
     this.events.unshift(sample)

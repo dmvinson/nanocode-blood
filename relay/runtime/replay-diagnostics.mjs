@@ -1,4 +1,4 @@
-// Run in a fresh Node process after npm run build. No network or wall clock.
+// Run in a fresh Bun process after bun run build. No network or wall clock.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { load } from '../client/web/view.mjs'

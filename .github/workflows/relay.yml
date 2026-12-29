@@ -9,15 +9,22 @@ on:
 permissions:
   contents: read
 jobs:
-  local-worker:
+  relay:
+    strategy:
+      matrix:
+        suite: [core, cloudflare]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: relay
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
       - uses: actions/setup-node@v4
+        if: matrix.suite == 'cloudflare'
         with:
           node-version: 26
       - name: Install Blood 0.0.26
@@ -30,8 +37,20 @@ jobs:
           echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $dest/compiler.tar.gz" | sha256sum -c -
           tar -xzf "$dest/compiler.tar.gz" -C "$dest"
           echo "$dest" >> "$GITHUB_PATH"
-      - run: npm ci
-      - run: npm run check
-      - name: Explore a fresh range of 10000 schedules
-        if: github.event_name == 'schedule'
-        run: npm run campaign -- --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000)) --seeds 10000
+      - name: Build and check ${{ matrix.suite }}
+        run: |
+          if [[ '${{ matrix.suite }}' == core ]]; then
+            tools="$RUNNER_TEMP/core-tools"
+            mkdir "$tools"
+            for tool in sh bash bun make dirname mkdir clang clang++ cc ld ld.lld wasm-ld ar env; do
+              ln -s "$(command -v "$tool")" "$tools/$tool"
+            done
+            export PATH="$tools:$RUNNER_TEMP/blood"
+            if command -v node; then exit 1; fi
+          fi
+          bun install --frozen-lockfile
+          bun run build
+          bun run check:${{ matrix.suite }}
+          if [[ '${{ matrix.suite }}' == core && "$GITHUB_EVENT_NAME" == schedule ]]; then
+            bun run campaign --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000)) --seeds 10000
+          fi

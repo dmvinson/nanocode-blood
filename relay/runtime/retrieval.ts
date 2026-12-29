@@ -1,6 +1,7 @@
 import type { ProviderInput, State } from '../contract'
 import type { Args } from '../mcp/types'
 import { zoomChildren } from './history'
+import { policy } from './policy'
 
 const id = { type: 'string', minLength: 1, maxLength: 128, pattern: '^[^:\\s]+$' }
 const cursor = { type: 'string', pattern: '^(0|[1-9][0-9]{0,8}):(0|[1-9][0-9]{0,8})$' }
@@ -40,10 +41,11 @@ export function retrieve(turns: State['messages'][], name: string, args: Args): 
       Object.keys(args).some(key => !Object.hasOwn(tool.properties, key))) return invalid
   const { query, date, id, cursor: page } = args
   if ('cursor' in args && (typeof page !== 'string' || !new RegExp(cursor.pattern).test(page))) return invalid
-  const [start, offset] = typeof page === 'string' ? page.split(':').map(Number) : [0, 0]
+  let [i, position] = typeof page === 'string' ? page.split(':').map(Number) : [0, 0]
+  const zoom = name === 'history_zoom'
   let messages: Message[]
   let search: RegExp | undefined
-  if (name === 'history_zoom' || 'id' in args) {
+  if (zoom || 'id' in args) {
     if (typeof id !== 'string' || !/^[^:\s]{1,128}(:[^:\s]{1,128})?$/u.test(id)) return invalid
     const [first, last] = id.split(':')
     if (name === 'history_date' && (last || 'date' in args || 'cursor' in args)) return invalid
@@ -52,7 +54,8 @@ export function retrieve(turns: State['messages'][], name: string, args: Args): 
       const end = turns.findIndex(turn => turn[0]?.id === last)
       if (begin < 0 || end < begin) return unavailable
       const range = turns.slice(begin, end + 1)
-      if (range.length > 4) return page ? invalid : zoomChildren(range)
+      const width = policy.relay_span(range.length, 4)
+      if (width > 1) return page ? invalid : zoomChildren(range, width)
       messages = range.flat()
     } else {
       const message = turns.flat().find(m => m.id === first)
@@ -66,18 +69,14 @@ export function retrieve(turns: State['messages'][], name: string, args: Args): 
     messages = turns.flat().filter(m => timestamp(m)?.startsWith(date))
   } else {
     if (typeof query !== 'string' || query.length > 512 || !query.trim() || [...query].length > 256) return invalid
-    const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu')
-    search = literal
-    messages = turns.flat().filter(m => literal.test(m.text))
+    search = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu')
+    messages = turns.flat().filter(m => search?.test(m.text))
   }
 
-  if (page && (start >= messages.length || (offset && (name !== 'history_zoom' || offset >= messages[start].text.length)))) return invalid
+  if (page && (i >= messages.length || (position && (!zoom || position >= messages[i].text.length)))) return invalid
   const results = []
   const encoder = new TextEncoder()
-  const zoom = name === 'history_zoom'
-  let remaining = 8100
-  let i = start
-  let position = offset
+  let used = 0
   while (i < messages.length && results.length < 12) {
     const message = messages[i]
     const { text, author, id } = message
@@ -90,14 +89,12 @@ export function retrieve(turns: State['messages'][], name: string, args: Args): 
     if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
     const row = { id, role: author === 'user' ? 'user' : 'assistant', date: timestamp(message),
       offset: from, text: text.slice(from, end) }
-    remaining -= encoder.encode(JSON.stringify(row)).length + 1
-    if (remaining < 0) break
+    used += encoder.encode(JSON.stringify(row)).length + 1
+    const next = policy.relay_page(used, zoom, end, text.length)
+    if (next < 0) break
     results.push(row)
-    if (zoom && end < text.length) position = end
-    else {
-      i++
-      position = 0
-    }
+    position = next
+    if (!position) i++
   }
   return JSON.stringify({ messages: results, cursor: i < messages.length ? `${i}:${position}` : undefined })
 }

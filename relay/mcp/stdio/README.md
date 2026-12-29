@@ -6,8 +6,8 @@ Use offline servers that support Relay’s shared MCP `initialize` protocol thro
 
 ## Configure a server
 
-1. Install the reviewed program in this directory’s Dockerfile. Keep it runnable by the unprivileged `node` user. The included `demo` server exposes an offline echo tool.
-2. Add an entry like `"demo": ["node", "/opt/relay/demo.mjs"]` to `vars.SERVERS` in this directory’s Wrangler configuration. Do not put credentials in the image or argument list. Deploy this separate Worker only to an account with Containers enabled. Keep it private with no routes.
+1. Install the reviewed program in this directory’s Dockerfile. Keep it runnable by the unprivileged `bun` user. The included `demo` server exposes an offline echo tool.
+2. Add an entry like `"demo": ["bun", "/opt/relay/demo.mjs"]` to `vars.SERVERS` in this directory’s Wrangler configuration. Do not put credentials in the image or argument list. Deploy this separate Worker only to an account with Containers enabled. Keep it private with no routes.
 3. Merge the following into the main Relay Worker configuration for the environment using the service. Only names in both configurations can run. Use Relay’s connection and grant controls to authorize individual tools.
 
 ```json
@@ -19,12 +19,12 @@ Use offline servers that support Relay’s shared MCP `initialize` protocol thro
 
 ## Verify locally from `relay/`
 
-`node --test mcp/stdio/stdio.test.mjs` uses a real child process and substitutes local objects for Cloudflare bindings. To run those tests against the image and validate the service bundle with Docker and Buildx:
+`bun test ./mcp/stdio/stdio.test.mjs` uses a real child process and substitutes local objects for Cloudflare bindings. To run those tests against the image and validate the service bundle with Docker and Buildx:
 
 ```sh
 docker build -t relay-stdio-test mcp/stdio
-RELAY_STDIO_TEST_IMAGE=relay-stdio-test node --test mcp/stdio/stdio.test.mjs
-npx wrangler deploy --dry-run --config mcp/stdio/wrangler.jsonc
+RELAY_STDIO_TEST_IMAGE=relay-stdio-test bun test ./mcp/stdio/stdio.test.mjs
+bun run wrangler deploy --dry-run --config mcp/stdio/wrangler.jsonc
 ```
 
 These checks do not exercise Cloudflare’s hosted container runtime.

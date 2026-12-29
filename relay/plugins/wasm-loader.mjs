@@ -1,10 +1,9 @@
-// Node test equivalent of Wrangler's CompiledWasm module rule.
-import { registerHooks } from 'node:module'
-registerHooks({
-  load(url, context, next) {
-    if (!url.endsWith('.wasm')) return next(url, context)
-    return { shortCircuit: true, format: 'module', source: `
-      import { readFileSync } from 'node:fs'
-      export default new WebAssembly.Module(readFileSync(new URL(import.meta.url)))` }
+// Bun equivalent of Wrangler's CompiledWasm module rule.
+Bun.plugin({
+  name: 'compiled-wasm',
+  setup(build) {
+    build.onLoad({ filter: /\.wasm$/ }, async ({ path }) => ({
+      loader: 'object', exports: { default: await WebAssembly.compile(await Bun.file(path).arrayBuffer()) },
+    }))
   },
 })

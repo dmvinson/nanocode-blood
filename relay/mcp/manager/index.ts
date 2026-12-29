@@ -1,4 +1,5 @@
 import { deepCompareStrict, Validator } from '@cfworker/json-schema'
+import { policy, requestStates } from '../../runtime/policy.ts'
 import type { Connection, McpCommand, McpReply, McpState, RequestRecord, Target, Tool, Transport } from '../types'
 
 type Options = { fixtures: boolean; servers: string[]; changed: () => void }
@@ -6,6 +7,11 @@ type Pending = { name: string; pending: unknown }
 const connections = 'mcp:connection:'
 const requests = 'mcp:request:'
 const targets = 'mcp:target:'
+const events = ['ask', 'auto', 'approve', 'reject', 'revokeSetup', 'revoke', 'readFailed', 'complete'] as const
+
+function next(r: RequestRecord, event: typeof events[number]) {
+  return requestStates[policy.relay_approval(requestStates.indexOf(r.status), events.indexOf(event))]
+}
 
 function discover(tools: Tool[]): Tool[] {
   const names = new Set<string>()
@@ -58,11 +64,10 @@ export class Manager {
   }
 
   invalidate(matches: (r: RequestRecord) => boolean) {
-    for (const r of this.preparing.values()) if (matches(r)) r.status = 'invalidated'
+    for (const r of this.preparing.values()) if (matches(r)) r.status = next(r, 'revokeSetup') ?? r.status
     for (const [key, r] of this.kv.list<RequestRecord>({ prefix: requests })) {
-      if (r.status === 'pending' && matches(r)) {
-        this.kv.put(key, { ...r, status: 'invalidated' })
-      }
+      const status = next(r, 'revoke')
+      if (status && matches(r)) this.kv.put(key, { ...r, status })
     }
   }
 
@@ -169,7 +174,7 @@ export class Manager {
     let request: RequestRecord
     if (cmd.type === 'decide') {
       const saved = this.kv.get<RequestRecord>(requests + cmd.requestId)
-      if (!saved || saved.status !== 'pending' || typeof cmd.approve !== 'boolean') throw new Error('Not a pending request')
+      if (!saved || typeof cmd.approve !== 'boolean') throw new Error('Not a pending request')
       request = saved
     } else {
       const { connectionId, botId, tool, args } = cmd
@@ -179,9 +184,9 @@ export class Manager {
     const c = this.connection(connectionId)
     const grant = c.grants.find(g => g.botId === botId && g.tool === tool)
     const spec = c.tools.find(t => t.name === tool)
-    if (!botIds.includes(botId) || !spec || !grant || (grant.mode === 'auto' && !spec.readOnly)) {
-      throw new Error('Tool access denied')
-    }
+    const status = next(request, cmd.type === 'decide' ? cmd.approve ? 'approve' : 'reject' : grant?.mode ?? 'ask')
+    if (!status) throw new Error('Not a pending request')
+    if (!botIds.includes(botId) || !spec || !grant || (grant.mode === 'auto' && !spec.readOnly)) throw new Error('Tool access denied')
     if (key) {
       const prior = this.kv.get<string>(key)
       if (prior) {
@@ -196,11 +201,10 @@ export class Manager {
       if (!new Validator(spec.inputSchema, '2020-12').validate(args).valid) throw new Error()
     } catch { throw new Error('Invalid tool arguments') }
     if (key) this.kv.put(key, request.id)
-    if (cmd.type === 'decide' && !cmd.approve) request.status = 'rejected'
-    else if (cmd.type === 'decide' || grant.mode === 'auto') {
+    request.status = status
+    if (status === 'uncertain') {
       // DO output gates commit this marker before the network request leaves.
       // A crash must not turn either the approval or the invocation into a retry.
-      request.status = 'uncertain'
       this.kv.put(requests + request.id, request)
       this.options.changed()
       // HTTP setup can yield across a revoke and regrant. Keep the original
@@ -211,9 +215,9 @@ export class Manager {
           if (request.status === 'invalidated') throw new Error('Tool permission changed')
           this.preparing.delete(connectionId)
         })
-        request.status = 'completed'
+        request.status = next(request, 'complete') ?? request.status
       } catch {
-        if (spec.readOnly && this.preparing.get(connectionId)?.status !== 'invalidated') request.status = 'failed'
+        if (spec.readOnly) request.status = next(request, 'readFailed') ?? request.status
       } finally {
         this.preparing.delete(connectionId)
       }

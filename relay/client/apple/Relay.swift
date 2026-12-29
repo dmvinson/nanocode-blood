@@ -66,7 +66,8 @@ struct Screen: Decodable {
 private struct SyncDecision: Decodable {
   let apply, accepted, signOut, refresh: Bool
   let target, pollMs, reconnectMs: Int
-  let confirmed: [String]
+  let confirmed, missing: [String]
+  let send: String
 }
 
 typealias BloodRender = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int) -> Int32
@@ -209,30 +210,28 @@ private struct Diagnostic: Decodable {
       SavedDrafts.save(SavedDrafts(text: saved, attachments: attachments, outbox: outbox))
     #endif
   }
-  func enqueue(_ command: [String: Any], composing: Bool = false) {
+  func enqueue(_ command: [String: Any], composing: Bool = false, retryID: String? = nil) {
     guard let action = command as? [String: String] else { return }
-    // A second tap on a pending starter or retry repeats the same intent.
-    // Explicitly composing the same text again is a separate send.
-    if !composing, let item = outbox.first(where: { $0.action == action && $0.attachment == nil }) {
-      retry(item)
-      return
+    var intent = action
+    intent["clientId"] = retryID ?? UUID().uuidString
+    guard let id = try? decide(intent: intent, fresh: composing, retry: retryID != nil).send, !id.isEmpty else { return }
+    let item: Outgoing
+    if let existing = outbox.first(where: { $0.id == id }) {
+      item = existing
+    } else {
+      let room = action["threadId"] ?? thread
+      item = Outgoing(id: id, thread: room, action: action, attachment: composing ? attachments[room] : nil)
+      outbox.append(item)
+      if composing {
+        if item.attachment != nil { attachments[room] = nil }
+        drafts["compose:" + room] = nil
+      } else { saveDrafts() }
     }
-    let room = action["threadId"] ?? thread
-    let attachment = composing ? attachments[room] : nil
-    let item = Outgoing(id: UUID().uuidString, thread: room, action: action, attachment: attachment)
-    outbox.append(item)
-    if composing {
-      if attachment != nil { attachments[room] = nil }
-      drafts["compose:" + room] = nil
-    } else { saveDrafts() }
-    retry(item)
-  }
-  func retry(_ item: Outgoing) {
-    guard outbox.contains(where: { $0.id == item.id }), sending.insert(item.id).inserted else { return }
+    sending.insert(id)
     Task {
       let accepted = await sync(item.command)
-      sending.remove(item.id)
-      if accepted { discard(item) } else { await sync() }
+      sending.remove(id)
+      if !accepted { await sync() }
     }
   }
   func discard(_ item: Outgoing) {
@@ -328,17 +327,31 @@ private struct Diagnostic: Decodable {
   private var pollDelay: Task<Void, Never>?
 
   private func decide(status: Int = 0, command: Bool = false, client: String? = nil,
-                      next: [String: Any]? = nil, event: Int = -1, pollOK: Bool = false) throws -> SyncDecision {
+                      next: [String: Any]? = nil, event: Int = -1, pollOK: Bool = false,
+                      intent: [String: String]? = nil, fresh: Bool = false, retry: Bool = false) throws -> SyncDecision {
     var input: [String: Any] = [
       "current": state["revision"] as? Int ?? -1, "target": target, "event": event,
       "status": status, "command": command, "chat": client != nil, "pollOK": pollOK,
-      "pending": outbox.contains { $0.id == client }, "connected": connected, "signedOut": signedOut,
+      "connected": connected, "signedOut": signedOut,
     ]
-    if let next {
-      input["state"] = next
-      input["outbox"] = outbox.map { item in
-        ["type": item.action["type"] ?? "", "clientId": item.id,
-         "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? ""]
+    input["clientId"] = client
+    input["state"] = next
+    if let intent {
+      input["intent"] = intent
+      input["fresh"] = fresh
+      input["retry"] = retry
+    }
+    if next != nil || client != nil || (intent != nil && !fresh) {
+      input["outbox"] = outbox.map { item -> [String: Any] in
+        var entry: [String: Any] = ["type": item.action["type"] ?? "", "clientId": item.id,
+          "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? "",
+          "sending": sending.contains(item.id)]
+        if intent != nil && !retry {
+          entry["text"] = item.action["text"]
+          entry["botId"] = item.action["botId"]
+          entry["attached"] = item.attachment != nil
+        }
+        return entry
       }
     }
     return try project(JSONSerialization.data(withJSONObject: input), using: relay_sync)
@@ -432,8 +445,8 @@ private struct Diagnostic: Decodable {
         state = next
         do { try render(run: run) } catch { state = previous; throw error }
       }
-      if !decision.confirmed.isEmpty {
-        outbox.removeAll { decision.confirmed.contains($0.id) }
+      if !decision.confirmed.isEmpty || !decision.missing.isEmpty {
+        outbox.removeAll { decision.confirmed.contains($0.id) || decision.missing.contains($0.id) }
         saveDrafts()
       }
       if command != nil || since.isEmpty { notice = "" }
@@ -892,7 +905,7 @@ private struct Outbox: View {
         } else {
           HStack(spacing: 16) {
             Text("Not confirmed").foregroundStyle(.secondary)
-            Button("Retry") { model.retry(item) }.fontWeight(.semibold)
+            Button("Retry") { model.enqueue(item.action, retryID: item.id) }.fontWeight(.semibold)
             Button("Discard", role: .destructive) { model.discard(item) }
           }.frame(minHeight: 44)
         }

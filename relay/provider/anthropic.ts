@@ -1,5 +1,4 @@
 import type { Args } from '../mcp/types'
-import { eventData } from '../sse'
 
 function messages(input: any[]) {
   const result: { role: string; content: Args[] }[] = []
@@ -25,37 +24,23 @@ function messages(input: any[]) {
   return result
 }
 
-export async function* anthropicStep(token: string, body: any, caller: AbortSignal) {
-  const timeout = AbortSignal.timeout(120_000)
-  const signal = AbortSignal.any([caller, timeout])
-  let failure = 'Claude request failed'
-  try {
-    signal.throwIfAborted()
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST', signal, redirect: 'manual',
-      headers: { 'x-api-key': token, 'anthropic-version': '2023-06-01',
-        'content-type': 'application/json', accept: 'text/event-stream' },
-      body: JSON.stringify({
-        model: body.model, stream: true, max_tokens: 8192, system: body.instructions, messages: messages(body.input),
-        ...(body.tools.length && {
-          tools: body.tools.map(({ name, description, parameters }: any) => ({ name, description, input_schema: parameters })),
-          tool_choice: { type: 'auto', disable_parallel_tool_use: true },
-        }),
+export const anthropic = {
+  label: 'Claude', url: 'https://api.anthropic.com/v1/messages',
+  body({ model, instructions, input, tools }: any) {
+    return {
+      model, stream: true, max_tokens: 8192, system: instructions, messages: messages(input),
+      ...(tools.length && {
+        tools: tools.map(({ name, description, parameters }: any) => ({ name, description, input_schema: parameters })),
+        tool_choice: { type: 'auto', disable_parallel_tool_use: true },
       }),
-    })
-    if (!response.ok) {
-      failure = response.status === 401 ? 'Connect Claude to continue' : `Claude request failed (${response.status})`
-      throw new Error(failure)
     }
-    failure = 'Incomplete Claude reply'
-    if (!response.body) throw new Error(failure)
+  },
+  async *reply(events: AsyncIterable<any>, signal: AbortSignal) {
     const output: Args[] = []
     let text = false, tool = false, index = 0, reason = '', partial = ''
     let block: Args | undefined
-    for await (const data of eventData(response.body, { signal })) {
+    for await (const event of events) {
       signal.throwIfAborted()
-      if (!data) continue
-      const event = JSON.parse(data)
       if (event.type === 'error') break
       if (event.type === 'content_block_start') {
         if (reason || block || event.index !== index) break
@@ -100,10 +85,5 @@ export async function* anthropicStep(token: string, body: any, caller: AbortSign
         return { output, text }
       }
     }
-  } catch {
-    // Network errors and JSON parser diagnostics can include private request or response data.
-    caller.throwIfAborted()
-    if (timeout.aborted) throw new Error('Claude request timed out')
-  }
-  throw new Error(failure)
+  },
 }

@@ -4,7 +4,7 @@ Run commands from `relay/client`. Install Blood 0.0.26 and Clang 16+ with `wasm-
 
 ```sh
 blood check && blood lint view
-make test                         # web build and Node tests against the compiled module
+make test                         # web build and Bun tests against the compiled module
 make mac                          # apple/dist/mac/Relay.app
 sh apple/build.sh preview         # Mac only: rebuild local Blood views on save
 make sim                          # apple/dist/sim/Relay.app
@@ -12,7 +12,7 @@ make sim                          # apple/dist/sim/Relay.app
 
 `make web` writes the Worker assets to `dist/`. Only that directory belongs in web deployment. Apple libraries, C headers and ad hoc signed apps stay under `apple/dist/`.
 
-Install the web bundler with `npm ci` in `relay/`. Run `npm run dev` there for local Wrangler with client rebuilds, or `npm run watch:web` for just the builder. Both watch `client/web/`, `client/view/` and `client/workspace.blood`. A compiler or bundler failure leaves the last successful page available. Restart dev for changes to the Worker’s Blood kernel or plugins.
+Install the web bundler with `bun install --frozen-lockfile` in `relay/`. Run `bun run dev` there for local Wrangler with client rebuilds, or `bun run watch:web` for just the builder. Both watch `client/web/`, `client/view/` and `client/workspace.blood`. A compiler or bundler failure leaves the last successful page available. Restart dev for changes to the Worker’s Blood kernel or plugins.
 
 The main page embeds one release of the scripts, styles, image and Blood view. Visible tabs check `/release.txt` every minute (every two seconds on loopback) and on return to the tab. Test by editing a note, switching to Apps, then changing the page title in `web/index.html`. The old title should remain until you save the note and leave the editor. The new title should appear once, without changing the route. Active runs, drafts, unconfirmed sends and open credential forms also defer reload. The standalone accounts page never interrupts sign-in.
 
@@ -22,7 +22,7 @@ The Mac preview keeps the current model while replacing the local Blood view and
 
 For the private Mac app instead of the local preview, run `xcodegen generate` in `relay/ios`, open `Relay.xcodeproj`, select the **RelayMac** scheme and your signing team, and set `BLOOD` to the absolute compiler path. Archive for Apple silicon. The app uses Cloudflare Access, saves the workspace session in Keychain, and opens the default browser for ChatGPT sign-in. Use Developer ID signing and notarization for distribution outside the Mac App Store.
 
-For an isolated local demo, run `npm ci && npm run build && npm run demo` from `relay/`. Open the demo origin in a browser. Use `#apps`, `#pack`, `#trip`, `#expenses`, `#notes` or `#chat/scout` for direct entry. On Apple platforms, with the same demo reachable on the Mac's localhost and a booted iPhone simulator:
+For an isolated local demo, run `bun install --frozen-lockfile && bun run build && bun run demo` from `relay/`. Open the demo origin in a browser. Use `#apps`, `#pack`, `#trip`, `#expenses`, `#notes` or `#chat/scout` for direct entry. On Apple platforms, with the same demo reachable on the Mac's localhost and a booted iPhone simulator:
 
 ```sh
 open --env RELAY_URL=http://localhost:3000 apple/dist/mac/Relay.app
@@ -40,7 +40,9 @@ Hosts watch `/api/events` for revisions and poll when disconnected. The demo use
 
 ## Replay sync decisions
 
-After `await load(bytes)`, the named `syncDecision` export in `web/view.mjs` calls the same `relay_sync` as Swift. Supply `current` (the displayed revision), `target` (the highest socket hint so far), `connected` and `signedOut`. Start revisions at −1. Pass `event` for a socket revision, or `status` (0 for a lost response), `command`, `chat`, `pending` (whether that client ID is still queued), `state` (the incoming owner snapshot) and `outbox` (pending command identities) for a response. No message bodies or attachments are needed in the outbox.
+After `await load(bytes)`, the named `syncDecision` export in `web/view.mjs` calls the same `relay_sync` as Swift. Supply `current` (the displayed revision), `target` (the highest socket hint so far), `connected` and `signedOut`. Start revisions at −1. Pass `event` for a socket revision, or `status` (0 for a lost response), `command`, `chat`, `clientId` (for a chat POST), `state` (the incoming owner snapshot) and `outbox` (pending identities and in-flight flags) for a response.
+
+Before dispatch, pass `intent` with a candidate client ID. `send` returns the ID to use, or an empty string to suppress the send. Use `retry` for a specific queued ID and `fresh` for an explicit new native composition. Only local matching needs text, bot and attachment presence. Never pass attachment bytes. On the first snapshot, retire `missing` retries separately from confirmed deliveries: the run is absent, not acknowledged.
 
 Only advance the displayed revision on `apply` and successful rendering. Consume `confirmed` client IDs even on older snapshots. `accepted` also covers direct POST acknowledgments: a newer retry can replace the previous receipt. Keep `target` across reconnects. After a GET, pass `pollOK` with the latest displayed revision and target to schedule `pollMs`. On socket close use `reconnectMs`. Stop both on `signOut`.
 

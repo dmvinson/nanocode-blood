@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
-import { Manager } from './index.ts'
+import '../../plugins/wasm-loader.mjs'
+const { Manager } = await import('./index.ts')
 
 const schema = { type: 'object', required: ['text'], additionalProperties: false,
   properties: { text: { type: 'string', minLength: 1 }, count: { type: 'integer', minimum: 1 } } }

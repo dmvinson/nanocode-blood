@@ -287,7 +287,7 @@ test('seeded transcript simulation', async t => {
       phase = 'replay comparison'
       assert.deepEqual(first, second)
     } catch (error) {
-      t.diagnostic(`${phase} failed. Replay: RELAY_SEED=${seed} npm run simulate`)
+      t.diagnostic(`${phase} failed. Replay: RELAY_SEED=${seed} bun run simulate`)
       throw error
     }
   }

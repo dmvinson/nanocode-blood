@@ -1,4 +1,4 @@
-FROM node:26-alpine
+FROM oven/bun:1.4.4-alpine
 COPY demo.mjs /opt/relay/demo.mjs
-USER node
+USER bun
 CMD ["sleep", "60"]
