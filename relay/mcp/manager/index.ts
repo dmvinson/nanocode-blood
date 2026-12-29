@@ -26,6 +26,7 @@ export class Manager {
   private readonly transport: Transport
   private readonly options: Options
   private readonly queue = new Map<string, Promise<unknown>>()
+  private readonly preparing = new Map<string, RequestRecord>()
 
   constructor(ctx: DurableObjectState, transport: Transport, options: Options) {
     this.kv = ctx.storage.kv
@@ -57,6 +58,8 @@ export class Manager {
   }
 
   private invalidate(id: string, matches: (r: RequestRecord) => boolean) {
+    const preparing = this.preparing.get(id)
+    if (preparing && matches(preparing)) preparing.status = 'invalidated'
     for (const [key, r] of this.kv.list<RequestRecord>({ prefix: requests })) {
       if (r.connectionId === id && r.status === 'pending' && matches(r)) {
         this.kv.put(key, { ...r, status: 'invalidated' })
@@ -199,11 +202,19 @@ export class Manager {
       request.status = 'uncertain'
       this.kv.put(requests + request.id, request)
       this.options.changed()
+      // HTTP setup can yield across a revoke and regrant. Keep the original
+      // approval invalidated until the synchronous boundary before tools/call.
+      if (target.type === 'http') this.preparing.set(connectionId, request)
       try {
-        request.result = await this.transport.call(target, tool, args)
+        request.result = await this.transport.call(target, tool, args, () => {
+          if (request.status === 'invalidated') throw new Error('Tool permission changed')
+          this.preparing.delete(connectionId)
+        })
         request.status = 'completed'
       } catch {
-        if (spec.readOnly) request.status = 'failed'
+        if (spec.readOnly && this.preparing.get(connectionId)?.status !== 'invalidated') request.status = 'failed'
+      } finally {
+        this.preparing.delete(connectionId)
       }
     }
     this.kv.put(requests + request.id, request)

@@ -1,3 +1,4 @@
+import { eventData } from '../../sse'
 import type { Args } from '../types'
 import { object } from './protocol'
 
@@ -23,24 +24,22 @@ export async function read(response: Response, id?: number): Promise<Args> {
   const mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
   const sse = mime === 'text/event-stream' && id !== undefined
   if (!response.body || (!sse && mime !== 'application/json')) throw new Error('Invalid MCP content type')
-  const decoder = new TextDecoder()
-  let buffer = '', size = 0
+  const maxBytes = 2 * 1024 * 1024
   try {
-    for await (const chunk of response.body) {
-      size += chunk.byteLength
-      if (size > 2 * 1024 * 1024) break
-      buffer += decoder.decode(chunk, { stream: true })
-      if (!sse) continue
-      const frames = buffer.split(/\r\n\r\n|\n\n|\r\r/)
-      buffer = frames.pop()!
-      for (const frame of frames) {
-        const data = frame.split(/\r\n|\n|\r/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+    if (sse) {
+      for await (const data of eventData(response.body, { maxBytes })) {
         if (!data) continue
         const message = JSON.parse(data)
         if (object(message) && message.id === id && !('method' in message)) return message
       }
-    }
-    if (!sse && size <= 2 * 1024 * 1024) {
+    } else {
+      const decoder = new TextDecoder()
+      let buffer = '', size = 0
+      for await (const chunk of response.body) {
+        size += chunk.byteLength
+        if (size > maxBytes) throw new Error('Response too large')
+        buffer += decoder.decode(chunk, { stream: true })
+      }
       const message = JSON.parse(buffer + decoder.decode())
       if (object(message)) return message
     }

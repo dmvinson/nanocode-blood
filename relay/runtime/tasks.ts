@@ -1,19 +1,23 @@
 import { DurableObject } from 'cloudflare:workers'
-import type { Command, OwnerState, ProviderInput, State } from '../contract'
-import type { Args, McpCommand } from '../mcp/types'
+import type { Attachment, Command, OwnerState, ProviderInput, State } from '../contract'
+import { toolOutput, type Args, type McpCommand } from '../mcp/types'
 import { Manager } from '../mcp/manager/index'
 import { transport } from '../mcp/index'
 import { servers } from '../mcp/stdio/index'
-import { applyCommand, contextFor, initialState, plugins } from '../plugins/index'
+import { applyCommand, botContext, initialState, plugins } from '../plugins/index'
 import { readExecutor, providerFor } from '../provider/index'
 import type { Env } from './index'
+import { notificationRequest, notifyCompletion } from './notifications'
 import kernel from './dist/kernel.wasm'
 
 type Task = State['runs'][number]
-type Assignment = { id: string; attempt: string; messageId: string }
-type Output = { text: string; pack: boolean; failed: boolean }
-const statuses: Task['status'][] = ['queued', 'running', 'completed', 'cancelled', 'failed']
-const events = ['submit', 'start', 'cancel', 'reassign', 'progress', 'complete', 'fail'] as const
+type Assignment = { id: string; attempt: string; messageId: string; ledger?: string; step?: number }
+type Receipt = { runId: string; botId?: string } | { type: 'pack.add' | 'expense.add'; label: string; cost?: number }
+type Checkpoint = { continuation: string; toolResult?: string }
+type Output = { text: string; pack: boolean; items?: string[]; failed: boolean; code?: 'connect'
+  approval?: { requestId: string; continuation: string; step: number } }
+const statuses: Task['status'][] = ['queued', 'running', 'completed', 'cancelled', 'failed', 'waiting']
+const events = ['submit', 'start', 'cancel', 'reassign', 'progress', 'complete', 'fail', 'wait', 'resume', 'retry'] as const
 const transition = new WebAssembly.Instance(kernel).exports.relay_transition as
   (status: number, event: number, current: number) => number
 
@@ -21,20 +25,39 @@ function next(task: Task | undefined, event: typeof events[number], current = tr
   return statuses[transition(task ? statuses.indexOf(task.status) : -1, events.indexOf(event), Number(current))]
 }
 
+function validAttachment(file: Attachment) {
+  const limit = 128 * 1024
+  if (!file || typeof file.name !== 'string' || !file.name.trim() || file.name.length > 255 ||
+      !['image/jpeg', 'image/png', 'text/plain'].includes(file.type) ||
+      typeof file.data !== 'string' || !file.data || file.data.length > Math.ceil(limit / 3) * 4) return false
+  try {
+    const data = atob(file.data)
+    return data.length <= limit && btoa(data) === file.data
+  } catch { return false }
+}
+
 export class Workspace extends DurableObject<Env> {
+  private deciding = new Set<string>()
   private mcp = new Manager(this.ctx, transport(this.env), {
     fixtures: this.env.RELAY_FIXTURES === '1', servers: servers(this.env),
-    changed: () => this.save(this.state()),
+    changed: () => {
+      const state = this.state()
+      this.save(state)
+      if (state.runs.some(r => r.status === 'waiting')) this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now()))
+    },
   })
 
   private ownerView(state: State) {
+    // Only the provider needs the file bytes. Clients render the filename.
     return Response.json({ ...state, mcp: this.mcp.snapshot() } satisfies OwnerState,
       { headers: { 'cache-control': 'no-store' } })
   }
 
   // SQLite's synchronous KV API keeps each read/modify/write in one input gate.
   private state(): State {
-    return this.ctx.storage.kv.get<State>('state') ?? initialState(this.env.RELAY_FIXTURES === '1')
+    const state = this.ctx.storage.kv.get<State>('state') ?? initialState(this.env.RELAY_FIXTURES === '1')
+    for (const run of state.runs) run.messageId ??= this.ctx.storage.kv.get<Assignment>(run.id)?.messageId
+    return state
   }
 
   override webSocketClose(socket: WebSocket) {
@@ -51,6 +74,7 @@ export class Workspace extends DurableObject<Env> {
 
   override async fetch(request: Request) {
     const url = new URL(request.url)
+    if (url.pathname === '/api/notifications') return notificationRequest(request, this.ctx, this.env)
     const error = (status: number, error: string) => Response.json({ error }, { status })
     if (url.pathname === '/api/events') {
       if (request.headers.get('Upgrade') !== 'websocket') return error(426, 'Expected WebSocket')
@@ -63,11 +87,17 @@ export class Workspace extends DurableObject<Env> {
       const command = await request.json<McpCommand>().catch(() => null)
       if (!command || typeof command.type !== 'string') return error(400, 'Invalid command')
       const bots = this.state().bots.map(b => b.id)
+      if (command.type === 'decide') {
+        if (this.deciding.has(command.requestId)) return error(400, 'Decision in progress')
+        this.deciding.add(command.requestId)
+      }
       try {
         const reply = await this.mcp.execute(command, bots, url.origin + '/mcp-callback')
         return Response.json(reply, { headers: { 'cache-control': 'no-store' } })
       } catch (e) {
         return error(400, e instanceof Error ? e.message : 'Connection failed')
+      } finally {
+        if (command.type === 'decide') this.deciding.delete(command.requestId)
       }
     }
     if (request.method === 'GET') {
@@ -80,35 +110,77 @@ export class Workspace extends DurableObject<Env> {
     let state = this.state()
     let dispatch = false
     let stop: string | undefined
+    const { kv } = this.ctx.storage
+    const add = cmd.type === 'pack.add' || cmd.type === 'expense.add'
+    if (cmd.type === 'run.retry' || ((cmd.type === 'message.send' || add) && cmd.clientId !== undefined)) {
+      const { clientId } = cmd
+      if (typeof clientId !== 'string' || !clientId.trim() || clientId.length > 200) return error(400, 'Invalid clientId')
+      const receipt = kv.get<Receipt>('client:' + clientId)
+      if (receipt) {
+        if (add || 'type' in receipt) {
+          const matches = add && 'type' in receipt && receipt.type === cmd.type && receipt.label === cmd.label &&
+            (cmd.type === 'pack.add' || receipt.cost === cmd.cost)
+          return matches ? this.ownerView(state) : error(409, 'clientId already used')
+        }
+        const message = state.messages.find(m => m.clientId === clientId)
+        const matches = cmd.type === 'run.retry' ? !receipt.botId && receipt.runId === cmd.runId
+          : message && receipt.botId === cmd.botId && message.threadId === cmd.threadId && message.text === cmd.text &&
+            (cmd.attachment === undefined || validAttachment(cmd.attachment)) &&
+            message.attachment?.name === cmd.attachment?.name && message.attachment?.type === cmd.attachment?.type &&
+            (!message.attachment || kv.get('file:' + message.id) === cmd.attachment?.data)
+        return matches ? this.ownerView(state) : error(409, 'clientId already used')
+      }
+    }
     switch (cmd.type) {
       case 'message.send': {
-        const { threadId, botId, text } = cmd
+        const { threadId, botId, text, clientId, attachment } = cmd
         const thread = state.threads.find(t => t.id === threadId)
-        if (!thread?.botIds.includes(botId) || typeof text !== 'string' || !text.trim() || text.length > 16000) {
+        if (!thread?.botIds.includes(botId) || typeof text !== 'string' || (!text.trim() && !attachment) || text.length > 16000 ||
+            (attachment !== undefined && !validAttachment(attachment))) {
           return error(400, 'Invalid message or recipient')
         }
         const id = crypto.randomUUID()
         const messageId = crypto.randomUUID()
-        state.messages.push({ id: messageId, threadId, author: 'user', text })
-        state.runs.push({ id, threadId, botId, text: '', status: next(undefined, 'submit') })
-        this.ctx.storage.kv.put(id, { id, messageId, attempt: crypto.randomUUID() })
+        // Keep binaries out of the single bounded state row rewritten on every delta.
+        if (attachment) kv.put('file:' + messageId, attachment.data)
+        state.messages.push({ id: messageId, threadId, author: 'user', text, clientId,
+          attachment: attachment && { name: attachment.name, type: attachment.type, data: '' } })
+        state.runs.push({ id, messageId, threadId, botId, text: '', status: next(undefined, 'submit') })
+        kv.put(id, { id, messageId, attempt: crypto.randomUUID() })
+        if (clientId) kv.put('client:' + clientId, { runId: id, botId })
         dispatch = true
         break
       }
+      case 'run.retry':
       case 'run.cancel':
       case 'run.reassign': {
         const task = state.runs.find(r => r.id === cmd.runId)
         if (!task) return error(404, 'Unknown run')
-        const status = next(task, cmd.type === 'run.cancel' ? 'cancel' : 'reassign')
-        if (!status) return error(409, 'Run already finished')
-        const assignment = this.ctx.storage.kv.get<Assignment>(task.id)!
+        const status = next(task, cmd.type === 'run.cancel' ? 'cancel' : cmd.type === 'run.retry' ? 'retry' : 'reassign')
+        if (!status) return error(409, 'Invalid run transition')
+        if (cmd.type !== 'run.retry' && kv.get('invoking:' + task.id)) return error(409, 'Tool request in progress')
+        const assignment = kv.get<Assignment>(task.id)!
         stop = assignment.attempt
         if (cmd.type === 'run.reassign') {
           if (!state.bots.some(b => b.id === cmd.botId)) return error(400, 'Unknown bot')
+          const thread = state.threads.find(t => t.id === task.threadId)!
+          const dm = thread.botIds.length === 1 && thread.id === thread.botIds[0]
+          if (!dm && !thread.botIds.includes(cmd.botId)) return error(403, 'Not a group member')
           task.botId = cmd.botId
-          this.ctx.storage.kv.put(task.id, { ...assignment, attempt: crypto.randomUUID() })
+          kv.delete('resume:' + task.id)
+          assignment.step = 0
+        }
+        if (cmd.type === 'run.retry') {
+          task.retryClientId = cmd.clientId
+          kv.put('client:' + cmd.clientId, { runId: task.id })
+        }
+        if (cmd.type !== 'run.cancel') {
+          assignment.ledger ??= assignment.attempt
+          kv.put(task.id, { ...assignment, attempt: crypto.randomUUID() })
           dispatch = true
         }
+        delete task.code
+        delete task.requestId
         task.status = status
         task.text = ''
         break
@@ -128,6 +200,10 @@ export class Workspace extends DurableObject<Env> {
         try { applyCommand(state, cmd) } catch (e) {
           return error(400, e instanceof Error ? e.message : 'Invalid operation')
         }
+        if (add && cmd.clientId) {
+          kv.put('client:' + cmd.clientId, { type: cmd.type, label: cmd.label,
+            cost: cmd.type === 'expense.add' ? cmd.cost : undefined })
+        }
         if (cmd.type === 'memory.share' || cmd.type === 'memory.revoke') {
           const fact = state.memories.find(m => m.id === cmd.memoryId)!
           const source = state.bots.find(b => b.id === fact.botId)!
@@ -145,9 +221,35 @@ export class Workspace extends DurableObject<Env> {
   }
 
   override async alarm() {
-    const queued = this.state().runs.filter(r => r.status === 'queued')
-      .map(r => this.ctx.storage.kv.get<Assignment>(r.id)!)
-    if (!queued.length) return
+    const state = this.state()
+    const { kv } = this.ctx.storage
+    const waiting = state.runs.filter(r => r.status === 'waiting')
+    const requests = waiting.length ? this.mcp.snapshot().requests : []
+    let resumed = false
+    let deciding = false
+    for (const task of waiting) {
+      const request = requests.find(r => r.id === task.requestId)
+      if (!request || request.status === 'pending' || request.status === 'running') continue
+      // MCP marks a write uncertain before network I/O. Only after a restart
+      // with no live decision is that marker itself the final result.
+      if (this.deciding.has(request.id)) {
+        deciding = true
+        continue
+      }
+      const pending = kv.get<NonNullable<Output['approval']>>('pending:' + task.id)!
+      const toolResult = toolOutput(request.tool, request)
+      kv.put('resume:' + task.id, { continuation: pending.continuation, toolResult })
+      kv.delete('pending:' + task.id)
+      const assignment = kv.get<Assignment>(task.id)!
+      assignment.ledger ??= assignment.attempt
+      kv.put(task.id, { ...assignment, attempt: crypto.randomUUID(), step: pending.step })
+      task.status = next(task, 'resume')
+      delete task.requestId
+      resumed = true
+    }
+    if (resumed) this.save(state)
+    const queued = state.runs.filter(r => r.status === 'queued').map(r => kv.get<Assignment>(r.id)!)
+    if (!queued.length && !deciding) return
     // Keep retrying dispatch until a Run claims its assignment, even if the
     // first delivery or the response to it is lost.
     await this.ctx.storage.setAlarm(Date.now() + 5000)
@@ -167,15 +269,26 @@ export class Workspace extends DurableObject<Env> {
     const state = this.state()
     const task = this.advance(state, a, 'start')
     if (!task) return null
-    const origin = state.messages.findIndex(m => m.id === a.messageId)
-    const prompt = state.messages[origin].text
+    const origin = state.messages.findIndex(m => m.id === task.messageId)
+    const { text: prompt, attachment } = state.messages[origin]
     // Reassignment grants the originating prompt only, never the original DM.
-    const thread = state.threads.find(t => t.id === task.threadId)!
-    const context: string[] = []
-    if (thread.botIds.includes(task.botId)) {
-      context.push(...contextFor(state, task.threadId, task.botId))
-      const history = state.messages.slice(0, origin).filter(m => m.threadId === task.threadId)
-      context.push(...history.slice(-20).map(m => `${m.author}: ${m.text}`))
+    const { member, memories, grants, canRead } = botContext(state, task.threadId, task.botId)
+    const resume = member ? this.ctx.storage.kv.get<Checkpoint>('resume:' + task.id) : undefined
+    // A resumed turn also depends on the context supplied before approval.
+    task.memoryIds = resume ? [...new Set([...task.memoryIds ?? [], ...grants])] : [...grants]
+    let history: ProviderInput['history'] = []
+    if (member) {
+      // Replies append on completion, even after this prompt. Only earlier
+      // turns can contribute replies, including when retrying an old prompt.
+      const turns = new Map<string, State['messages']>()
+      for (const [index, message] of state.messages.entries()) {
+        if (!canRead(message)) continue
+        if (message.replyTo) turns.get(message.replyTo)?.push(message)
+        else if (index < origin) turns.set(message.id, [message])
+      }
+      history = [...turns.values()].flat().slice(-20).map(({ author, text }) => author === 'user'
+        ? { role: 'user', text }
+        : { role: 'assistant', bot: state.bots.find(b => b.id === author)?.name ?? author, text })
     }
     task.text = ''
     this.save(state)
@@ -184,17 +297,31 @@ export class Workspace extends DurableObject<Env> {
     const tools = task.threadId === bot.id ? this.mcp.snapshot().connections.flatMap(c =>
       c.tools.filter(t => c.grants.some(g => g.botId === bot.id && g.tool === t.name))
         .map(t => ({ ...t, connectionId: c.id, connection: c.name }))) : []
-    return { bot: bot.name, prompt, context, tools }
+    if (member && attachment) attachment.data = this.ctx.storage.kv.get<string>('file:' + task.messageId)!
+    return { bot: bot.name, instructions: bot.instructions, model: bot.model, prompt, memories, history, tools,
+      ...(member ? { attachment, ...resume } : {}) }
   }
 
-  async invoke(a: Assignment, connectionId: string, tool: string, args: Args) {
+  async invoke(a: Assignment, step: number, connectionId: string, tool: string, args: Args) {
     const state = this.state()
     const task = this.advance(state, a, 'progress')
     if (!task || task.threadId !== task.botId) throw new Error('Inactive assignment')
-    const { request } = await this.mcp.execute({ type: 'call', connectionId, botId: task.botId, tool, args },
-      state.bots.map(b => b.id), '', a.attempt + ':0')
-    if (!request) throw new Error('Missing tool response')
-    return { status: request.status, result: request.result }
+    // Retries and recovered attempts share the original run's invocation ledger.
+    // Fence cancellation from before the manager queues work through publication
+    // of the waiting state, including the gap between two Durable Object RPCs.
+    const lock = 'invoking:' + task.id
+    const { kv } = this.ctx.storage
+    kv.put(lock, true)
+    let pending = false
+    try {
+      const { request } = await this.mcp.execute({ type: 'call', connectionId, botId: task.botId, tool, args },
+        state.bots.map(b => b.id), '', `${a.ledger ?? a.attempt}:${step}`)
+      if (!request) throw new Error('Missing tool response')
+      pending = request.status === 'pending'
+      return { id: request.id, status: request.status, result: request.result }
+    } finally {
+      if (!pending) kv.delete(lock)
+    }
   }
 
   progress(a: Assignment, text: string) {
@@ -206,17 +333,30 @@ export class Workspace extends DurableObject<Env> {
     return true
   }
 
-  finish(a: Assignment, output: Output) {
+  async finish(a: Assignment, output: Output) {
     const state = this.state()
-    const task = this.advance(state, a, output.failed ? 'fail' : 'complete')
+    const task = this.advance(state, a, output.approval ? 'wait' : output.failed ? 'fail' : 'complete')
     if (!task) return
+    this.ctx.storage.kv.delete('invoking:' + task.id)
     task.text = output.text
+    if (output.approval) {
+      task.requestId = output.approval.requestId
+      this.ctx.storage.kv.put('pending:' + task.id, output.approval)
+      this.save(state)
+      // The decision may already have arrived between invoke and publication.
+      return this.ctx.storage.setAlarm(Date.now())
+    }
+    task.code = output.code
     if (!output.failed) {
-      if (output.pack) applyCommand(state, { type: 'pack.create' })
-      state.messages.push({ id: crypto.randomUUID(), threadId: task.threadId, author: task.botId,
-        text: task.text, ...(output.pack ? { app: 'pack' as const } : {}) })
+      if (output.pack) applyCommand(state, { type: 'pack.create', items: output.items })
+      this.ctx.storage.kv.delete('resume:' + task.id)
+      state.messages.push({ id: crypto.randomUUID(), replyTo: task.messageId, threadId: task.threadId, author: task.botId,
+        text: task.text, ...(task.memoryIds?.length ? { memoryIds: task.memoryIds } : {}),
+        ...(output.pack ? { app: 'pack' as const } : {}) })
+      delete task.memoryIds
     }
     this.save(state)
+    if (!output.failed) this.ctx.waitUntil(notifyCompletion(this.ctx, this.env, task.threadId))
   }
 }
 
@@ -224,18 +364,22 @@ export class Run extends DurableObject<Env> {
   private controller?: AbortController
 
   async enqueue(a: Assignment) {
-    if (this.ctx.storage.kv.get('assignment')) return
-    this.ctx.storage.kv.put('assignment', a)
-    await this.ctx.storage.setAlarm(Date.now())
+    const { storage } = this.ctx
+    if (storage.kv.get('assignment')) {
+      if (storage.kv.get('done') || await storage.getAlarm() !== null) return
+    } else storage.kv.put('assignment', a)
+    await storage.setAlarm(Date.now())
   }
 
   async cancel() {
     this.controller?.abort()
+    this.ctx.storage.kv.put('done', true)
     await this.ctx.storage.deleteAlarm()
   }
 
   override async alarm() {
     const { storage } = this.ctx
+    if (storage.kv.get('done')) return storage.deleteAlarm()
     const a = storage.kv.get<Assignment>('assignment')!
     const workspace = this.env.WORKSPACES.getByName('owner')
     // One active alarm per object. Arm the recovery tick before leaving the
@@ -250,23 +394,43 @@ export class Run extends DurableObject<Env> {
       let lastUpdate = 0
       try {
         const provider = providerFor(this.env)
-        const stream = provider.stream(input, this.env, this.controller.signal,
-          (target, args) => workspace.invoke(a, target.connectionId, target.name, args))
+        let step = a.step ?? 0
+        let pending: string | undefined
+        const stream = provider.stream(input, this.env, this.controller.signal, async (target, args) => {
+          const request = await workspace.invoke(a, step++, target.connectionId, target.name, args)
+          if (request.status === 'pending') pending = request.id
+          return request
+        })
         for await (const event of stream) {
           if (!provider.events.includes(event.type)) throw new Error('Undeclared provider event')
-          if (event.type === 'pack.create') output.pack = true
-          else output.text += event.text
+          if (event.type === 'approval') {
+            if (!pending || pending !== event.requestId) throw new Error('Unexpected approval')
+            output.approval = { requestId: pending, continuation: event.continuation, step }
+            break
+          }
+          if (event.type === 'pack.create') {
+            output.pack = true
+            output.items = event.items
+          } else output.text += event.text
           if (Date.now() - lastUpdate >= 200) {
-            if (!await workspace.progress(a, output.text)) return storage.deleteAlarm()
+            // Progress is advisory. A lost RPC must not fail the provider turn
+            // or drop an approval event that follows this partial delta.
+            try {
+              if (!await workspace.progress(a, output.text)) return storage.deleteAlarm()
+            } catch { /* finish publishes the full result */ }
             lastUpdate = Date.now()
           }
         }
-      } catch {
-        output = { text: 'Could not finish the reply. Check provider sign-in and try again.', failed: true, pack: false }
+      } catch (e) {
+        output = e instanceof Error && e.message === 'Connect ChatGPT to continue'
+          ? { text: e.message, code: 'connect', failed: true, pack: false }
+          : { text: 'Could not finish the reply. Check provider sign-in and try again.', failed: true, pack: false }
       }
       storage.kv.put('output', output)
     }
     await workspace.finish(a, output)
+    storage.kv.put('done', true)
+    storage.kv.delete('output')
     await storage.deleteAlarm()
   }
 }

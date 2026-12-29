@@ -27,6 +27,6 @@ export function transport(env: StdioEnv & { RELAY_FIXTURES?: string }): Transpor
   return {
     begin: httpTransport.begin, complete: httpTransport.complete,
     list: target => (target.type === 'stdio' ? stdio : httpTransport).list(target),
-    call: (target, tool, args) => (target.type === 'stdio' ? stdio : httpTransport).call(target, tool, args),
+    call: (target, ...args) => (target.type === 'stdio' ? stdio : httpTransport).call(target, ...args),
   }
 }

@@ -29,9 +29,16 @@ Use an Access method that works in an embedded browser, such as email one-time P
 Some identity providers block embedded sign-in. Use a dedicated hostname with a
 Secure `CF_Authorization` cookie scoped to that host and `/`.
 
-Enter the trusted HTTPS origin without a path, then tap Sign in with Cloudflare Access.
+Relay opens Cloudflare Access for `relay-private.dmvinson326.workers.dev` on first launch.
+Enter your email and the one-time PIN. After canceling or disconnecting, tap Sign in to retry.
 Check the browser hostname before entering credentials. When Access returns to the
-workspace root, Relay copies only the workspace cookie into an ephemeral API session.
-Relay remembers the origin, not the cookie. Disconnect before switching workspaces.
-Sign in again after quitting or session expiry. The MCP setup link opens separately
+workspace root, Relay saves the workspace cookie in the device-only Keychain. It restores
+the session across launches until expiry, server rejection or Disconnect. It never saves
+the PIN. The MCP setup link opens separately
 in the system browser and may require its own sign-in.
+
+## Completion alerts
+
+Enable Push Notifications for the app identifier and regenerate the provisioning profile before signing. Set `APNS_TEAM_ID`, `APNS_KEY_ID` and `APNS_TOPIC` (the bundle identifier) on the Worker. Supply the Apple push key as the `APNS_PRIVATE_KEY` secret, separate from the App Store Connect key. Use `APNS_SANDBOX=1` only for development builds. TestFlight uses production APNs. Without these credentials, registration returns 503 and chat still works.
+
+Alerts are opt-in under Settings. They contain no message text. Verify delivery on a physical device with Relay in the background, then turn alerts off and verify another completed task produces no alert.

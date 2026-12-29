@@ -6,7 +6,7 @@
     "build": "npm run build:kernel && sh plugins/build.sh && make -C client web",
     "demo": "node demo.mjs",
     "check": "npm run build && npm run typecheck && sh isolation/check.sh && npm test",
-    "test": "(cd client && node --test view.test.mjs) && node --import ./plugins/wasm-loader.mjs --test plugins/plugins.test.mjs && node --test provider/provider.test.mjs mcp/*/*.test.mjs && node acceptance.mjs",
+    "test": "(cd client && node --test view.test.mjs) && node --import ./plugins/wasm-loader.mjs --test plugins/plugins.test.mjs && node --test provider/*.test.mjs mcp/*/*.test.mjs runtime/notifications.test.mjs && node acceptance.mjs",
     "build:kernel": "cd runtime && mkdir -p dist && blood build relay.kernel --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/kernel.wasm",
     "dev": "wrangler dev --local",
     "typecheck": "tsc --noEmit",

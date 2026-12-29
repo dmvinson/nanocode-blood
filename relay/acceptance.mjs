@@ -87,30 +87,54 @@ try {
   const grant = { type: 'grant', connectionId, botId: 'scout', tool: 'post_note', mode: 'ask' }
   await mcp(grant)
   await mcp({ ...grant, tool: 'weather', mode: 'auto' })
-  async function reply(threadId, text) {
-    const id = (await request({ type: 'message.send', threadId, botId: 'scout', text })).runs.at(-1).id
+  async function waitFor(id, status) {
     for (let i = 0; i < 100; i++) {
       await delay(100)
       const run = (await request()).runs.find(r => r.id === id)
-      if (run.status === 'completed') return run.text
+      if (run.status === status) return run
       assert.notEqual(run.status, 'failed')
     }
-    assert.fail('No reply')
+    assert.fail(`Run ${id} did not reach ${status}`)
+  }
+  async function reply(threadId, text) {
+    const id = (await request({ type: 'message.send', threadId, botId: 'scout', text })).runs.at(-1).id
+    return (await waitFor(id, 'completed')).text
   }
   assert.match(await reply('big-sur', 'weather Carmel'), /not enabled/)
   assert.equal((await request()).mcp.requests.length, 0)
   assert.match(await reply('scout', 'weather Carmel'), /Carmel: 63°F/)
-  assert.match(await reply('scout', 'post note Meet at noon'), /Approvals/)
-  const pending = (await request()).mcp.requests.find(r => r.status === 'pending')
+  const note = { type: 'message.send', threadId: 'scout', botId: 'scout', text: 'post note Meet at noon', clientId: crypto.randomUUID() }
+  const waiting = await waitFor((await request(note)).runs.at(-1).id, 'waiting')
+  assert.match(waiting.text, /Approvals/)
+  await worker.stop()
+  worker = await start(persistTo)
+  const restored = await request(note, true)
+  assert.deepEqual(restored.runs.at(-1), waiting)
+  assert.ok(!JSON.stringify(restored).includes('"continuation"'))
+  assert.ok(!restored.messages.some(m => m.replyTo === waiting.messageId))
+  const pending = restored.mcp.requests.find(r => r.id === waiting.requestId)
+  assert.equal(pending.status, 'pending')
   assert.deepEqual(pending.args, { text: 'Meet at noon' })
+  await assert.rejects(request({ type: 'run.cancel', runId: waiting.id }), /409:/)
+  await assert.rejects(request({ type: 'run.reassign', runId: waiting.id, botId: 'writer' }), /409:/)
+  await assert.rejects(request({ type: 'run.retry', runId: waiting.id, clientId: crypto.randomUUID() }), /409:/)
+  assert.deepEqual((await request()).runs.at(-1), waiting)
   const decision = { type: 'decide', requestId: pending.id, approve: true }
   assert.equal((await mcp(decision)).request.result, 'Simulated note: Meet at noon')
   await assert.rejects(mcp(decision), /400:/)
+  assert.match((await waitFor(waiting.id, 'completed')).text, /Simulated note: Meet at noon/)
+  assert.equal((await request()).messages.filter(m => m.replyTo === waiting.messageId).length, 1)
+  const reject = await waitFor((await send('post note Skip this')).runs.at(-1).id, 'waiting')
+  await mcp({ type: 'decide', requestId: reject.requestId, approve: false })
+  assert.match((await waitFor(reject.id, 'completed')).text, /rejected/i)
+  assert.equal((await request()).mcp.requests.filter(r => r.tool === 'post_note').length, 2)
+  const revoke = await waitFor((await send('post note Revoke')).runs.at(-1).id, 'waiting')
   await mcp({ ...grant, mode: 'off' })
+  assert.match((await waitFor(revoke.id, 'completed')).text, /invalidated/i)
   assert.match(await reply('scout', 'post note Another'), /not enabled/)
   await mcp({ type: 'disconnect', connectionId })
   console.log('Relay: reconnect, restart, handoff, trip changes and simulated send passed')
-  const tests = spawn(process.execPath, ['--test', 'runtime/runtime.test.mjs'], {
+  const tests = spawn(process.execPath, ['--test', 'runtime/runtime.test.mjs', 'runtime/tasks.test.mjs'], {
     stdio: 'inherit', env: { ...process.env, LOCAL_TOKEN: token, PORT: String(worker.port) },
   })
   assert.equal((await once(tests, 'exit'))[0], 0)

@@ -83,6 +83,8 @@ async function session<T>(target: Target, run: (request: RequestTool) => Promise
 export const httpTransport: Transport = {
   begin, complete,
   list: target => session(target, listTools),
-  call: (target, tool, args) => session(target, async request =>
-    callResult(await request('tools/call', { name: tool, arguments: args }))),
+  call: (target, tool, args, beforeDispatch) => session(target, async request => {
+    beforeDispatch()
+    return callResult(await request('tools/call', { name: tool, arguments: args }))
+  }),
 }

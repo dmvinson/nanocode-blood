@@ -2,11 +2,69 @@ import { load } from './view.mjs'
 
 const $ = (selector) => document.querySelector(selector)
 const drafts = new Map()
+const outbox = new Map()
+const storageKey = 'relay.chat.v1'
+const uncertain = 'Could not confirm this change. Check your connection and try again.'
+
+// Keep the wire shape explicit: never persist other forms, server errors or arbitrary commands.
+function chatAction({ type, threadId, botId, text, runId }) {
+  if (type === 'run.retry' && typeof runId === 'string') return { type, runId }
+  if (type === 'message.send' && [threadId, botId, text].every((v) => typeof v === 'string'))
+    return { type, threadId, botId, text }
+}
+
+function saveChat() {
+  try {
+    const compose = []
+    const recipients = []
+    const pending = []
+    for (const [key, value] of drafts) {
+      if (key.startsWith('compose:') && value.text) compose.push([key, value.text, value.clientId])
+      if (key.startsWith('recipient:')) recipients.push([key, value])
+    }
+    for (const { action, command, draftKey } of outbox.values())
+      pending.push([chatAction(action), command.clientId, !!draftKey])
+    if (compose.length || recipients.length || pending.length)
+      sessionStorage.setItem(storageKey, JSON.stringify({ compose, recipients, pending }))
+    else sessionStorage.removeItem(storageKey)
+  } catch {
+    // Storage may be disabled or full. Don't resurrect an older snapshot on reload.
+    try {
+      sessionStorage.removeItem(storageKey)
+    } catch {
+      // Continue with the in-memory drafts.
+    }
+  }
+}
+
+try {
+  const saved = JSON.parse(sessionStorage.getItem(storageKey))
+  if (saved) {
+    for (const [key, text, clientId] of saved.compose)
+      if (key.startsWith('compose:') && typeof text === 'string') drafts.set(key, { text, clientId })
+    for (const [key, id] of saved.recipients)
+      if (key.startsWith('recipient:') && typeof id === 'string') drafts.set(key, id)
+    for (const [raw, clientId, composed] of saved.pending) {
+      const action = chatAction(raw)
+      if (!action || typeof clientId !== 'string' || !clientId) continue
+      const draftKey =
+        composed && action.type === 'message.send' ? `compose:${action.threadId}` : undefined
+      const command = { ...action, clientId }
+      if (drafts.get(draftKey)?.clientId === clientId) drafts.set(draftKey, command)
+      outbox.set(JSON.stringify(action), { action, command, draftKey, error: uncertain })
+    }
+  }
+} catch {
+  drafts.clear()
+  outbox.clear()
+}
+
 let view,
   state,
   page,
   thread = 'scout',
   busy = false,
+  signedOut = false,
   lastRoute
 const el = (tag, cls, text = '') => {
   const node = document.createElement(tag)
@@ -86,14 +144,57 @@ function setup(servers) {
   return node
 }
 
+function profile(bot) {
+  const node = el('details', 'profile')
+  const key = `profile:${bot.id}`
+  const draft = drafts.get(key)
+  node.open = !!draft
+  const editor = el('form', 'setup')
+  for (const name of ['name', 'instructions', 'model']) {
+    const label = el('label', '', name[0].toUpperCase() + name.slice(1))
+    const field = el(name === 'instructions' ? 'textarea' : 'input', '')
+    field.name = name
+    field.required = name === 'name'
+    field.value = (draft ?? bot)[name] ?? ''
+    label.append(field)
+    editor.append(label)
+  }
+  editor.oninput = () => drafts.set(key, Object.fromEntries(new FormData(editor)))
+  editor.onsubmit = async (event) => {
+    event.preventDefault()
+    const sent = drafts.get(key)
+    const fields = Object.fromEntries(new FormData(editor))
+    if (await request({ type: 'bot.update', botId: bot.id, ...fields })) {
+      if (drafts.get(key) !== sent) return
+      drafts.delete(key)
+      node.open = false
+      $('#notice').textContent = 'Profile saved.'
+    }
+  }
+  editor.append(el('button', 'primary', 'Save profile'))
+  node.append(el('summary', '', bot.name), editor)
+  return node
+}
+
 function form(row, bots) {
   const { kind, title, field, action } = row
-  const key = JSON.stringify(action)
+  const key = kind === 'compose' ? `compose:${action.threadId}` : JSON.stringify(action)
   const node = el('form', kind)
+  const add = action.type === 'pack.add' || action.type === 'expense.add'
+  if (add) node.dataset.add = action.type
   const input = el(['compose', 'editor', 'call'].includes(kind) ? 'textarea' : 'input', '')
   input.placeholder = input.ariaLabel = title
-  input.value = drafts.get(key) ?? row.detail
-  input.oninput = () => drafts.set(key, input.value)
+  input.value = drafts.get(key)?.text ?? row.detail
+  let cost
+  input.oninput = () => {
+    drafts.set(key, add
+      ? { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent }
+      : { text: input.value })
+    if (kind === 'compose') {
+      saveChat()
+      if ($('#search').value) filter()
+    }
+  }
   input.required = kind !== 'editor'
   if (kind === 'group')
     for (const bot of bots) {
@@ -109,13 +210,21 @@ function form(row, bots) {
     select.ariaLabel = 'Reply from'
     for (const id of row.recipients)
       select.add(new Option(bots.find((b) => b.id === id)?.name ?? id, id))
+    const recipient = drafts.get(`recipient:${action.threadId}`)
+    if (row.recipients.includes(recipient)) select.value = recipient
+    select.onchange = () => {
+      drafts.set(`recipient:${action.threadId}`, select.value)
+      saveChat()
+    }
     node.append(select)
   }
   node.append(input)
   if (kind === 'cost') {
-    const cost = el('input', '')
+    cost = el('input', '')
     Object.assign(cost, {
       type: 'number',
+      value: drafts.get(key)?.amount ?? '',
+      oninput: input.oninput,
       step: '0.01',
       min: '0.01',
       required: true,
@@ -155,25 +264,62 @@ function form(row, bots) {
       }
     }
     if (kind === 'group') command.botIds = [...node.querySelectorAll(':checked')].map((x) => x.value)
-    if (kind === 'cost') command.cost = node.querySelector('[type=number]').valueAsNumber
+    if (cost) command.cost = cost.valueAsNumber
     if (row.recipients.length > 1) command.botId = node.querySelector('select').value
-    const sent = input.value
-    if ((await request(command, kind === 'call')) && drafts.get(key) === sent) {
+    if (kind === 'compose') return send(command, key, input)
+    if (add) {
+      if (saving()) return
+      const previous = drafts.get(key)?.intent
+      command.clientId = previous && previous.label === command.label && previous.cost === command.cost
+        ? previous.clientId
+        : crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+      drafts.set(key, { text: input.value, amount: cost?.value, intent: command })
+    }
+    const sent = drafts.get(key)
+    if (!(await request(command, kind === 'call'))) return
+    const current = drafts.get(key)
+    if (current?.intent === command) delete current.intent
+    if (current === sent) {
       drafts.delete(key)
-      if (kind !== 'editor') node.reset()
-      if (kind === 'compose') input.focus()
+      // Adding the first item can move the form to a different row during render.
+      if (add) $(`form[data-add="${action.type}"]`)?.reset()
+      else if (kind !== 'editor') node.reset()
     }
   }
   return node
 }
 
 function widget(r, bots) {
+  if (r.kind === 'profile') return profile(r.bot)
+  if (r.kind === 'pending') {
+    const { command, error, action, draftKey } = r.entry
+    const bubble = el('div', 'mine pending', command.text ?? 'Retry run')
+    bubble.append(el('small', '', error || 'Sending…'))
+    if (error) {
+      const retry = el('button', '', 'Retry send')
+      retry.onclick = () => send(action, draftKey)
+      const dismiss = el('button', '', 'Dismiss')
+      dismiss.onclick = () => {
+        outbox.delete(r.key)
+        saveChat()
+        renderOutbox()
+      }
+      bubble.append(retry, dismiss)
+    }
+    return bubble
+  }
   if (r.kind === 'setup') return setup(r.recipients)
   if (r.field) return form(r, bots)
   const { kind, title, detail, action, target, selected } = r
+  if (kind === 'connectChatGPT') {
+    const link = el('a', 'link', title)
+    link.href = '/connect'
+    return link
+  }
   if (kind === 'grant') {
     const label = el('label', kind, title)
     const menu = el('select', '')
+    menu.dataset.focusKey = JSON.stringify(action)
     menu.add(new Option('Off', 'off'))
     menu.add(new Option('Ask every time', 'ask'))
     if (selected) menu.add(new Option('Run automatically', 'auto'))
@@ -194,19 +340,28 @@ function widget(r, bots) {
       '/' + encodeURIComponent(r.key) + (kind === 'toolEntry' ? '/' + encodeURIComponent(title) : '')
   if (action.type)
     node.onclick = () => {
+      if (action.type === 'message.send' || action.type === 'run.retry') return send(action)
       if (kind === 'fixture')
         return request({ ...action, name: 'Demo tools', target: { type: 'fixture' } }, true)
       if (action.type === 'disconnect' && !confirm('Disconnect this server and remove bot access?'))
         return
       return request(action, kind === 'mcp')
     }
-  if (kind === 'thread') node.ariaCurrent = String(selected)
-  if (kind === 'choice') node.ariaPressed = String(selected)
+  if (kind === 'thread') {
+    node.dataset.focusKey = node.href
+    node.ariaCurrent = String(selected)
+  }
+  if (kind === 'choice') {
+    node.dataset.focusKey = JSON.stringify(action)
+    node.ariaPressed = String(selected)
+  }
   if (kind === 'check') {
+    node.dataset.focusKey = JSON.stringify([action.type, action.itemId])
     node.role = 'checkbox'
     node.ariaChecked = String(selected)
   }
   if (kind === 'remove') {
+    node.dataset.focusKey = JSON.stringify(action)
     node.ariaLabel = title
     node.textContent = '×'
     return node
@@ -216,15 +371,46 @@ function widget(r, bots) {
     node.append(el('span', 'glyph', { trip: '◬', pack: '☑', expenses: '▤', notes: '▥' }[target]))
   const text = el('div', 'copy')
   if (kind !== 'mine') text.append(el('b', '', title))
-  if (detail) text.append(el('span', '', detail))
+  if (kind === 'message' && r.blocks) {
+    for (const block of r.blocks) {
+      if (block.language == null) text.append(el('span', '', block.text))
+      else {
+        const pre = el('pre', 'fence')
+        if (block.language) pre.append(el('small', '', block.language))
+        pre.append(el('code', '', block.text))
+        text.append(pre)
+      }
+    }
+  } else if (detail || kind === 'thread') text.append(el('span', '', detail))
+  if (kind === 'thread') {
+    node.threadId = r.key
+    node.preview = detail
+  }
+  if ((kind === 'mine' || kind === 'message') && detail && !action.type && !link) {
+    const copy = el('button', 'copyMessage', 'Copy')
+    copy.ariaLabel = `Copy message from ${kind === 'mine' ? 'you' : title}`
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(detail)
+        copy.textContent = 'Copied'
+        setTimeout(() => (copy.textContent = 'Copy'), 1600)
+      } catch {
+        $('#notice').textContent = 'Clipboard unavailable. Select the message text to copy it.'
+      }
+    }
+    text.append(copy)
+  }
   node.append(text)
   return node
 }
 
 // Keep existing DOM nodes during polling so selection, focus and IME survive deltas.
 function sync(parent, rows, bots) {
+  const active = document.activeElement
+  const focusKey = parent.contains(active) && active.dataset.focusKey
   rows.forEach((row, i) => {
-    const token = JSON.stringify([row, row.field ? bots : null])
+    const needsBots = row.kind === 'group' || (row.field && row.recipients.length > 1)
+    const token = JSON.stringify([row, needsBots ? bots.map(({ id, name }) => [id, name]) : null])
     const old = parent.children[i]
     if (old?.token === token) return
     const node = widget(row, bots)
@@ -233,6 +419,13 @@ function sync(parent, rows, bots) {
     else parent.append(node)
   })
   while (parent.children.length > rows.length) parent.lastChild.remove()
+  // A row may move or disappear. Never transfer focus by its old list position.
+  if (focusKey && !active.isConnected && document.activeElement === document.body)
+    for (const control of parent.querySelectorAll('[data-focus-key]'))
+      if (control.dataset.focusKey === focusKey) {
+        control.focus({ preventScroll: true })
+        break
+      }
 }
 
 function filter() {
@@ -242,8 +435,31 @@ function filter() {
       page === 'apps' &&
       !!q &&
       (tile.classList.contains('hero') || !tile.textContent.toLowerCase().includes(q))
-  for (const entry of $('#inbox').children)
-    entry.hidden = !entry.textContent.toLowerCase().includes($('#search').value.toLowerCase())
+  const query = $('#search').value.trim().normalize()
+  // Match on the text we slice: lowercasing can change its length (e.g. İ).
+  const pattern = query && new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu')
+  function snippet(value) {
+    const text = value.normalize()
+    const position = text.search(pattern)
+    if (position < 0) return
+    const start = Math.max(0, position - 20)
+    return start ? '…' + text.slice(start).replace(/^[\uDC00-\uDFFF]/, '') : text
+  }
+  const matches = new Map()
+  if (pattern && state)
+    for (const { threadId, text, attachment } of state.messages) {
+      const match = snippet(text) ?? (attachment && snippet(attachment.name))
+      if (match) matches.set(threadId, match)
+    }
+  for (const entry of $('#inbox').children) {
+    const draft = drafts.get(`compose:${entry.threadId}`)?.text
+    const draftMatch = pattern && draft && snippet(draft)
+    const match = draftMatch ? `Draft: ${draftMatch}` : matches.get(entry.threadId)
+    const preview = match ?? entry.preview
+    const span = entry.querySelector('.copy span')
+    if (span.textContent !== preview) span.textContent = preview
+    entry.hidden = !!pattern && !match && !pattern.test(entry.querySelector('b').textContent.normalize())
+  }
 }
 
 function render() {
@@ -278,6 +494,12 @@ function render() {
   $('#back').href = library ? '#apps' : '#inbox'
   $('h1').textContent = screen.title
   $('#find').hidden = page !== 'apps'
+  $('#profiles').hidden = page !== 'new'
+  if (page === 'new')
+    sync(
+      $('#profiles div'),
+      screen.bots.map((bot) => ({ kind: 'profile', bot })),
+    )
   sync($('#inbox'), screen.inbox, screen.bots)
   sync(
     $('#rows'),
@@ -295,12 +517,85 @@ function render() {
     screen.bots,
   )
   $('#rows').role = chat ? 'log' : 'region'
-  filter()
+  renderOutbox()
   if (follow) scroll.scrollTop = scroll.scrollHeight
 }
 
+function renderOutbox() {
+  const visible = []
+  if ($('.compose'))
+    for (const [key, entry] of outbox) {
+      const { threadId, runId } = entry.command
+      if ((threadId ?? state.runs.find((r) => r.id === runId)?.threadId) === thread)
+        visible.push({ kind: 'pending', key, entry })
+    }
+  sync($('#outbox'), visible)
+  filter()
+}
+
+function confirmed({ command }) {
+  if (command.type === 'message.send')
+    return state.messages.some((m) => m.clientId === command.clientId)
+  return state.runs.some((r) => r.id === command.runId && r.retryClientId === command.clientId)
+}
+
+function finishSend(key, entry) {
+  outbox.delete(key)
+  // A revision can confirm delivery after a lost POST response. Only remove
+  // the draft we restored, never text typed while the request was in flight.
+  if (drafts.get(entry.draftKey) === entry.command) {
+    drafts.delete(entry.draftKey)
+    if (thread === entry.command.threadId && $('.compose')) $('.compose textarea').value = ''
+  }
+  saveChat()
+}
+
+function saving() {
+  if (busy) $('#notice').textContent = 'Another change is saving. Try again in a moment.'
+  return busy
+}
+
+async function send(action, draftKey, input) {
+  if (saving()) return
+  const key = JSON.stringify(chatAction(action))
+  const entry = outbox.get(key) ?? {
+    action,
+    draftKey,
+    command: {
+      ...action,
+      clientId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    },
+  }
+  if (input) {
+    entry.draftKey = draftKey
+    input.value = ''
+    drafts.delete(draftKey)
+    input.focus()
+  }
+  entry.error = ''
+  outbox.set(key, entry)
+  saveChat()
+  renderOutbox()
+  if (action.type === 'message.send') $('#scroll').scrollTop = $('#scroll').scrollHeight
+  const ok = await request(entry.command)
+  if (!outbox.has(key)) return
+  if (ok) {
+    finishSend(key, entry)
+  } else {
+    entry.error = $('#notice').textContent
+    if (action.type === 'message.send' && action.threadId === thread && $('.compose'))
+      $('#notice').textContent = ''
+    if (draftKey && !drafts.has(draftKey)) {
+      drafts.set(draftKey, entry.command)
+      saveChat()
+      if (thread === action.threadId && $('.compose')) $('.compose textarea').value = action.text
+    }
+  }
+  renderOutbox()
+}
+
 async function request(command, mcp = false) {
-  if (command && busy) return false
+  if (command && saving()) return false
   if (command) busy = true
   try {
     const response = await fetch(
@@ -312,6 +607,7 @@ async function request(command, mcp = false) {
       {
         cache: 'no-store',
         redirect: 'error',
+        signal: AbortSignal.timeout(mcp ? 90000 : 20000),
         ...(command && {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -320,14 +616,23 @@ async function request(command, mcp = false) {
       },
     )
     if (response.status === 401 || (!command && response.status === 403)) {
+      signedOut = true
+      socket?.close()
       state = null
       drafts.clear()
+      outbox.clear()
+      saveChat()
       $('main').hidden = true
-      for (const id of ['inbox', 'rows', 'composer', 'tools']) $('#' + id).replaceChildren()
-      throw Error('Sign in and reload Relay.')
+      for (const id of ['inbox', 'rows', 'composer', 'tools', 'outbox', 'profiles'])
+        $('#' + id).replaceChildren()
+      $('#syncError').textContent = ''
+      $('#notice').textContent = 'Sign in and reload Relay.'
+      return false
     }
+    if (!command && response.ok) $('#syncError').textContent = ''
     if (response.status === 204) return true
     const next = await response.json()
+    if (signedOut) return false
     if (!response.ok)
       throw Error(
         command?.type === 'connect'
@@ -349,14 +654,63 @@ async function request(command, mcp = false) {
     }
     if (!state || next.revision > state.revision) {
       state = next
+      for (const [key, entry] of outbox)
+        if (confirmed(entry)) finishSend(key, entry)
       render()
     }
     return true
   } catch (error) {
-    $('#notice').textContent = error.message
+    if (signedOut) return false
+    if (!command) $('#syncError').textContent = 'Unable to refresh Relay. Retrying…'
+    else if (command.clientId && chatAction(command) && !outbox.has(JSON.stringify(chatAction(command)))) return true
+    else
+      $('#notice').textContent =
+        error instanceof TypeError || error instanceof SyntaxError || error.name === 'TimeoutError'
+          ? uncertain
+          : error.message
     return false
   } finally {
     if (command) busy = false
+  }
+}
+
+// Coalesce streaming revisions into at most one active GET and one catch-up.
+let socket,
+  timer,
+  refreshing = false,
+  revision = 0
+async function refresh() {
+  if (refreshing || signedOut) return
+  clearTimeout(timer)
+  refreshing = true
+  const ok = await request()
+  refreshing = false
+  const behind = !state || revision > state.revision
+  timer = setTimeout(refresh, !ok ? 1200 : behind ? 100 : socket?.readyState === 1 ? 15000 : 1200)
+}
+
+function subscribe() {
+  if (signedOut || !window.WebSocket) return
+  try {
+    const url = new URL('/api/events', location.href)
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    socket = new WebSocket(url)
+    socket.onmessage = ({ data }) => {
+      try {
+        const event = JSON.parse(data)
+        if (!Number.isSafeInteger(event.revision)) throw Error()
+        revision = event.revision
+        if (!state || revision > state.revision) refresh()
+      } catch {
+        socket.close()
+      }
+    }
+    socket.onclose = () => {
+      refresh()
+      if (!signedOut) setTimeout(subscribe, 10000)
+    }
+  } catch {
+    // Some environments only support the polling transport.
   }
 }
 $('#search').oninput = $('#find').oninput = filter
@@ -373,10 +727,9 @@ fetch('/api/credential', { redirect: 'error', cache: 'no-store' })
   })
 try {
   view = await load(await (await fetch('/view.wasm')).arrayBuffer())
-  for (;;) {
-    await request()
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-  }
+  subscribe()
+  refresh()
+  window.addEventListener('online', refresh)
 } catch (error) {
   $('#notice').textContent = error.message
 }

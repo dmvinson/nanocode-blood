@@ -11,6 +11,7 @@ const bundle = await build({
     import { httpTransport } from './index.ts'
     export default { async fetch(request) {
       const [method, ...args] = await request.json()
+      if (method === 'call') args.push(() => {})
       try { return Response.json({ result: await httpTransport[method](...args), target: args[0] }) }
       catch (error) { return Response.json({ error: error.message, target: args[0] }) }
     } }
@@ -67,6 +68,32 @@ test('negotiates a scoped session, paginates JSON and SSE, preserves schemas, th
     { name: 'find', description: 'Find', inputSchema: schema, readOnly: true },
   ])
   assert.deepEqual(methods, ['initialize', 'notifications/initialized', 'tools/list', 'tools/list', 'DELETE'])
+})
+
+test('MCP accepts mixed SSE delimiters and rejects malformed, truncated and oversized bodies privately', async t => {
+  let prefix = '', ending = '\n\r', json = false
+  const run = worker(t, async req => {
+    const { method, id } = await req.json()
+    if (method === 'initialize') return Response.json(rpc(id, info))
+    if (!id) return new Response(null, { status: 202 })
+    const reply = JSON.stringify(rpc(id, { tools: [] }))
+    if (json) return new Response(prefix + reply, { headers: { 'content-type': 'application/json' } })
+    const notification = JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' })
+    return new Response(`${prefix}data:${notification}\r\r:keepalive\r\ndata:${reply}${ending}`,
+      { headers: { 'content-type': 'text/event-stream' } })
+  })
+  assert.deepEqual((await run('list', bearer)).result, [])
+  ending = '\r'
+  const invalid = async () => assert.equal((await run('list', bearer)).error, 'Invalid or incomplete MCP response')
+  await invalid()
+  ending = '\r\r'
+  prefix = 'data: private-key\r\r'
+  await invalid()
+  prefix = `:${'x'.repeat(1024 * 1024)}\n\n`.repeat(2)
+  await invalid()
+  json = true
+  prefix = ' '.repeat(2 * 1024 * 1024)
+  await invalid()
 })
 
 test('custom headers stay on the configured endpoint; rejects secret echoes, redirects and protocol failures', async t => {

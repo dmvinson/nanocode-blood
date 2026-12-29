@@ -1,7 +1,11 @@
 namespace relay.plugins
 
 @derive(std.Json)
-priv struct Bot { id: str, name: str }
+priv struct Bot {
+    id: str, name: str,
+    @std.Json(omit_empty: true) instructions: str = "",
+    @std.Json(omit_empty: true) model: str = "",
+}
 @derive(std.Json)
 priv struct Thread { id: str, name: str, botIds: Vec<str> }
 @derive(std.Json)
@@ -27,24 +31,35 @@ priv struct Command {
     kind: str, name: str, botIds: Vec<str>, itemId: str, done: Option<bool>,
     campId: str, text: str, botId: str, memoryId: str, approvalId: str, approve: Option<bool>,
     label: str, cost: f64, expenseId: str, uid: str,
-}
-
-priv fn includes(ids: Vec<str>, id: str) -> bool {
-    for candidate in ids { if candidate == id { return true } }
-    false
+    instructions: str = "", model: str = "", items: Option<Vec<str>>,
 }
 
 priv fn known(records: Records, id: str) -> bool {
-    for bot in records.bots { if bot.id == id { return true } }
-    false
+    records.bots.any { bot => bot.id == id }
 }
 
-priv fn recall(records: Records, thread: str, bot: str) -> Vec<str> {
-    let facts = Vec.new<str>()
+// A draft approval stays live until it is rejected, sent, or invalidated.
+priv fn live(request: Approval) -> bool {
+    request.status == "pending" || request.status == "approved"
+}
+
+priv fn single_line(text: str) -> bool {
+    !text.contains("\n") && !text.contains("\r")
+}
+
+@derive(std.Json)
+priv struct Recalled { text: str, @std.Json(omit_empty: true) grantId: str = "" }
+
+priv fn recall(records: Records, thread: str, bot: str) -> Vec<Recalled> {
+    let facts = Vec.new<Recalled>()
     // DM IDs equal bot IDs. Membership in a group never imports DM grants.
     if thread != bot || !known(records, bot) { return move facts }
     for fact in records.memories {
-        if fact.botId == bot || includes(fact.sharedWith, bot) { facts.push(fact.text.clone()) }
+        if fact.botId == bot {
+            facts.push(Recalled { text: fact.text.clone() })
+        } else if fact.sharedWith.contains(bot) {
+            facts.push(Recalled { text: fact.text.clone(), grantId: fact.id.clone() })
+        }
     }
     move facts
 }
@@ -53,7 +68,7 @@ priv fn edit(mut records: Records, text: str) {
     if records.note == text { return }
     records.note = text.clone()
     for request in mut records.approvals {
-        if request.status == "pending" || request.status == "approved" { request.status = "invalidated" }
+        if live(request) { request.status = "invalidated" }
     }
 }
 
@@ -61,19 +76,51 @@ priv fn proposal(note: str) -> str {
     "Simulated send from owner@relay.test to big-sur@relay.test\n\n$note"
 }
 
+priv fn camp_note(camp: Camp) -> str {
+    "Let's camp at ${camp.name}. The site costs $$${camp.cost}. Who can bring a stove?"
+}
+
+// Compare labels without changing the user's spelling or the item's identity.
+priv fn label_key(label: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        bytes.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    bytes.to_str() ?? label.clone()
+}
+
 priv fn apply(mut r: Records, c: Command) -> str {
-    if c.kind == "bot.create" || c.kind == "group.create" {
+    if c.kind == "bot.create" || c.kind == "bot.update" || c.kind == "group.create" {
         let name = c.name.trim()
         if name.is_empty() { return "Name required" }
         let id = "group-${r.threads.len()}"
         let members = Vec.new<str>()
-        if c.kind == "bot.create" {
+        if c.kind != "group.create" {
+            let model = c.model.trim()
+            if name.len() > 80 || !single_line(name) { return "Invalid bot name" }
+            if c.instructions.len() > 8000 { return "Instructions too long" }
+            if model.len() > 128 || !single_line(model) || model.contains(" ") || model.contains("\t") { return "Invalid model" }
+            if c.kind == "bot.update" {
+                if !known(r, c.botId) { return "Unknown bot" }
+                for bot in mut r.bots {
+                    if bot.id == c.botId {
+                        bot.name = name.clone()
+                        bot.instructions = c.instructions.clone()
+                        bot.model = model.clone()
+                    }
+                }
+                for thread in mut r.threads {
+                    if thread.id == c.botId { thread.name = name.clone() }
+                }
+                return ""
+            }
             id = "bot-${r.bots.len()}"
-            r.bots.push(Bot { id: id.clone(), name: name.clone() })
+            r.bots.push(Bot { id: id.clone(), name: name.clone(), instructions: c.instructions.clone(), model: move model })
             members.push(id.clone())
         } else {
             for bot in c.botIds {
-                if !known(r, bot) || includes(members, bot) { return "Invalid group member" }
+                if !known(r, bot) || members.contains(bot) { return "Invalid group member" }
                 members.push(bot.clone())
             }
             if members.is_empty() { return "Choose a bot" }
@@ -82,7 +129,18 @@ priv fn apply(mut r: Records, c: Command) -> str {
         return ""
     }
     if c.kind == "pack.create" {
-        if r.pack.is_empty() {
+        if c.items is .Some(items) {
+            if items.is_empty() || items.len() > 100 { return "Choose 1–100 items" }
+            let seen = Set.new<str>()
+            for item in r.pack { let _ = seen.insert(label_key(item.label)) }
+            for i in 0..items.len() {
+                let label = items[i].trim()
+                if label.is_empty() || label.len() > 160 { return "Invalid packing item" }
+                if seen.insert(label_key(label)) {
+                    r.pack.push(Item { id: "${c.uid}-${i}", label: move label })
+                }
+            }
+        } else if r.pack.is_empty() {
             r.pack = [Item { id: "tent", label: "Tent" }, Item { id: "bag", label: "Sleeping bag" },
                       Item { id: "light", label: "Headlamp" }, Item { id: "water", label: "Water bottle" },
                       Item { id: "layers", label: "Warm layers" }, Item { id: "food", label: "Trail snacks" }]
@@ -102,22 +160,14 @@ priv fn apply(mut r: Records, c: Command) -> str {
     }
     if c.kind == "expense.remove" {
         if c.expenseId == "camp" { return "Select a campsite instead" }
-        for i in 0..r.expenses.len() {
-            if r.expenses[i].id == c.expenseId {
-                let _ = r.expenses.remove(i) ?? return "Unknown expense"
-                return ""
-            }
-        }
-        return "Unknown expense"
+        let .Some(i) = r.expenses.find_index { expense => expense.id == c.expenseId } else { return "Unknown expense" }
+        let _ = r.expenses.remove(i) ?? return "Unknown expense"
+        return ""
     }
     if c.kind == "pack.remove" {
-        for i in 0..r.pack.len() {
-            if r.pack[i].id == c.itemId {
-                let _ = r.pack.remove(i) ?? return "Unknown item"
-                return ""
-            }
-        }
-        return "Unknown item"
+        let .Some(i) = r.pack.find_index { item => item.id == c.itemId } else { return "Unknown item" }
+        let _ = r.pack.remove(i) ?? return "Unknown item"
+        return ""
     }
     if c.kind == "pack.toggle" {
         let .Some(done) = c.done else { return "Choose a packing state" }
@@ -128,22 +178,19 @@ priv fn apply(mut r: Records, c: Command) -> str {
     }
     if c.kind == "trip.select" {
         if r.campId == c.campId && !r.campId.is_empty() { return "" }
-        for i in 0..r.camps.len() {
-            if r.camps[i].id == c.campId {
-                let camp = r.camps[i].clone()
-                let note = "Let's camp at ${camp.name}. The site costs $$${camp.cost}. Who can bring a stove?"
-                r.campId = camp.id.clone()
-                for expense in mut r.expenses {
-                    if expense.id == "camp" {
-                        expense.label = camp.name.clone()
-                        expense.cost = camp.cost.to_f64()
-                    }
-                }
-                edit(mut r, note)
-                return ""
+        let .Some(i) = r.camps.find_index { camp => camp.id == c.campId } else { return "Unknown campsite" }
+        let camp = r.camps[i].clone()
+        let use_template = (r.campId.is_empty() && r.note.is_empty()) ||
+            r.camps.any { previous => previous.id == r.campId && r.note == camp_note(previous) }
+        if use_template { edit(mut r, camp_note(camp)) }
+        r.campId = camp.id.clone()
+        for expense in mut r.expenses {
+            if expense.id == "camp" {
+                expense.label = camp.name.clone()
+                expense.cost = camp.cost.to_f64()
             }
         }
-        return "Unknown campsite"
+        return ""
     }
     if c.kind == "note.edit" { edit(mut r, c.text); return "" }
     if c.kind == "memory.add" {
@@ -154,13 +201,11 @@ priv fn apply(mut r: Records, c: Command) -> str {
     }
     if c.kind == "memory.share" || c.kind == "memory.revoke" {
         if !known(r, c.botId) { return "Unknown recipient" }
-        for i in 0..r.memories.len() {
-            if r.memories[i].id == c.memoryId {
-                if r.memories[i].botId == c.botId { return "Cannot change memory owner" }
-                let audience = Vec.new<str>()
-                for bot in r.memories[i].sharedWith { if bot != c.botId { audience.push(bot.clone()) } }
-                if c.kind == "memory.share" { audience.push(c.botId.clone()) }
-                r.memories[i].sharedWith = move audience
+        for memory in mut r.memories {
+            if memory.id == c.memoryId {
+                if memory.botId == c.botId { return "Cannot change memory owner" }
+                memory.sharedWith.retain { bot => bot != c.botId }
+                if c.kind == "memory.share" { memory.sharedWith.push(c.botId.clone()) }
                 return ""
             }
         }
@@ -168,9 +213,7 @@ priv fn apply(mut r: Records, c: Command) -> str {
     }
     if c.kind == "send.propose" {
         if r.note.trim().is_empty() { return "Write a note first" }
-        for request in r.approvals {
-            if request.status == "pending" || request.status == "approved" { return "" }
-        }
+        if r.approvals.any(live) { return "" }
         let id = "send-${r.approvals.len()}"
         r.approvals.push(Approval { id: move id, text: proposal(r.note), status: "pending" })
         return ""

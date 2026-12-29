@@ -6,6 +6,9 @@ targets:
     deploymentTarget: '18.0'
     sources:
       - Workspace.swift
+      - ChatGPTLogin.swift
+      - ChatExtras.swift
+      - Notifications.swift
       - ../client/apple/Relay.swift
       - Assets.xcassets
     settings:
@@ -16,6 +19,9 @@ targets:
         CURRENT_PROJECT_VERSION: '1'
         TARGETED_DEVICE_FAMILY: '1'
         GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: Relay.entitlements
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate a message to your bot.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Turn your voice into an editable message on this iPhone.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

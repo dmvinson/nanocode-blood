@@ -6,6 +6,9 @@ namespace relay.kernel
 pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
     if current != 1 { return -1 }
     if status == -1 && event == 0 { return 0 } // submit
+    if (status == 3 || status == 4) && event == 9 { return 0 } // retry
+    // An outstanding approval must be resolved before the run can move.
+    if status == 5 && event == 8 { return 0 } // resume
     if status != 0 && status != 1 { return -1 }
     if event == 1 { return 1 } // start or recover
     if event == 2 { return 3 } // cancel
@@ -13,5 +16,6 @@ pub fn relay_transition(status: i32, event: i32, current: i32) -> i32 {
     if status == 1 && event == 4 { return 1 } // progress
     if status == 1 && event == 5 { return 2 } // complete
     if status == 1 && event == 6 { return 4 } // fail
+    if status == 1 && event == 7 { return 5 } // await approval
     -1
 }

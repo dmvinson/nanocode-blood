@@ -2,11 +2,12 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { credentialRequest, type ProviderEnv } from '../provider/index'
 import type { Workspace, Run } from './tasks'
 import type { StdioEnv } from '../mcp/stdio/index'
+import type { NotificationEnv } from './notifications'
 
 export { Workspace, Run } from './tasks'
 export { RelayCredentials } from '../provider/index'
 
-export interface Env extends ProviderEnv, StdioEnv {
+export interface Env extends ProviderEnv, StdioEnv, NotificationEnv {
   ASSETS: Fetcher
   WORKSPACES: DurableObjectNamespace<Workspace>
   RUNS: DurableObjectNamespace<Run>
@@ -66,7 +67,7 @@ export default {
       return credentialRequest(request, env)
     }
     if ((method === 'GET' && (pathname === '/api/state' || pathname === '/api/events')) ||
-        (method === 'POST' && (pathname === '/api/command' || pathname === '/api/mcp'))) {
+        (method === 'POST' && (pathname === '/api/command' || pathname === '/api/mcp' || pathname === '/api/notifications'))) {
       return env.WORKSPACES.getByName('owner').fetch(request)
     }
     return reject(404, 'Unknown endpoint')

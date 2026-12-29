@@ -1,6 +1,66 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyCommand, contextFor, initialState, searchFor, summaryFor } from './index.ts'
+import { applyCommand, contextFor, initialState, plugins, searchFor, summaryFor } from './index.ts'
+
+test('Tailored lists merge new items once, retaining manual entries and check state', () => {
+  const s = initialState()
+  applyCommand(s, { type: 'pack.create', items: [' Fins ', 'Mask', 'fins'] })
+  assert.deepEqual(s.pack.map(i => i.label), ['Fins', 'Mask'])
+  applyCommand(s, { type: 'pack.toggle', itemId: s.pack[0].id, done: true })
+  applyCommand(s, { type: 'pack.add', label: 'Reef-safe sunscreen' })
+  const before = structuredClone(s.pack)
+  const command = { type: 'pack.create', items: ['FINS', 'Reef-safe sunscreen', 'Towel'] }
+  applyCommand(s, command)
+  applyCommand(s, command)
+  applyCommand(s, { type: 'pack.create' })
+  assert.deepEqual(s.pack.slice(0, 3), before)
+  assert.deepEqual(s.pack.slice(3).map(i => i.label), ['Towel'])
+  assert.equal(new Set(s.pack.map(i => i.id)).size, 4)
+  const saved = structuredClone(s.pack)
+  for (const items of [null, [], ['OK', '  '], ['x'.repeat(161)], [5], Array(101).fill('x')]) {
+    assert.throws(() => applyCommand(s, { type: 'pack.create', items }))
+    assert.deepEqual(s.pack, saved)
+  }
+  applyCommand(s, { type: 'pack.create', items: Array.from({ length: 100 }, (_, i) => `${i}`) })
+  assert.equal(s.pack.length, 104)
+})
+
+test('Pack labels use provider whitespace rules before matching and byte limits', () => {
+  const s = initialState()
+  applyCommand(s, { type: 'pack.add', label: '\u00a0Fins\u00a0' })
+  assert.equal(s.pack[0].label, 'Fins')
+  s.pack.push({ id: 'legacy', label: '\u00a0Boots', done: true })
+  const long = 'é'.repeat(80)
+  applyCommand(s, { type: 'pack.create', items: ['fins', 'boots', '\u2003Mask\ufeff', 'Mask'] })
+  assert.deepEqual(s.pack.map(i => i.label), ['Fins', 'Boots', 'Mask'])
+  assert.deepEqual(s.pack[1], { id: 'legacy', label: 'Boots', done: true })
+  applyCommand(s, { type: 'pack.create', items: [`\u00a0${long}\u3000`] })
+  assert.equal(s.pack.at(-1).label, long)
+  assert.throws(() => applyCommand(s, { type: 'pack.create', items: ['\u00a0'] }))
+  assert.throws(() => applyCommand(s, { type: 'pack.add', label: '\u2003' }))
+})
+
+test('Bot settings survive unrelated commands; updates only rename the matching DM', () => {
+  const s = initialState()
+  assert.ok(plugins.find(p => p.id === 'messages').commands.includes('bot.update'))
+  applyCommand(s, { type: 'bot.create', name: 'Guide', instructions: 'Answer briefly.', model: 'gpt-5' })
+  const botId = s.bots.at(-1).id
+  applyCommand(s, { type: 'group.create', name: 'Trip', botIds: [botId] })
+  assert.deepEqual(s.bots.at(-1), { id: botId, name: 'Guide', instructions: 'Answer briefly.', model: 'gpt-5' })
+  const update = { type: 'bot.update', botId, name: ' Trail ', instructions: 'Map\ntrails.', model: 'gpt-5-mini' }
+  applyCommand(s, update)
+  applyCommand(s, { type: 'pack.create' })
+  assert.deepEqual(s.bots.at(-1), { id: botId, name: 'Trail', instructions: update.instructions, model: update.model })
+  assert.equal(s.threads.find(t => t.id === botId).name, 'Trail')
+  assert.equal(s.threads.at(-1).name, 'Trip')
+  const saved = structuredClone(s)
+  for (const bad of [{ botId: 'missing' }, { name: ' ' }, { name: 'a'.repeat(81) }, { instructions: 'x'.repeat(8001) }, { model: 'bad\nmodel' }, { model: undefined }]) {
+    assert.throws(() => applyCommand(s, { ...update, ...bad }))
+    assert.deepEqual(s, saved)
+  }
+  applyCommand(s, { ...update, instructions: '', model: '' })
+  assert.deepEqual(s.bots.at(-1), { id: botId, name: 'Trail' })
+})
 
 test('Pack List preserves progress through restart and repeated creation', () => {
   const state = initialState()
@@ -67,6 +127,21 @@ test('Camp changes update costs and draft, preserving independent expenses', () 
   assert.throws(() => applyCommand(s, { type: 'expense.remove', expenseId: 'camp' }))
   applyCommand(s, { type: 'expense.remove', expenseId })
   assert.ok(!s.expenses.some(e => e.id === expenseId))
+})
+
+test('Camp changes preserve custom and cleared notes and approvals for unchanged text', () => {
+  const s = initialState()
+  const text = `${s.note}\nMeet at noon.`
+  applyCommand(s, { type: 'note.edit', text })
+  applyCommand(s, { type: 'send.propose' })
+  applyCommand(s, { type: 'trip.select', campId: 'kirk' })
+  assert.equal(s.note, text)
+  assert.equal(s.approvals[0].status, 'pending')
+  assert.equal(s.expenses.find(e => e.id === 'camp').cost, 70)
+  applyCommand(s, { type: 'note.edit', text: '' })
+  applyCommand(s, { type: 'trip.select', campId: 'fernwood' })
+  assert.equal(s.note, '')
+  assert.equal(s.approvals[0].status, 'invalidated')
 })
 
 test('Approval binds account, audience and exact draft, even after editing back', () => {

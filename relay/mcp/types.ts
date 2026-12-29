@@ -29,6 +29,10 @@ export interface RequestRecord extends Call {
   status: 'pending' | 'rejected' | 'invalidated' | 'running' | 'completed' | 'failed' | 'uncertain'
   result?: string
 }
+export function toolOutput(name: string, { status, result }: Pick<RequestRecord, 'status' | 'result'>) {
+  return status === 'completed' ? result || 'Tool completed.'
+    : `${name}: ${status}. Check Approvals before retrying.`
+}
 export interface McpState {
   connections: Connection[]
   requests: RequestRecord[]
@@ -48,7 +52,7 @@ export interface McpReply {
 }
 export interface Transport {
   list(target: Target): Promise<Tool[]>
-  call(target: Target, tool: string, args: Args): Promise<string>
+  call(target: Target, tool: string, args: Args, beforeDispatch: () => void): Promise<string>
   begin(target: Target, redirectUri: string): Promise<{ authorizeUrl: string; pending: unknown }>
   complete(pending: unknown, callbackUrl: string): Promise<Target>
 }

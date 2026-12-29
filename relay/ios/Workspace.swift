@@ -1,22 +1,87 @@
+import Security
 import SwiftUI
 import WebKit
+
+private let workspace = URL(string: "https://relay-private.dmvinson326.workers.dev")!
+
+private struct SavedSession: Codable {
+  let value: String
+  let expires: Date?
+
+  private static var query: [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword,
+     kSecAttrService as String: workspace.absoluteString,
+     kSecAttrAccount as String: "CF_Authorization"]
+  }
+
+  static func clear() {
+    SecItemDelete(query as CFDictionary)
+  }
+
+  static func save(_ cookie: HTTPCookie) {
+    let session = SavedSession(value: cookie.value, expires: cookie.expiresDate)
+    guard let data = try? JSONEncoder().encode(session) else { return }
+    var item = query
+    item[kSecValueData as String] = data
+    item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    clear()
+    SecItemAdd(item as CFDictionary, nil)
+  }
+
+  static func restore() -> HTTPCookie? {
+    var lookup = query
+    lookup[kSecReturnData as String] = true
+    var result: CFTypeRef?
+    guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess,
+      let data = result as? Data, let saved = try? JSONDecoder().decode(Self.self, from: data)
+    else { return nil }
+    if let expires = saved.expires, expires <= Date() {
+      clear()
+      return nil
+    }
+    var properties: [HTTPCookiePropertyKey: Any] = [
+      .name: "CF_Authorization", .value: saved.value, .originURL: workspace, .path: "/", .secure: "TRUE"
+    ]
+    properties[.expires] = saved.expires
+    return HTTPCookie(properties: properties)
+  }
+}
+
+struct SavedDrafts: Codable {
+  var text: [String: String] = [:]
+  var attachments: [String: [String: String]] = [:]
+  var outbox: [Outgoing] = []
+  private static let file = URL.applicationSupportDirectory.appending(path: "drafts.json")
+
+  static func load() -> SavedDrafts {
+    guard let data = try? Data(contentsOf: file) else { return SavedDrafts() }
+    return (try? JSONDecoder().decode(Self.self, from: data)) ?? SavedDrafts()
+  }
+
+  static func save(_ drafts: SavedDrafts) {
+    if drafts.text.isEmpty && drafts.attachments.isEmpty && drafts.outbox.isEmpty {
+      try? FileManager.default.removeItem(at: file)
+      return
+    }
+    do {
+      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try JSONEncoder().encode(drafts).write(to: file, options: [.atomic, .completeFileProtection])
+      var url = file
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try url.setResourceValues(values)
+    } catch {
+      // Editing must still work if the device is locked or out of space.
+      return
+    }
+  }
+}
 
 @MainActor @Observable final class WorkspaceAccess: NSObject, URLSessionTaskDelegate {
   let origin: URL
   private let session: URLSession
   private(set) var expired = false
-
-  static func origin(_ input: String) -> URL? {
-    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let parts = URLComponents(string: text, encodingInvalidCharacters: false),
-      parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
-      !host.isEmpty, parts.user == nil, parts.password == nil,
-      parts.path == "" || parts.path == "/", parts.query == nil, parts.fragment == nil,
-      let url = URL(string: "https://" + host + (parts.port.map { ":\($0)" } ?? "")),
-      [url.absoluteString, url.absoluteString + "/"].contains(text.lowercased())
-    else { return nil }
-    return url
-  }
+  var connecting = false
 
   init(origin: URL, cookie: HTTPCookie) {
     self.origin = origin
@@ -34,8 +99,21 @@ import WebKit
   }
 
   func disconnect() {
+    SavedSession.clear()
     expired = true
     session.invalidateAndCancel()
+  }
+
+  func socket(for url: URL) -> URLSessionWebSocketTask? {
+    guard !expired, url.scheme == "wss", url.host == origin.host, url.port == origin.port,
+      url.path == "/api/events" else { return nil }
+    var request = URLRequest(url: url)
+    if let cookies = session.configuration.httpCookieStorage?.cookies(for: origin) {
+      request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+    }
+    let socket = session.webSocketTask(with: request)
+    socket.delegate = self
+    return socket
   }
 
   func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -54,42 +132,57 @@ import WebKit
 }
 
 struct WorkspaceSetup: View {
-  @AppStorage("workspaceOrigin") private var saved = ""
-  @State private var address = ""
-  @State private var login: URL?
+  @EnvironmentObject private var notifications: RelayAppDelegate
+  @State private var signingIn = false
+  @State private var restoring = true
   @State private var browserHost = ""
   @State private var model: Model?
   @State private var error = ""
 
   var body: some View {
     Group {
-      if let model, !model.access.expired {
-        Root(model: model).safeAreaInset(edge: .bottom) {
-          HStack {
-            Label(saved, systemImage: "lock.fill").lineLimit(1)
-            Spacer()
-            Button("Disconnect") {
-              model.access.disconnect()
-              self.model = nil
-              error = ""
-            }
-          }.font(.footnote).padding(.horizontal).padding(.vertical, 6).background(.bar)
+      if restoring {
+        ProgressView().task {
+          if let cookie = SavedSession.restore() {
+            model = Model(access: WorkspaceAccess(origin: workspace, cookie: cookie))
+          } else {
+            signingIn = true
+          }
+          restoring = false
         }
-      } else if let login {
+      } else if let model, !model.access.expired {
+        @Bindable var access = model.access
+        Root(model: model) {
+          Task {
+            await notifications.signOut(model: model)
+            SavedDrafts.save(SavedDrafts())
+            model.access.disconnect()
+            self.model = nil
+            error = ""
+          }
+        }.task { await notifications.restore(model: model) }
+        .sheet(isPresented: $access.connecting) {
+          ChatGPTLogin(model: model)
+        }
+      } else if signingIn {
         VStack(spacing: 0) {
           HStack {
-            Text(browserHost).lineLimit(2).truncationMode(.middle)
+            Text(browserHost.isEmpty ? workspace.host ?? workspace.absoluteString : browserHost)
+              .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             Spacer()
-            Button("Cancel") { self.login = nil }
+            Button("Cancel") { signingIn = false }.tint(.primary).fixedSize()
           }.padding()
-          AccessBrowser(origin: login, host: $browserHost) { result in
-            guard self.login == login else { return }
-            self.login = nil
+          AccessBrowser(origin: workspace, host: $browserHost) { result in
+            guard signingIn else { return }
+            signingIn = false
             switch result {
-            case .success(let access):
-              saved = login.absoluteString
-              model = Model(access: access)
-            case .failure(let failure): error = failure.localizedDescription
+            case .success(let cookie):
+              SavedSession.save(cookie)
+              model = Model(access: WorkspaceAccess(origin: workspace, cookie: cookie))
+            case .failure(let failure):
+              error = (failure as? URLError)?.code == .notConnectedToInternet
+                ? "You’re offline. Check your connection and try again."
+                : "We couldn’t finish signing you in. Please try again."
             }
           }
         }
@@ -98,45 +191,32 @@ struct WorkspaceSetup: View {
           VStack(alignment: .leading, spacing: 20) {
             Image("coast").resizable().interpolation(.none).scaledToFit()
               .clipShape(RoundedRectangle(cornerRadius: 16))
-            Text("Connect to Relay").font(.largeTitle.bold())
-            Text("Enter the HTTPS address of a workspace you trust. Relay will send your messages and commands there.")
-              .foregroundStyle(.secondary)
-            TextField("Workspace address", text: $address, prompt: Text(verbatim: "https://relay.example.com"))
-              .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-              .submitLabel(.go).onSubmit(signIn)
-              .padding().background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            Text("Relay").font(.largeTitle.bold())
             if !error.isEmpty { Text(error).foregroundStyle(.orange) }
-            Button(action: signIn) {
-              Label("Sign in with Cloudflare Access", systemImage: "lock.fill")
+            Button {
+              error = ""
+              browserHost = ""
+              signingIn = true
+            } label: {
+              Label("Sign in", systemImage: "lock.fill")
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
             }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
           }.padding(24)
         }.onAppear {
-          if address.isEmpty { address = saved }
           if model?.access.expired == true {
             model = nil
-            error = "Access ended or was denied. Check your workspace and sign in again."
+            error = "Your session ended. Sign in again."
           }
         }
       }
     }.preferredColorScheme(.dark)
-  }
-
-  private func signIn() {
-    guard let url = WorkspaceAccess.origin(address) else {
-      error = "Use https:// followed by the host, without a path, query or credentials."
-      return
-    }
-    error = ""
-    browserHost = url.absoluteString
-    login = url
   }
 }
 
 private struct AccessBrowser: UIViewRepresentable {
   let origin: URL
   @Binding var host: String
-  let finish: (Result<WorkspaceAccess, Error>) -> Void
+  let finish: (Result<HTTPCookie, Error>) -> Void
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
   func makeUIView(context: Context) -> WKWebView {
@@ -164,7 +244,7 @@ private struct AccessBrowser: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
       if let url = webView.url, let host = url.host {
-        browser.host = "https://" + host + (url.port.map { ":\($0)" } ?? "")
+        browser.host = host + (url.port.map { ":\($0)" } ?? "")
       }
     }
 
@@ -181,7 +261,7 @@ private struct AccessBrowser: UIViewRepresentable {
           browser.finish(.failure(URLError(.userAuthenticationRequired)))
           return
         }
-        browser.finish(.success(WorkspaceAccess(origin: origin, cookie: cookie)))
+        browser.finish(.success(cookie))
       }
     }
 

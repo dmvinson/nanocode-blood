@@ -23,13 +23,15 @@ For a local Worker outside the demo, the native host defaults to `http://localho
 
 ## Screen contract
 
-`view/view.blood` decodes the owner's state and route, projects thread and app rows, calculates summaries and binds commands. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding WASM module and native static libraries. DOM and SwiftUI provide platform controls, navigation, search, clipboard, draft buffers and HTTP. No provider credentials go into Blood. Hosts poll revisions every 1.2 seconds and submit edits once. Unsaved drafts are in memory only. Save a note before proposing it.
+`view/view.blood` decodes the owner's state and route, projects thread and app rows, calculates summaries and binds commands. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding WASM module and native static libraries. DOM and SwiftUI provide platform controls, navigation, search, clipboard, draft buffers and HTTP. No provider credentials go into Blood.
+
+Hosts watch `/api/events` for revisions and poll when disconnected. The demo uses polling only. The signed iPhone app saves chat drafts and unconfirmed sends in a protected file excluded from backups. Web saves them in tab-scoped session storage when available. Retry uses the original client ID; reopening a chat never automatically resubmits an uncertain action. Save a note before proposing it.
 
 ## Local checks
 
 1. Use the Scout starter. Type a draft without sending, switch to Apps, find Pack list and check Tent. Return to Messages and check the draft and count on both clients.
 2. In Private memory, share only the shortlist with Writer. Switch sites in Trip planner, compare Expenses and Field notes, then propose the saved note. Approve, edit and save again. The old approval must no longer offer a simulated send.
 3. Inspect a group chat. The recipient picker must offer members only, and Read Executor must be absent. Check a running reply while selecting older text and scrolling away from the end.
-4. Open Apps → Connections (`#connections`), connect the demo server and inspect a tool. Set Scout to Ask every time, leave Writer off, submit JSON and review the exact arguments in Approvals. Approve or reject the request, then turn Scout off. Only read-only tools offer automatic runs. Use the browser for real server credentials and OAuth.
+4. Open Settings → Connections on iPhone or Apps → Connections (`#connections`) elsewhere, connect the demo server and inspect a tool. Set Scout to Ask every time, leave Writer off, submit JSON and review the exact arguments in Approvals. Approve or reject the request, then turn Scout off. Only read-only tools offer automatic runs. Use the browser for real server credentials and OAuth.
 
-The iPhone target is a chat feasibility preview, not a full inbox or device release. Simulator input and keyboard avoidance do not establish real-device behavior. Check spoken VoiceOver output and native scroll anchoring with a long live reply before release.
+On iPhone, tap the conversation portrait or the active Messages tab to search bots and groups. Check that switching to Apps and back preserves drafts. The signed app adds account sign-out in Settings. Check spoken VoiceOver output, keyboard avoidance and scrolling with a long live reply on a device before release.

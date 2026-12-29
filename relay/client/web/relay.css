@@ -6,6 +6,8 @@
   display: none !important;
 }
 :empty#notice,
+#syncError:empty,
+#outbox:empty,
 #composer:empty,
 .library aside,
 .apps #back,
@@ -113,9 +115,15 @@ button:hover,
   color: white;
   background: #232323;
 }
-#notice {
+[data-focus-key]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+#notice,
+#syncError {
   background: #333;
   padding: 8px 20px;
+  overflow-wrap: anywhere;
 }
 aside {
   width: clamp(270px, 25vw, 345px);
@@ -185,11 +193,47 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#search:not(:placeholder-shown) ~ #inbox .thread span {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 #rows,
+#profiles,
+#outbox,
 #composer {
   width: min(100% - 52px, 760px);
   margin: auto;
   padding: 22px 0;
+}
+#outbox {
+  padding: 0;
+}
+.pending {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pending small {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+}
+.pending button,
+.copyMessage {
+  font-size: 13px;
+  padding: 5px 8px;
+  margin: 3px 8px 0 -8px;
+  color: #bbb;
+}
+.profile summary {
+  cursor: pointer;
+  padding: 14px 0;
+  border-bottom: var(--line);
+  overflow-wrap: anywhere;
+}
+.profile textarea {
+  min-height: 120px;
 }
 .mine,
 .message {
@@ -214,6 +258,22 @@ select {
 .message b {
   display: block;
   margin-bottom: 5px;
+}
+.message .copy {
+  min-width: 0;
+}
+.fence {
+  overflow-x: auto;
+  margin: 8px 0;
+  padding: 12px;
+  background: #222;
+  border-radius: 10px;
+  font: 14px/1.5 ui-monospace, monospace;
+}
+.fence small {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 6px;
 }
 .card,
 .button,
@@ -570,6 +630,8 @@ form:not(.compose) {
     min-height: 58px;
   }
   #rows,
+  #profiles,
+  #outbox,
   #composer,
   .library .bar,
   .library #rows {

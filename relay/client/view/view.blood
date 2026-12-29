@@ -2,13 +2,21 @@ namespace relay.view
 
 // The transport owns the latest State; neither host computes app data or permissions.
 @derive(std.Json)
-priv struct Bot { id: str, name: str }
+priv struct Bot { id: str, name: str, instructions: str = "", model: str = "" }
 @derive(std.Json)
 priv struct Room { id: str, name: str, botIds: Vec<str> }
 @derive(std.Json)
-priv struct Message { id: str, threadId: str, author: str, text: str, app: str = "" }
+priv struct Attachment { name: str }
 @derive(std.Json)
-priv struct Run { id: str, threadId: str, botId: str, status: str, text: str }
+priv struct Message {
+    id: str, threadId: str, author: str, text: str, app: str = "", replyTo: str = "",
+    attachment: Option<Attachment>,
+}
+@derive(std.Json)
+priv struct Run {
+    id: str, threadId: str, botId: str, status: str, text: str,
+    messageId: str = "", requestId: str = "", code: str = "",
+}
 @derive(std.Json)
 priv struct Item { id: str, label: str, done: bool }
 @derive(std.Json)
@@ -66,9 +74,15 @@ priv struct Action {
     @std.Json(omit_empty: true) done: Option<bool> = Option.None,
     @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
 }
+// No language means prose; an empty language means an unlabelled code block.
+@derive(std.Json)
+priv struct Block { text: str, language: Option<str> }
 @derive(std.Json)
 priv struct Row {
     kind: str, title: str, detail: str = "", target: str = "", key: str = "",
+    @std.Json(omit_empty: true) blocks: Vec<Block> = Vec.new<Block>(),
+    @std.Json(omit_empty: true) summary: str = "",
+    @std.Json(omit_empty: true) activity: Option<u64> = Option.None,
     field: str = "", selected: bool = false, action: Action = Action {}, recipients: Vec<str> = Vec.new<str>(),
 }
 @derive(std.Json)
@@ -92,6 +106,138 @@ priv fn money(n: f64) -> str {
     "${dollars}.${rest}"
 }
 
+priv fn plural(n: u64, noun: str) -> str { if n == 1 { "1 ${noun}" } else { "${n} ${noun}s" } }
+
+priv fn access(t: Tool) -> str { if t.readOnly { "Read only" } else { "Can make changes" } }
+
+priv fn direct(room: Room) -> bool { room.botIds.len() == 1 && room.botIds[0] == room.id }
+
+priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
+    let server = r.connectionId.clone()
+    for c in s.mcp.connections {
+        if c.id == r.connectionId { server = c.name.clone() }
+    }
+    let bot = name(s, r.botId)
+    rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
+    rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
+    if r.status == "pending" {
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(true) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(false) } })
+    }
+    if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
+}
+
+// Keep detail untouched for copy/share. Only project blocks when a fence opens.
+priv fn assistant(title: str, detail: str, key: str) -> Row {
+    let row = Row { kind: "message", title: title.clone(), detail: detail.clone(), key: key.clone() }
+    if !detail.contains("```") && !detail.contains("~~~") { return row }
+    let lines = detail.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let body = Vec.new<str>()
+    let marker = 0u8
+    let width = 0u64
+    let strip = 0u64
+    let language: Option<str> = Option.None
+    for line in lines {
+        let indent = 0u64
+        while indent < line.len() && line.byte(indent) == 32u8 { indent += 1 }
+        let trimmed = line[indent..line.len()]
+        if indent <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            let first = line.byte(indent)
+            let end = indent + 3
+            while end < line.len() && line.byte(end) == first { end += 1 }
+            let run = end - indent
+            let info = line[end..line.len()]
+            let opens = marker == 0 && (trimmed.starts_with("~") || !info.contains("`"))
+            let closes = first == marker && run >= width && info.trim().is_empty()
+            if opens || closes {
+                if !body.is_empty() || closes {
+                    row.blocks.push(Block { text: std.text.join(body, "\n"), language: language.clone() })
+                    body.clear()
+                }
+                marker = if opens { first } else { 0u8 }
+                width = run
+                strip = if opens { indent } else { 0u64 }
+                language = if opens { Option.Some(info.trim().replace("\t", " ").split(" ")[0].clone()) } else { Option.None }
+                continue
+            }
+        }
+        let start = if indent < strip { indent } else { strip }
+        body.push(line[start..line.len()].clone())
+    }
+    if marker != 0 || (!row.blocks.is_empty() && !body.is_empty()) {
+        row.blocks.push(Block { text: std.text.join(body, "\n"), language: move language })
+    }
+    row
+}
+
+priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run) {
+    rows.push(assistant("${name(s, r.botId)} · ${r.status}", r.text, r.id))
+    if r.status == "waiting" {
+        for call in s.mcp.requests {
+            if call.id == r.requestId && call.botId == r.botId && call.status == "pending" {
+                tool_request(mut rows, s, call)
+                break
+            }
+        }
+    }
+    if r.status == "queued" || r.status == "running" {
+        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: "run.cancel", runId: r.id.clone() } })
+        let dm = direct(room)
+        for b in s.bots {
+            if b.id == r.botId { continue }
+            let allowed = dm
+            for member in room.botIds { if member == b.id { allowed = true } }
+            if !allowed { continue }
+            let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
+            rows.push(Row { kind: "button", title: move label, action: Action { op: "run.reassign", runId: r.id.clone(), botId: b.id.clone() } })
+        }
+    } else if r.status == "failed" || r.status == "cancelled" {
+        if r.code == "connect" {
+            rows.push(Row { kind: "connectChatGPT", title: "Connect ChatGPT" })
+        }
+        rows.push(Row { kind: "button", title: "Retry", action: Action { op: "run.retry", runId: r.id.clone() } })
+    }
+}
+
+priv fn message_text(m: Message) -> str {
+    if m.attachment is .Some(file) {
+        if m.text.is_empty() { return file.name.clone() }
+        return "${m.text}\n${file.name}"
+    }
+    m.text.clone()
+}
+
+priv struct Turn { messages: Vec<u64> = Vec.new<u64>(), runs: Vec<u64> = Vec.new<u64>() }
+
+// Use transcript positions, not completion order. Unlinked messages stay in place;
+// unlinked active runs retain their legacy position after the transcript.
+priv fn turns(s: State, tid: str) -> Vec<Turn> {
+    let slots = Vec.new<Turn>()
+    let prompts = Map.new<str, u64>()
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        if m.threadId != tid { continue }
+        if m.author == "user" { prompts.insert(m.id.clone(), slots.len()) }
+        slots.push(Turn {})
+    }
+    slots.push(Turn {})
+    let position = 0u64
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        if m.threadId != tid { continue }
+        let slot = if m.author == "user" { position } else { prompts.lookup(m.replyTo) ?? position }
+        slots[slot].messages.push(i)
+        position += 1
+    }
+    for i in 0..s.runs.len() {
+        let r = s.runs[i]
+        if r.threadId != tid || r.status == "completed" { continue }
+        let slot = prompts.lookup(r.messageId) ?? position
+        slots[slot].runs.push(i)
+    }
+    move slots
+}
+
 priv fn render(req: Request) -> Screen {
     let s = req.state
     let page = req.page
@@ -99,7 +245,7 @@ priv fn render(req: Request) -> Screen {
     let v = Screen { title: "Messages", inbox: Vec.new<Row>(), rows: Vec.new<Row>(), bots: s.bots.clone(), pending: 0 }
     let count = 0u64
     for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }
-    let packed = "${count}/${s.pack.len()} packed"
+    let packed = if s.pack.is_empty() { "No items yet" } else { "${count}/${s.pack.len()} packed" }
     let site = "Choose a campsite"
     for i in 0..s.camps.len() { if s.camps[i].id == s.campId { site = s.camps[i].name.clone() } }
     let total = 0.0f64
@@ -111,13 +257,27 @@ priv fn render(req: Request) -> Screen {
     tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
     for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
     for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
-    for i in 0..s.threads.len() {
-        let room = s.threads[i]
-        let preview = "Start a conversation"
-        for j in 0..s.messages.len() {
-            if s.messages[j].threadId == room.id { preview = s.messages[j].text.clone() }
+    // All hosts show active rooms first, then unused rooms in creation order.
+    let rooms = Map.new<str, u64>()
+    for i in 0..s.threads.len() { rooms.insert(s.threads[i].id.clone(), i) }
+    let latest = Vec.filled(s.threads.len(), 0u64)
+    let order = Vec.new<u64>()
+    for offset in 0..s.messages.len() {
+        let j = s.messages.len() - offset - 1
+        if rooms.lookup(s.messages[j].threadId) is .Some(i) {
+            if latest[i] == 0 {
+                latest[i] = j + 1
+                order.push(i)
+            }
         }
-        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), selected: tid == room.id })
+    }
+    for i in 0..s.threads.len() { if latest[i] == 0 { order.push(i) } }
+    for i in order {
+        let room = s.threads[i]
+        let last = latest[i]
+        let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
+        let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
+        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
     }
     if page == "apps" {
         v.title = "Apps"
@@ -130,7 +290,7 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
         for i in 0..s.mcp.connections.len() {
             let c = s.mcp.connections[i]
-            v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${c.kind} · ${c.tools.len()} tools · ${c.grants.len()} grants", key: c.id.clone(), target: "inspect" })
+            v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${plural(c.tools.len(), "tool")} · ${plural(c.grants.len(), "permission")}", key: c.id.clone(), target: "inspect" })
         }
         if s.mcp.fixtures {
             if s.mcp.connections.is_empty() {
@@ -148,20 +308,19 @@ priv fn render(req: Request) -> Screen {
             if c.id != req.connection { continue }
             v.title = c.name.clone()
             if req.tool == "" {
-                v.rows.push(Row { kind: "info", title: "${c.tools.len()} tools", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
+                v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
                 v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: "refresh", connectionId: c.id.clone() } })
                 v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: "disconnect", connectionId: c.id.clone() } })
                 for j in 0..c.tools.len() {
                     let t = c.tools[j]
-                    v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: if t.readOnly { "Read only" } else { "May write" }, key: c.id.clone(), target: "inspect" })
+                    v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
                 }
             } else {
                 v.rows.push(Row { kind: "link", title: "All tools", target: "inspect", key: c.id.clone() })
                 for j in 0..c.tools.len() {
                     let t = c.tools[j]
                     if t.name != req.tool { continue }
-                    let access = if t.readOnly { "Read only" } else { "May write" }
-                    v.rows.push(Row { kind: "info", title: "${t.name} · ${access}", detail: t.description.clone() })
+                    v.rows.push(Row { kind: "info", title: "${t.name} · ${access(t)}", detail: t.description.clone() })
                     v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
                     v.rows.push(Row { kind: "heading", title: "Bot access" })
                     for k in 0..s.bots.len() {
@@ -178,7 +337,7 @@ priv fn render(req: Request) -> Screen {
                             v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
                         }
                     }
-                    v.rows.push(Row { kind: "link", title: "Review calls", target: "approvals" })
+                    v.rows.push(Row { kind: "link", title: "Review requests", target: "approvals" })
                 }
             }
         }
@@ -218,31 +377,20 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "approvals" {
         v.title = "Approvals"
-        v.rows.push(Row { kind: "heading", title: "Requests", detail: "${v.pending} pending" })
+        if v.pending == 0 { v.rows.push(Row { kind: "heading", title: "Nothing waiting for approval" }) }
+        if !s.mcp.requests.is_empty() { v.rows.push(Row { kind: "heading", title: "Tool requests" }) }
         for i in 0..s.mcp.requests.len() {
-            let r = s.mcp.requests[s.mcp.requests.len() - 1 - i]
-            let server = r.connectionId.clone()
-            for j in 0..s.mcp.connections.len() {
-                let c = s.mcp.connections[j]
-                if c.id == r.connectionId { server = c.name.clone() }
-            }
-            v.rows.push(Row { kind: "info", title: "${r.tool} · ${r.status}", detail: "${name(s, r.botId)} (${r.botId}) → ${server} (${r.connectionId})" })
-            v.rows.push(Row { kind: "code", title: "Exact arguments", detail: r.args.clone() })
-            if r.status == "pending" {
-                v.rows.push(Row { kind: "mcp", title: "Approve and run", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(true) } })
-                v.rows.push(Row { kind: "mcp", title: "Reject", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(false) } })
-            }
-            if r.result != "" { v.rows.push(Row { kind: "code", title: "Result", detail: r.result.clone() }) }
+            tool_request(mut v.rows, s, s.mcp.requests[s.mcp.requests.len() - 1 - i])
         }
-        v.rows.push(Row { kind: "heading", title: "Simulated sends" })
+        if !s.approvals.is_empty() { v.rows.push(Row { kind: "heading", title: "Simulated sends" }) }
         for i in 0..s.approvals.len() {
             let a = s.approvals[s.approvals.len() - 1 - i]
             v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
             if a.status == "pending" {
-                v.rows.push(Row { kind: "button", title: "Approve", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(true) } })
-                v.rows.push(Row { kind: "button", title: "Decline", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(false) } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(true) } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(false) } })
             } else if a.status == "approved" {
-                v.rows.push(Row { kind: "button", title: "Simulate send", action: Action { op: "send.simulate", approvalId: a.id.clone() } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: "send.simulate", approvalId: a.id.clone() } })
             }
         }
         v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
@@ -274,39 +422,33 @@ priv fn render(req: Request) -> Screen {
             let room = s.threads[i]
             if room.id != tid || room.botIds.is_empty() { continue }
             v.title = room.name.clone()
-            for j in 0..s.messages.len() {
-                let m = s.messages[j]
-                if m.threadId != tid { continue }
-                v.rows.push(Row { kind: if m.author == "user" { "mine" } else { "message" }, title: name(s, m.author), detail: m.text.clone(), key: m.id.clone() })
-                for k in 0..tiles.len() {
-                    if tiles[k].target == m.app {
-                        let card = tiles[k].clone()
-                        card.kind = "card"
-                        if m.app == "trip" { card.detail = "${site} · ${packed}" }
-                        v.rows.push(move card)
+            for turn in turns(s, tid) {
+                for j in turn.messages {
+                    let m = s.messages[j]
+                    if m.author == "user" {
+                        v.rows.push(Row { kind: "mine", title: name(s, m.author), detail: message_text(m), key: m.id.clone() })
+                    } else {
+                        v.rows.push(assistant(name(s, m.author), message_text(m), m.id))
+                    }
+                    for k in 0..tiles.len() {
+                        if tiles[k].target == m.app {
+                            let card = tiles[k].clone()
+                            card.kind = "card"
+                            if m.app == "trip" { card.detail = "${site} · ${packed}" }
+                            v.rows.push(move card)
+                        }
                     }
                 }
-            }
-            for j in 0..s.runs.len() {
-                let r = s.runs[j]
-                if r.threadId != tid || r.status == "completed" { continue }
-                v.rows.push(Row { kind: "message", title: "${name(s, r.botId)} · ${r.status}", detail: r.text.clone(), key: r.id.clone() })
-                if r.status == "queued" || r.status == "running" {
-                    v.rows.push(Row { kind: "button", title: "Cancel", action: Action { op: "run.cancel", runId: r.id.clone() } })
-                    for k in 0..s.bots.len() {
-                        let b = s.bots[k]
-                        if b.id != r.botId { v.rows.push(Row { kind: "button", title: "Reassign to ${b.name}", action: Action { op: "run.reassign", runId: r.id.clone(), botId: b.id.clone() } }) }
-                    }
-                }
+                for j in turn.runs { run_rows(mut v.rows, s, room, s.runs[j]) }
             }
             if v.rows.is_empty() && tid == "scout" {
-                v.rows.push(Row { kind: "message", title: "Scout", detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
+                v.rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
                 let prompt = "Make a packing list for Big Sur"
                 v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: "message.send", text: prompt.clone(), threadId: tid.clone(), botId: tid.clone() } })
             } else if v.rows.is_empty() {
                 v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
             }
-            if room.botIds.len() == 1 && room.botIds[0] == tid {
+            if direct(room) {
                 v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: "executor.read", threadId: tid.clone() } })
             }
             v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: "message.send", threadId: tid.clone(), botId: room.botIds[0].clone() } })

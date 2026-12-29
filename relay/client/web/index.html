@@ -20,6 +20,7 @@
     <a href="#approvals" id="approvals">Approvals</a>
   </header>
   <div role="alert" id="notice"></div>
+  <div role="status" id="syncError"></div>
   <main hidden>
     <aside>
       <div class="bar">
@@ -33,6 +34,7 @@
         placeholder="Search conversations"
       />
       <div id="inbox"></div>
+      <a href="#new">Manage bots</a>
       <a href="/connect" id="connection" hidden>ChatGPT ↗</a>
       <a href="#memory">Private memory ↗</a>
     </aside>
@@ -43,7 +45,14 @@
         <input type="search" id="find" aria-label="Find an app" placeholder="Find an app" />
         <div id="tools"></div>
       </div>
-      <div id="scroll"><div id="rows"></div></div>
+      <div id="scroll">
+        <div id="rows"></div>
+        <div id="outbox" role="status"></div>
+        <div id="profiles" hidden>
+          <h2>Bot profiles</h2>
+          <div></div>
+        </div>
+      </div>
       <div id="composer"></div>
     </section>
   </main>

@@ -3,7 +3,7 @@ import module from './dist/plugins.wasm'
 
 export const plugins: Plugin[] = [
   { id: 'executor', version: '1.0.0', access: ['things.tasks.read'], commands: ['executor.read'], events: ['message.created'] },
-  { id: 'messages', version: '1.0.0', access: ['threads', 'bots'], commands: ['bot.create', 'group.create', 'message.send', 'run.cancel', 'run.reassign'], events: ['message.created'] },
+  { id: 'messages', version: '1.0.0', access: ['threads', 'bots'], commands: ['bot.create', 'bot.update', 'group.create', 'message.send', 'run.cancel', 'run.reassign', 'run.retry'], events: ['message.created'] },
   { id: 'pack', version: '1.0.0', access: ['pack'], commands: ['pack.create', 'pack.add', 'pack.remove', 'pack.toggle'], events: ['pack.changed'] },
   { id: 'trip', version: '1.0.0', access: ['camps', 'expenses', 'notes'], commands: ['trip.select'], events: ['trip.selected'] },
   { id: 'expenses', version: '1.0.0', access: ['expenses'], commands: ['expense.add', 'expense.remove'], events: ['expenses.changed'] },
@@ -14,14 +14,24 @@ export const plugins: Plugin[] = [
 
 type Records = Omit<State, 'revision' | 'messages' | 'runs'>
 type Recall = { type: 'recall'; name: string; botId: string }
+type Recalled = { text: string; grantId?: string }
+const CREATES_IDS = new Set(['pack.add', 'pack.create', 'expense.add'])
 
-function dispatch(state: State, command: AppCommand | Recall): Records | string[] {
+function dispatch(state: State, command: AppCommand | Recall): Records | Recalled[] {
   const { revision, messages, runs, ...records } = state
+  // Match provider String.trim() before Blood validates byte lengths and merges labels.
+  if (command.type === 'pack.add') command = { ...command, label: command.label.trim() }
+  if (command.type === 'pack.create' && command.items !== undefined) {
+    if (!Array.isArray(command.items)) throw new Error('Invalid packing list')
+    command = { ...command, items: command.items.map(item => item.trim()) }
+    // Older saved lists may still have Unicode whitespace around labels.
+    records.pack = records.pack.map(item => ({ ...item, label: item.label.trim() }))
+  }
   const { type, ...args } = command
   const input = new TextEncoder().encode(JSON.stringify({ records, command: {
     name: '', botIds: [], itemId: '', campId: '', text: '', botId: '', memoryId: '',
     approvalId: '', label: '', cost: 0, expenseId: '', ...args, kind: type,
-    uid: type === 'pack.add' || type === 'expense.add' ? crypto.randomUUID() : '',
+    uid: CREATES_IDS.has(type) ? crypto.randomUUID() : '',
   } }))
   // A fresh instance owns all scratch memory for this synchronous call.
   const wasm = new WebAssembly.Instance(module).exports as {
@@ -30,7 +40,8 @@ function dispatch(state: State, command: AppCommand | Recall): Records | string[
     relay_dispatch(ptr: number, length: number, out: number, capacity: number): number
   }
   const ptr = wasm.blood_alloc(input.length, 16)
-  const capacity = input.length * 2 + 2048
+  // A tailored list expands up to 100 labels into records with IDs and check states.
+  const capacity = input.length * 2 + (type === 'pack.create' ? 10240 : 2048)
   const out = wasm.blood_alloc(capacity, 16)
   new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input)
   const length = wasm.relay_dispatch(ptr, input.length, out, capacity)
@@ -42,25 +53,31 @@ function dispatch(state: State, command: AppCommand | Recall): Records | string[
 
 export function applyCommand(state: State, command: AppCommand): void {
   if (command.type === 'note.edit' && typeof command.text !== 'string') throw new Error('Missing note')
+  if (command.type === 'bot.update' && (typeof command.instructions !== 'string' || typeof command.model !== 'string')) throw new Error('Missing bot settings')
   const result = dispatch(state, command)
   if (Array.isArray(result)) throw new Error('Unknown command')
   Object.assign(state, result)
 }
 
-export function contextFor(state: State, threadId: string, botId: string): string[] {
-  const thread = state.threads.find(t => t.id === threadId)
-  if (!thread?.botIds.includes(botId)) return []
-  const facts = dispatch(state, { type: 'recall', name: threadId, botId })
+export function botContext(state: State, threadId: string, botId: string) {
+  const member = state.threads.some(t => t.id === threadId && t.botIds.includes(botId))
+  const facts = member ? dispatch(state, { type: 'recall', name: threadId, botId }) : []
   if (!Array.isArray(facts)) throw new Error('Invalid memory result')
-  return facts
+  const grants = new Set(facts.flatMap(f => f.grantId ? [f.grantId] : []))
+  // A reply may paraphrase any supplied fact. Require every grant at read time.
+  const canRead = (message: State['messages'][number]) => member && message.threadId === threadId &&
+    (!message.memoryIds || message.memoryIds.every(id => grants.has(id)))
+  return { member, memories: facts.map(f => f.text), grants, canRead }
 }
 
-// Filter at read time, before matching or summarizing. Never persist a second copy of a grant.
+export function contextFor(state: State, threadId: string, botId: string): string[] {
+  return botContext(state, threadId, botId).memories
+}
+
 export function searchFor(state: State, threadId: string, botId: string, query: string): string[] {
-  if (!state.threads.some(t => t.id === threadId && t.botIds.includes(botId))) return []
-  const lines = contextFor(state, threadId, botId)
+  const { memories: lines, canRead } = botContext(state, threadId, botId)
   for (const message of state.messages) {
-    if (message.threadId === threadId) lines.push(message.text)
+    if (canRead(message)) lines.push(message.text)
   }
   const needle = query.trim().toLowerCase()
   return lines.filter(line => line.toLowerCase().includes(needle))

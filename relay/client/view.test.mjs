@@ -74,6 +74,121 @@ const server = {
   grants: [{ botId: 'writer', tool: 'post_note', mode: 'ask' }],
 }
 const mcp = { fixtures: true, connections: [server], requests: [], servers: [] }
+const chat = (changes, thread = 'scout') => view({ state: { ...state, ...changes }, page: 'chat', thread })
+const prompt = state.messages[0]
+const later = { ...prompt, id: 'later', text: 'Second prompt' }
+const run = { id: 'job', botId: 'scout', threadId: 'scout', messageId: prompt.id, status: 'running', text: 'Partial' }
+
+test('only assistant chat projects fenced blocks; copy and inbox retain the original', () => {
+  const text = '📍 **Here**\r\n\r\n  ````md extra\r\n  ```js\n   <img>\n  ```\n~~~~\n````x\n\n`````\t\n~~~\n🙂\n~~~\rDone\n'
+  const { rows, inbox } = chat({ messages: [{ ...prompt, text }, { ...state.messages[1], text }] })
+  assert.equal(rows[0].blocks, undefined)
+  assert.equal(inbox[0].blocks, undefined)
+  assert.equal(inbox[0].detail, text)
+  assert.equal(rows[1].detail, text)
+  assert.deepEqual(rows[1].blocks, [
+    { language: null, text: '📍 **Here**\n' },
+    { language: 'md', text: '```js\n <img>\n```\n~~~~\n````x\n' },
+    { language: '', text: '🙂' },
+    { language: null, text: 'Done\n' },
+  ])
+})
+
+test('streaming keeps literal fences and blank lines until the matching closer', () => {
+  const partial = text => chat({ messages: [prompt], runs: [{ ...run, text }] }).rows[1]
+  const literal = 'inline ```js\n    ```\n```bad`info\n~~'
+  assert.equal(partial(literal).blocks, undefined)
+  const text = literal + '\n~~~ swift\tmeta\n\n📍\n    ~~~\n\n'
+  assert.equal(partial(text).detail, text)
+  assert.deepEqual(partial(text).blocks, [
+    { language: null, text: literal },
+    { language: 'swift', text: '\n📍\n    ~~~\n\n' },
+  ])
+  assert.deepEqual(partial('```\n```').blocks, [{ language: '', text: '' }])
+})
+
+test('inbox follows activity while each transcript only contains its own turns', () => {
+  const threads = ['unused', 'scout', 'writer', 'new'].map(id => ({ id, name: id, botIds: [id] }))
+  const other = { ...prompt, id: 'other', threadId: 'writer', text: 'Draft' }
+  const { inbox, rows } = chat({ threads, messages: [prompt, other, later, { ...other, id: 'last', text: 'Final' }], runs: [run] })
+  assert.deepEqual(inbox.map(r => r.key), ['writer', 'scout', 'unused', 'new'])
+  assert.equal(inbox[0].detail, 'Final')
+  assert.deepEqual(rows.filter(r => r.key && r.kind !== 'compose').map(r => r.key), ['1', 'job', 'later'])
+})
+
+test('late replies and their cards follow their prompt once, preserving legacy history', () => {
+  const messages = [
+    prompt, later, { ...later, author: 'scout', id: 'fast', replyTo: later.id },
+    { ...state.messages[1], replyTo: prompt.id },
+    { ...later, author: 'scout', id: 'legacy' },
+    { ...later, author: 'scout', id: 'orphan', replyTo: 'missing' },
+  ]
+  const runs = [{ ...run, status: 'completed' }, { ...run, id: 'old', messageId: undefined }]
+  const { rows } = chat({ messages, runs })
+  assert.deepEqual(rows.slice(0, 8).map(r => r.key || r.kind), [
+    '1', '2', 'card', 'later', 'fast', 'legacy', 'orphan', 'old',
+  ])
+  assert.equal(rows.filter(r => r.kind === 'card').length, 1)
+  assert.ok(!rows.some(r => r.key === 'job'))
+})
+
+test('run keys and controls stay at the prompt through progress, failure and cancellation', () => {
+  for (const status of ['queued', 'running', 'waiting', 'failed', 'cancelled']) {
+    const { rows } = chat({ messages: [prompt, later], runs: [{ ...run, status }] })
+    assert.equal(rows[1].key, run.id)
+    assert.equal(rows[1].title, `Scout · ${status}`)
+    const actions = rows.slice(2, rows.findIndex(r => r.key === later.id))
+    if (status === 'failed' || status === 'cancelled') {
+      assert.deepEqual(actions.map(r => r.action), [{ type: 'run.retry', runId: run.id }])
+    } else if (status === 'waiting') {
+      assert.deepEqual(actions, [])
+    } else {
+      assert.deepEqual(actions[0].action, { type: 'run.cancel', runId: run.id })
+      assert.match(actions[1].title, /only this prompt to Writer/)
+    }
+  }
+  const { rows } = chat({ runs: [{ ...run, status: 'failed', code: 'connect' }] })
+  assert.equal(rows[2].kind, 'connectChatGPT')
+})
+
+test('even one-member groups only hand off to other members', () => {
+  for (const botIds of [['scout'], ['scout', 'writer']]) {
+    const { rows } = chat({
+      threads: [{ id: 'group', name: 'Group', botIds }],
+      bots: [...state.bots, { id: 'outside', name: 'Outsider' }],
+      messages: [{ ...prompt, threadId: 'group' }], runs: [{ ...run, threadId: 'group' }],
+    }, 'group')
+    assert.deepEqual(rows.filter(r => r.action.type === 'run.reassign').map(r => r.action.botId), botIds.slice(1))
+  }
+})
+
+test('waiting shows only the linked pending request, exact arguments and both decisions inline', () => {
+  const args = { nested: ['🌲', { more: 'x'.repeat(2048) }] }
+  const call = { id: 'right', botId: 'scout', connectionId: 'a', tool: 'post_note', status: 'pending', args }
+  const requests = [{ ...call, id: 'wrong', args: { text: 'private' } }, call]
+  const data = { mcp: { ...mcp, requests }, messages: [prompt, later], runs: [{ ...run, status: 'waiting', requestId: call.id }] }
+  const { rows } = chat(data)
+  assert.equal(rows[2].summary, 'Scout → Demo tools')
+  assert.equal(rows[3].detail, JSON.stringify(args))
+  assert.deepEqual(rows.filter(r => r.kind === 'mcp').map(r => r.action), [
+    { type: 'decide', requestId: 'right', approve: true },
+    { type: 'decide', requestId: 'right', approve: false },
+  ])
+  assert.ok(!rows.some(r => r.key === 'wrong'))
+  call.status = 'invalidated'
+  assert.ok(!chat(data).rows.some(r => r.kind === 'mcp'))
+})
+
+test('bot settings are editable from screen data; attachments show only filenames', () => {
+  const bot = { ...state.bots[0], instructions: 'Use maps', model: 'gpt-5' }
+  const attachment = { name: 'map.png', type: 'image/png', data: 'aGVsbG8=' }
+  const screen = chat({ bots: [bot], messages: [{ ...prompt, attachment }] })
+  assert.deepEqual(screen.bots, [bot])
+  assert.equal(screen.rows[0].detail, '📍\nmap.png')
+  assert.equal(screen.inbox[0].detail, screen.rows[0].detail)
+  assert.ok(!JSON.stringify(screen).includes(attachment.data))
+})
+
 test('access stays scoped to the exact tool and bot, with auto only on reads', () => {
   const inspect = (tool) =>
     view({ state: { ...state, mcp }, page: 'inspect', connection: 'a', tool, thread: 'scout' }).rows
@@ -111,7 +226,10 @@ test('approvals display nested arguments and only bind pending request IDs', () 
     thread: 'scout',
   })
   assert.equal(screen.pending, 1)
-  assert.ok(screen.rows.some((r) => r.kind === 'code' && r.detail === JSON.stringify(args)))
+  const pending = screen.rows.filter((r) => r.key === call.id)
+  assert.equal(pending.find((r) => r.kind === 'info').summary, 'Writer → Demo tools')
+  assert.ok(pending.some((r) => r.kind === 'code' && r.detail === JSON.stringify(args)))
+  assert.equal(pending.filter((r) => r.action.type === 'decide').length, 2)
   assert.deepEqual(
     screen.rows.filter((r) => r.action.type === 'decide').map((r) => r.action),
     [
