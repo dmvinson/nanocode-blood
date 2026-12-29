@@ -4,6 +4,8 @@ on:
     paths: ['relay/**', '.github/workflows/relay.yml']
   pull_request:
     paths: ['relay/**', '.github/workflows/relay.yml']
+  schedule:
+    - cron: '23 6 * * *'
 permissions:
   contents: read
 jobs:
@@ -30,3 +32,6 @@ jobs:
           echo "$dest" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run check
+      - name: Explore a fresh range of 10000 schedules
+        if: github.event_name == 'schedule'
+        run: npm run campaign -- --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000)) --seeds 10000

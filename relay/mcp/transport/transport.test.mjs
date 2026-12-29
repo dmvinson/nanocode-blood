@@ -9,6 +9,8 @@ const bundle = await build({
   bundle: true, write: false, format: 'esm',
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { httpTransport } from './index.ts'
+    import { installStreamSplits } from '../../provider/upstream.mjs'
+    installStreamSplits(0)
     export default { async fetch(request) {
       const [method, ...args] = await request.json()
       if (method === 'call') args.push(() => {})
@@ -58,10 +60,7 @@ test('negotiates a scoped session, paginates JSON and SSE, preserves schemas, th
     assert.equal(params.cursor, 'opaque+/=')
     const result = { tools: [{ name: 'find', description: 'Find', inputSchema: schema, annotations: { readOnlyHint: true } }] }
     const bytes = Buffer.from(`:hello\r\n\r\ndata: ${JSON.stringify(rpc(99, {}))}\n\ndata: {"jsonrpc":"2.0",\r\ndata: "id":${id},"result":${JSON.stringify(result)}}\r\n\r\n`)
-    const cut = bytes.indexOf('🌲') + 1
-    return new Response(new ReadableStream({ start(c) {
-      c.enqueue(bytes.subarray(0, cut)); c.enqueue(bytes.subarray(cut)); c.close()
-    } }), { headers: { 'content-type': 'text/event-stream; charset=utf-8' } })
+    return new Response(bytes, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'x-sim-split': '1' } })
   })
   assert.deepEqual((await run('list', bearer)).result, [
     { name: 'write', description: '', inputSchema: { type: 'object' }, readOnly: false },

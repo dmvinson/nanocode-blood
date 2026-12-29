@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
-import { load } from '../client/web/view.mjs'
+import { load, syncDecision } from '../client/web/view.mjs'
 import { Workspace, Run, context } from './simulation.mjs'
 
 const { contextFor, searchFor, summaryFor } = await import('../plugins/index.ts')
@@ -205,7 +205,8 @@ test('seeded transcript simulation', async t => {
       // Simulate a restarted client that missed every POST reply. Only commands
       // actually submitted to the workspace can disappear from its outbox.
       const outbox = [...submitted, { type: 'message.send', threadId: 'scout', clientId: 'lost' }]
-      const { rows, confirmed } = view({ state, page: 'chat', thread: 'scout', outbox })
+      const { rows } = view({ state, page: 'chat', thread: 'scout' })
+      const { confirmed } = syncDecision({ status: 200, state, outbox })
       assert.deepEqual(confirmed, submitted.map(command => command.clientId))
       const keys = []
       assert.equal(state.runs.length, turns.length)

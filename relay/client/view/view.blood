@@ -48,6 +48,7 @@ priv struct Mcp {
 }
 @derive(std.Json)
 priv struct State {
+    revision: i64 = -1,
     bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
     pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
     note: str, memories: Vec<Memory>, approvals: Vec<Approval>, mcp: Mcp = Mcp {},
@@ -64,7 +65,6 @@ priv struct Pending {
 @derive(std.Json)
 priv struct Request {
     state: State, page: str, thread: str, connection: str = "", tool: str = "",
-    outbox: Vec<Pending> = Vec.new<Pending>(),
 }
 
 // A run retains only its most recent retry receipt. Status changes, including
@@ -84,6 +84,54 @@ priv fn confirmed(s: State, item: Pending) -> bool {
     }
     false
 }
+
+priv fn receipts(s: State, outbox: Vec<Pending>) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for i in 0..outbox.len() {
+        if confirmed(s, outbox[i]) { ids.push(outbox[i].clientId.clone()) }
+    }
+    move ids
+}
+
+@derive(std.Json)
+priv struct SyncInput {
+    current: i64 = -1, target: i64 = -1, event: i64 = -1,
+    status: i32 = 0, command: bool = false, chat: bool = false, pending: bool = true,
+    connected: bool = false, signedOut: bool = false, pollOK: bool = false,
+    state: Option<State>, outbox: Vec<Pending> = Vec.new<Pending>(),
+}
+@derive(std.Json)
+priv struct Decision {
+    apply: bool = false, confirmed: Vec<str> = Vec.new<str>(), accepted: bool = false,
+    signOut: bool, target: i64, refresh: bool = false, pollMs: i32 = 0, reconnectMs: i32 = 0,
+}
+
+priv fn decide(req: SyncInput) -> Decision {
+    let denied = req.signedOut || req.status == 401 || (req.status == 403 && !req.command && !req.chat)
+    let result = Decision { signOut: denied, target: req.target }
+    if denied { return move result }
+    if req.event > req.target && req.event <= 9007199254740991 { result.target = req.event }
+    let current = req.current
+    // An observed receipt survives a lost reply. A successful replay POST is
+    // also authoritative when a subsequent retry has already replaced its ID.
+    result.accepted = if req.chat { !req.pending } else { req.status == 204 }
+    if req.status == 200 && req.state is .Some(s) {
+        if s.revision >= 0 && s.revision <= 9007199254740991 {
+            result.confirmed = receipts(s, req.outbox)
+            result.accepted = true
+            result.apply = s.revision > current
+            if result.apply { current = s.revision }
+        }
+    }
+    result.refresh = current < 0 || result.target > current
+    // Hosts can reschedule after rendering, with any hints received during I/O.
+    result.pollMs = if !req.pollOK && !result.accepted { 1200 } else if result.refresh { 100 } else if req.connected { 15000 } else { 1200 }
+    result.reconnectMs = if req.connected { 0 } else { 3000 }
+    move result
+}
+
+@export("relay_sync")
+pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, decide) }
 
 // Commands carry only fixed arguments. Editors bind the named field at submit time.
 @derive(std.Json)
@@ -119,7 +167,6 @@ priv struct Row {
 priv struct Screen {
     title: str, inbox: Vec<Row>, rows: Vec<Row>, bots: Vec<Bot>, pending: u64,
     idle: bool = true,
-    confirmed: Vec<str> = Vec.new<str>(),
 }
 
 // A launcher can reorder and rename installed tiles, never supply actions.
@@ -303,10 +350,6 @@ priv fn render(req: Request) -> Screen {
     for i in 0..s.runs.len() {
         let status = s.runs[i].status
         if status != "completed" && status != "failed" && status != "cancelled" { v.idle = false }
-    }
-    for i in 0..req.outbox.len() {
-        let item = req.outbox[i]
-        if confirmed(s, item) { v.confirmed.push(item.clientId.clone()) }
     }
     let count = 0u64
     for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }

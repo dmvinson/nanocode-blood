@@ -38,6 +38,14 @@ For a local Worker outside the demo, the native host defaults to `http://localho
 
 Hosts watch `/api/events` for revisions and poll when disconnected. The demo uses polling only. The signed iPhone app saves chat drafts and unconfirmed sends in a protected file excluded from backups. Web saves them in tab-scoped session storage when available. Retry uses the original client ID; reopening a chat never automatically resubmits an uncertain action. Save a note before proposing it.
 
+## Replay sync decisions
+
+After `await load(bytes)`, the named `syncDecision` export in `web/view.mjs` calls the same `relay_sync` as Swift. Supply `current` (the displayed revision), `target` (the highest socket hint so far), `connected` and `signedOut`. Start revisions at −1. Pass `event` for a socket revision, or `status` (0 for a lost response), `command`, `chat`, `pending` (whether that client ID is still queued), `state` (the incoming owner snapshot) and `outbox` (pending command identities) for a response. No message bodies or attachments are needed in the outbox.
+
+Only advance the displayed revision on `apply` and successful rendering. Consume `confirmed` client IDs even on older snapshots. `accepted` also covers direct POST acknowledgments: a newer retry can replace the previous receipt. Keep `target` across reconnects. After a GET, pass `pollOK` with the latest displayed revision and target to schedule `pollMs`. On socket close use `reconnectMs`. Stop both on `signOut`.
+
+Replay with a pending retry for run `r` and client `old` alongside an unrelated draft. Start at revision 5, deliver socket hints 9 then 6 during a GET, and return revision 6 without the receipt. Expect a catch-up GET after 100 ms. Return revision 4 containing `r.retryClientId = "old"`: the retry clears, the draft stays, and the next GET still uses `since=6`. Return revision 10 with `note: null`: decoding fails and the next GET must still use `since=6`. A valid 9 ends catch-up. A 401 followed by a delayed 200 must leave the session signed out.
+
 ## Local checks
 
 1. Use the Scout starter. Type a draft without sending, switch to Apps, find Pack list and check Tent. Return to Messages and check the draft and count on both clients.

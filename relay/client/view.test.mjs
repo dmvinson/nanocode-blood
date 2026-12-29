@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { load } from './web/view.mjs'
+import { load, syncDecision } from './web/view.mjs'
 
 const view = await load(await readFile('dist/view.wasm'))
 const state = {
@@ -88,7 +88,7 @@ test('delivery replay: lost replies, restart and reordered snapshot receipts', (
   const delayed = { ...state, messages: [message], runs: [receipt] }
   let outbox = [send, retry]
   function refresh(snapshot, expected) {
-    const { confirmed } = view({ state: snapshot, page: 'inbox', thread: 'writer', outbox })
+    const { confirmed } = syncDecision({ status: 200, state: snapshot, outbox })
     assert.deepEqual(confirmed, expected)
     outbox = outbox.filter(item => !confirmed.includes(item.clientId))
   }

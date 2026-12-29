@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { build } from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare, Response } from 'miniflare'
+import { endpoints, frames, models } from './upstream.mjs'
 
 const seed = Number(process.argv[2] ?? 42)
 assert.equal(seed, seed >>> 0)
@@ -11,12 +12,12 @@ const { instance: { exports: plan } } = await WebAssembly.instantiate(wasm, {})
 const count = plan.scenario_count()
 assert.equal(count, 60)
 for (let s = 0; s < 240; s++) assert.equal(plan.scenario_check(s), 1)
-const models = ['zen:glm-5.3', 'anthropic:claude-sonnet-5-5', 'gpt-6.3-astra']
-const endpoints = ['https://opencode.ai/inference/openai/v1/chat/completions', 'https://api.anthropic.com/v1/messages', 'https://api.openai.com/v1/responses']
 const bundle = await build({
   bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { providerFor, credentialRequest, RelayCredentials as Credentials } from './index.ts'
+    import { installStreamSplits } from './upstream.mjs'
+    installStreamSplits(${seed})
     export class RelayCredentials extends Credentials { async accessToken() { return 'fake-chatgpt' } }
     export default { async fetch(request, env) {
       if (new URL(request.url).pathname.startsWith('/api/')) return credentialRequest(request, env)
@@ -33,25 +34,6 @@ const bundle = await build({
     } }
   ` },
 })
-
-function frames(provider, id, name, args) {
-  const text = 'Done 🌲'
-  if (provider === 0) {
-    const choice = (delta, finish_reason) => ({ choices: [{ delta, finish_reason }] })
-    return name ? [choice({ tool_calls: [{ index: 0, id, function: { name, arguments: args.slice(0, 4) } }] }),
-      choice({ tool_calls: [{ index: 0, function: { arguments: args.slice(4) } }] }), choice({}, 'tool_calls')]
-      : [choice({ content: text }), choice({}, 'stop')]
-  }
-  if (provider === 1) return [
-    { type: 'message_start' },
-    { type: 'content_block_start', index: 0, content_block: name ? { type: 'tool_use', id, name, input: {} } : { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: name ? { type: 'input_json_delta', partial_json: args } : { type: 'text_delta', text } },
-    { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: name ? 'tool_use' : 'end_turn' } },
-    { type: 'message_stop' },
-  ]
-  return [name ? { type: 'response.function_call_arguments.delta', delta: args } : { type: 'response.output_text.delta', delta: text },
-    { type: 'response.completed', response: { output: name ? [{ type: 'function_call', namespace: 'relay', call_id: id, name, arguments: args }] : [] } }]
-}
 
 let provider, fault, split, calls, failure, reads
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -78,17 +60,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       if (fault === 1 || fault === 2) return new Response('private-upstream', { status: fault === 1 ? 401 : 429 })
       const search = n < reads || fault === 4
       const events = frames(provider, `id-${n}`, search ? 'history_search' : n === reads ? 'mcp_1' : null,
-        JSON.stringify(search ? { query: `🌲${fault === 4 ? 0 : n}` } : { q: '🌲' }))
+        JSON.stringify(search ? { query: `🌲${fault === 4 ? 0 : n}` } : { q: '🌲' }), 'Done 🌲')
       if (fault === 3) events.pop()
-      const bytes = Buffer.from(events.map(e => `data: ${JSON.stringify(e)}\r\n\r\n`).join(''))
-      return new Response(new ReadableStream({ start(controller) {
-        for (let i = 0; i < bytes.length;) {
-          const size = [bytes.length, 1, 1 + ((seed + i) % 17), bytes[i] === 13 ? 1 : Math.max(1, bytes.indexOf(13, i) - i)][split]
-          controller.enqueue(bytes.subarray(i, i + size))
-          i += size
-        }
-        controller.close()
-      } }), { headers: { 'content-type': 'text/event-stream' } })
+      return new Response(events.map(e => `data: ${JSON.stringify(e)}\r\n\r\n`).join(''),
+        { headers: { 'content-type': 'text/event-stream', 'x-sim-split': String(split) } })
     } catch (error) { failure = error; return new Response(null, { status: 500 }) }
   },
 }))

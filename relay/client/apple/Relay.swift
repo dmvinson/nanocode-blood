@@ -62,6 +62,10 @@ struct Screen: Decodable {
   let inbox, rows: [Row]
   let bots: [Bot]
   let pending: Int
+}
+private struct SyncDecision: Decodable {
+  let apply, accepted, signOut, refresh: Bool
+  let target, pollMs, reconnectMs: Int
   let confirmed: [String]
 }
 
@@ -310,21 +314,34 @@ private struct Diagnostic: Decodable {
     defer { record(.blood, start, rendered, run: run) }
     let data = try JSONSerialization.data(withJSONObject: [
       "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
-      "outbox": outbox.map { item in
-        ["type": item.action["type"] ?? "", "clientId": item.id,
-         "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? ""]
-      },
     ])
     #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
       let relay_view = preview?.view ?? relay_view
     #endif
-    let next: Screen = try project(data, using: relay_view)
-    screen = next
-    if !next.confirmed.isEmpty {
-      outbox.removeAll { next.confirmed.contains($0.id) }
-      saveDrafts()
-    }
+    screen = try project(data, using: relay_view)
     rendered = true
+  }
+
+  private var signedOut = false
+  private var target = -1
+  private var connected = false
+  private var pollDelay: Task<Void, Never>?
+
+  private func decide(status: Int = 0, command: Bool = false, client: String? = nil,
+                      next: [String: Any]? = nil, event: Int = -1, pollOK: Bool = false) throws -> SyncDecision {
+    var input: [String: Any] = [
+      "current": state["revision"] as? Int ?? -1, "target": target, "event": event,
+      "status": status, "command": command, "chat": client != nil, "pollOK": pollOK,
+      "pending": outbox.contains { $0.id == client }, "connected": connected, "signedOut": signedOut,
+    ]
+    if let next {
+      input["state"] = next
+      input["outbox"] = outbox.map { item in
+        ["type": item.action["type"] ?? "", "clientId": item.id,
+         "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? ""]
+      }
+    }
+    return try project(JSONSerialization.data(withJSONObject: input), using: relay_sync)
   }
 
   private func runID(for command: [String: Any]?, in snapshot: [String: Any]) -> UUID? {
@@ -359,9 +376,11 @@ private struct Diagnostic: Decodable {
   }
 
   @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false) async -> Bool {
+    guard !signedOut else { return false }
     // A long tool request must not block streaming revisions or a different thread's send.
     let type = command?["type"] as? String
     let chat = command?["clientId"] != nil && (type == "message.send" || type == "run.retry")
+    let client = chat ? command?["clientId"] as? String : nil
     let exclusive = command != nil && !chat
     if exclusive && busy { return false }
     if exclusive { busy = true }
@@ -379,17 +398,14 @@ private struct Diagnostic: Decodable {
     do {
       let path = mcp ? "/api/mcp" : command == nil ? "/api/state" + since : "/api/command"
       let (data, code) = try await request(path, command: command)
+      guard !signedOut else { return false }
+      let plan = try decide(status: code ?? 0, command: command != nil, client: client)
+      if plan.signOut { throw URLError(.userAuthenticationRequired) }
       if code == 204 {
-        if chat { throw URLError(.badServerResponse) }
+        if !plan.accepted { throw URLError(.badServerResponse) }
         success = command == nil ? nil : true
         recover()
         return true
-      }
-      if code == 401 || (command == nil && code == 403) {
-        state = [:]
-        screen = nil
-        notice = ""
-        throw URLError(.userAuthenticationRequired)
       }
       if mcp, let code, (200...299).contains(code) {
         notice = ""
@@ -399,20 +415,26 @@ private struct Diagnostic: Decodable {
         success = true
         return true
       }
-      guard let next = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let revision = next["revision"] as? Int, code == 200
+      guard code == 200, let next = try JSONSerialization.jsonObject(with: data) as? [String: Any]
       else {
+        if plan.accepted { success = true; return true }
         fail(
           (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
             ?? "Unable to sync", poll: command == nil)
         return false
       }
+      let decision = try decide(status: 200, command: command != nil, client: client, next: next)
+      guard decision.accepted else { throw URLError(.badServerResponse) }
       if chat { run = runID(for: command, in: next) }
-      if revision > (state["revision"] as? Int ?? -1) {
+      if decision.apply {
         if command == nil { run = changedRun(in: next) }
         let previous = state
         state = next
         do { try render(run: run) } catch { state = previous; throw error }
+      }
+      if !decision.confirmed.isEmpty {
+        outbox.removeAll { decision.confirmed.contains($0.id) }
+        saveDrafts()
       }
       if command != nil || since.isEmpty { notice = "" }
       recover()
@@ -420,9 +442,17 @@ private struct Diagnostic: Decodable {
       return true
     } catch {
       if command == nil && Task.isCancelled { return false }
-      if (error as? URLError)?.code == .userAuthenticationRequired { record(.auth, start, false, run: run) }
+      if signedOut { return false }
+      if (error as? URLError)?.code == .userAuthenticationRequired {
+        signedOut = true
+        pollDelay?.cancel()
+        state = [:]
+        screen = nil
+        notice = ""
+        record(.auth, start, false, run: run)
+      }
       // A revision can confirm delivery before the corresponding POST times out.
-      if chat, let id = command?["clientId"] as? String, !outbox.contains(where: { $0.id == id }) {
+      if chat, (try? decide(command: true, client: client))?.accepted == true {
         success = true
         return true
       }
@@ -432,12 +462,14 @@ private struct Diagnostic: Decodable {
   }
 
   // Keep a low-frequency safety poll even if a suspended socket never reports a close.
-  private var lastEvent = Date.distantPast
   func poll() async {
-    while !Task.isCancelled {
-      await sync()
-      repeat { try? await Task.sleep(for: .seconds(1.2)) }
-      while !Task.isCancelled && !pollFailed && lastEvent.timeIntervalSinceNow > -12
+    while !Task.isCancelled && !signedOut {
+      let ok = await sync()
+      guard let plan = try? decide(pollOK: ok), !plan.signOut else { return }
+      let delay = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(plan.pollMs)) }
+      pollDelay = delay
+      await withTaskCancellationHandler { await delay.value } onCancel: { delay.cancel() }
+      pollDelay = nil
     }
   }
 
@@ -447,7 +479,7 @@ private struct Diagnostic: Decodable {
       parts.scheme == "https" || ["localhost", "127.0.0.1"].contains(parts.host) else { return }
     parts.scheme = parts.scheme == "https" ? "wss" : "ws"
     guard let url = parts.url else { return }
-    while !Task.isCancelled {
+    while !Task.isCancelled && !signedOut {
       #if RELAY_ACCESS
         guard let socket = access.socket(for: url) else { return }
       #else
@@ -466,15 +498,18 @@ private struct Diagnostic: Decodable {
           case .data(let bytes): data = bytes
           @unknown default: continue
           }
-          if let event = try? JSONDecoder().decode(Event.self, from: data) {
-            lastEvent = Date()
-            if event.revision > (state["revision"] as? Int ?? -1) { await sync() }
-          }
+          guard let event = try? JSONDecoder().decode(Event.self, from: data),
+            let plan = try? decide(event: event.revision), !plan.signOut else { break }
+          connected = true
+          target = plan.target
+          if plan.refresh { pollDelay?.cancel() }
         }
       } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
       socket.cancel(with: .goingAway, reason: nil)
-      lastEvent = .distantPast
-      try? await Task.sleep(for: .seconds(3))
+      connected = false
+      pollDelay?.cancel()
+      guard let plan = try? decide(), !plan.signOut else { return }
+      try? await Task.sleep(for: .milliseconds(plan.reconnectMs))
     }
   }
 }

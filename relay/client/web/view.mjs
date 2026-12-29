@@ -1,4 +1,5 @@
 export let diagnosticHint
+export let syncDecision
 
 export async function load(bytes) {
   const {
@@ -29,5 +30,6 @@ export async function load(bytes) {
     }
   }
   diagnosticHint = (stage, outcome) => call(w.relay_diagnostic_hint, { stage, outcome, apple: false })
+  syncDecision = request => call(w.relay_sync, request)
   return (request) => call(w.relay_view, request)
 }

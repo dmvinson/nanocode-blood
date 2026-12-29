@@ -1,4 +1,4 @@
-import { load } from './view.mjs'
+import { load, syncDecision } from './view.mjs'
 import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
 
@@ -31,12 +31,8 @@ function saveChat() {
     else sessionStorage.removeItem(storageKey)
     return true
   } catch {
-    // Storage may be disabled or full. Don't resurrect an older snapshot on reload.
-    try {
-      sessionStorage.removeItem(storageKey)
-    } catch {
-      // Continue with the in-memory drafts.
-    }
+    // setItem is atomic. Keep the last durable snapshot and the newer text in memory.
+    return false
   }
 }
 
@@ -53,7 +49,8 @@ try {
       const draftKey =
         composed && action.type === 'message.send' ? `compose:${action.threadId}` : undefined
       const command = { ...action, clientId }
-      if (drafts.get(draftKey)?.clientId === clientId) drafts.set(draftKey, command)
+      if (draftKey && (!drafts.has(draftKey) || drafts.get(draftKey).clientId === clientId))
+        drafts.set(draftKey, command)
       outbox.set(JSON.stringify(action), { action, command, draftKey, error: uncertain })
     }
   }
@@ -496,8 +493,6 @@ function render(trace) {
   try {
     screen = view({
       state,
-      outbox: Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
-        ({ type, clientId, threadId, runId })),
       page,
       thread,
       connection: decodeURIComponent(id ?? ''),
@@ -506,8 +501,6 @@ function render(trace) {
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
-  for (const [key, entry] of outbox)
-    if (screen.confirmed.includes(entry.command.clientId)) finishSend(key, entry)
   const scroll = $('#scroll')
   const changed = lastRoute !== location.hash
   const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
@@ -628,8 +621,21 @@ async function send(action, draftKey, input) {
   renderOutbox()
 }
 
+function decide(input) {
+  return syncDecision({ current: state?.revision, target: revision, signedOut,
+    connected: socket?.readyState === 1, ...input })
+}
+
 async function request(command, mcp = false, trace = {}) {
-  if (command && saving()) return false
+  if (signedOut || (command && saving())) return false
+  const action = command && chatAction(command)
+  const responsePlan = (status, next) => decide({
+    status, command: !!command, chat: !!action,
+    pending: !!action && outbox.get(JSON.stringify(action))?.command === command,
+    state: next,
+    outbox: next && Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
+      ({ type, clientId, threadId, runId })),
+  })
   if (command) busy = true
   const start = performance.now()
   let synced = false, unchanged = false
@@ -651,14 +657,16 @@ async function request(command, mcp = false, trace = {}) {
         }),
       },
     )
-    if (response.status === 401 || (!command && response.status === 403)) {
+    if (signedOut) return false
+    const plan = responsePlan(response.status)
+    if (plan.signOut) {
       signedOut = true
       clearDiagnostics()
       socket?.close()
       state = null
       drafts.clear()
       outbox.clear()
-      saveChat()
+      // Expiry is not a discard. The same tab can recover after owner sign-in.
       $('main').hidden = true
       for (const id of ['inbox', 'rows', 'composer', 'tools', 'outbox', 'profiles'])
         $('#' + id).replaceChildren()
@@ -668,7 +676,7 @@ async function request(command, mcp = false, trace = {}) {
     }
     if (!command && response.ok) $('#syncError').textContent = ''
     if (response.status === 204) {
-      if (command && chatAction(command)) throw Error(uncertain)
+      if (!plan.accepted) throw Error(uncertain)
       unchanged = true
       return true
     }
@@ -693,9 +701,9 @@ async function request(command, mcp = false, trace = {}) {
       await request()
       return true
     }
-    if (command && chatAction(command) && (response.status !== 200 || !Number.isSafeInteger(next.revision)))
-      throw Error(uncertain)
-    if (!state || next.revision > state.revision) {
+    const decision = responsePlan(response.status, next)
+    if (!decision.accepted) throw Error(uncertain)
+    if (decision.apply) {
       if (!command && state) {
         const previous = new Map(state.runs.map((r) => [r.id, r]))
         const changed = next.runs.filter((r) => {
@@ -704,19 +712,34 @@ async function request(command, mcp = false, trace = {}) {
         })
         if (changed.length === 1) trace.run = uuid(changed[0].id)
       }
+      const previous = state
       state = next
-      synced = true
-      render(trace)
+      try { render(trace) } catch (error) { state = previous; throw error }
+      // Only the first full snapshot can retire restored retries. A stale GET
+      // must never discard a retry queued against a more recent revision.
+      if (!previous) {
+        for (const [key, { command }] of outbox) {
+          if (command.type === 'run.retry' && !state.runs.some(run => run.id === command.runId)) {
+            outbox.delete(key)
+            saveChat()
+          }
+        }
+      }
+    }
+    if (decision.confirmed.length) {
+      for (const [key, entry] of outbox)
+        if (decision.confirmed.includes(entry.command.clientId)) finishSend(key, entry)
+      renderOutbox()
     }
     synced = true
     return true
   } catch (error) {
     if (signedOut) return false
     if (!command) $('#syncError').textContent = 'Unable to refresh Relay. Retrying…'
-    else if (command.clientId && chatAction(command) && !outbox.has(JSON.stringify(chatAction(command)))) return true
+    else if (responsePlan(0).accepted) return true
     else
       $('#notice').textContent =
-        error instanceof TypeError || error instanceof SyntaxError || error.name === 'TimeoutError'
+        error instanceof TypeError || error instanceof SyntaxError || error.name === 'TimeoutError' || error.message === 'Unexpected workspace data'
           ? uncertain
           : error.message
     return false
@@ -730,16 +753,16 @@ async function request(command, mcp = false, trace = {}) {
 let socket,
   timer,
   refreshing = false,
-  revision = 0
+  revision = -1
 async function refresh() {
   if (refreshing || signedOut) return
   clearTimeout(timer)
   refreshing = true
   const ok = await request()
   refreshing = false
-  const behind = !state || revision > state.revision
-  timer = setTimeout(refresh, !ok ? 1200 : behind ? 100 : socket?.readyState === 1 ? 15000 : 1200)
-  return ok && !behind
+  const plan = decide({ pollOK: ok })
+  if (!plan.signOut) timer = setTimeout(refresh, plan.pollMs)
+  return ok && !plan.signOut && !plan.refresh
 }
 
 function subscribe() {
@@ -752,15 +775,17 @@ function subscribe() {
       try {
         const event = JSON.parse(data)
         if (!Number.isSafeInteger(event.revision)) throw Error()
-        revision = event.revision
-        if (!state || revision > state.revision) refresh()
+        const plan = decide({ event: event.revision })
+        revision = plan.target
+        if (plan.refresh) refresh()
       } catch {
         socket.close()
       }
     }
     socket.onclose = () => {
       refresh()
-      if (!signedOut) setTimeout(subscribe, 10000)
+      const plan = decide()
+      if (!plan.signOut) setTimeout(subscribe, plan.reconnectMs)
     }
   } catch {
     // Some environments only support the polling transport.
@@ -768,7 +793,7 @@ function subscribe() {
 }
 
 function canReload() {
-  if (!idle || !state || signedOut || refreshing || revision > state.revision || busy || outbox.size) return false
+  if (!idle || !state || signedOut || refreshing || decide().refresh || busy || outbox.size) return false
   if (document.hidden || $('dialog[open], input:focus, textarea:focus, select:focus, input:checked')) return false
   if ($('#search').value || $('#find').value || $('#syncError').textContent || $('#notice').textContent === uncertain) return false
   // Connection secrets and transport choices never enter the draft map.

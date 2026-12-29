@@ -48,9 +48,35 @@ Read from the bottom up. Auth measures the Worker’s successful owner check. Di
 
 `GET /api/diagnostics` requires owner access and returns only event names, outcomes, timestamps, durations and opaque run/attempt IDs. No client events are uploaded. Each client keeps up to 128 events in memory. The Workspace keeps one bounded snapshot of 128 events, at most eight unrelated to a run. Events expire from view after 24 hours; old snapshot bytes are replaced at the next checkpoint, not by a scheduled purge. Claims, publication, cancellation and attempted push delivery checkpoint the buffer. Eviction can lose later events. Diagnostics never change the conversation revision. Automatic Worker logs and tracing are disabled to keep request URLs out of telemetry.
 
+## Replay a cross-device failure
+
+From `relay/` with Node 26 and Blood 0.0.26, run `npm ci` and `npm run build` first. Rebuild after changing Blood. No workspace, device or provider account is required.
+
+```sh
+npm run campaign -- --start 0 --seeds 1000
+npm run campaign -- --replay '{"seed":5,"faults":[105]}'
+```
+
+The second command revokes and restores a tool grant during the MCP handshake. The approval must remain invalidated and no write may leave Relay. Each campaign runs every input twice, comparing client revisions, alarms, model and tool calls, diagnostics, messages and rendered rows. On failure it prints a seed and fault bytes, never the trace. Keep the code revision with that input. The reducer deletes groups and then individual faults while preserving the failure signature. A stable result is minimal under single deletions, not necessarily the shortest possible input. An explicit replay uses the supplied bytes unchanged.
+
+`runtime/schedules/transcript.blood` draws up to 16 bytes from `std.Tape`. The low four bits identify the site, the high four select a variant where applicable. Missing sites take the normal path. An empty array runs without optional faults. The seed modulo three selects ChatGPT, Zen or Claude respectively.
+
+| Sites | Faults in order |
+| --- | --- |
+| 0–3 | Lost send acknowledgment, actor restart, failed alarm registration, lost dispatch or reply |
+| 4–7 | Duplicate alarm, lost publication or reply, alarm delay/reordering, dropped progress |
+| 8–11 | Failed approval wake, reject or revoke before/during dispatch, lost write response, replay decision after restart |
+| 12–15 | Stale snapshots, provider deadline, socket reconnect, expired push token |
+
+The campaign drives the Worker router, Workspace, Run, shared Blood sync and view, provider adapters, HTTP MCP and notification code. Three simulated clients keep independent snapshots and outboxes. The host controls clocks, IDs, alarms, copying storage, sockets, deadlines and outbound responses. It drains background work at checkpoints. External HTTP peers are synthetic. ChatGPT token acquisition and Cloudflare Access use substitutes here; `npm run simulate:providers` exercises signed sessions separately in local workerd. Production ChatGPT credentials still disappear on eviction. Signature bytes are outside replay equality.
+
+The campaign samples one chat and approval journey with selected interleavings. It does not explore arbitrary instruction order, torn writes, live services, OS storage, browser layout or SwiftUI scheduling. Run the [client checks](client/README.md) and real boundary checks separately. `npm run check` includes the first 1,000 seeds. The nightly workflow adds a rotating block of 10,000.
+
 ## What the checks cover
 
 `npm run verify` checks the production Blood transition function against an independent protocol for all 140 combinations of state, event and attempt validity. Every reachable state has a path to completion. This assumes the host reports attempt validity correctly and preserves state on rejection. It does not guarantee fair scheduling or eventual delivery.
+
+The bounded gate also checks 1,280 recall observations for one fact, two possible recipients and an unknown identity, plus 120 simulated-send transitions for one proposal. It checks 3,888 Wasm receipt decisions against newer, equal and older snapshots, and 1,824 transcript transitions including legacy migration and positions 2 and 10. Storage assumes synchronous copying, complete saves, append-only messages and stable run positions. These counts cover the specified finite domains only. A missing or incomplete verdict fails the gate.
 
 The same command samples 64 Blood `std.Tape` schedules of 64 plugin commands. After each command it checks draft approvals, simulated receipts and private recall. An edit must invalidate approval even when a later edit restores the original text. From `plugins/`, use `blood test --offline --seed 7 domain/scenario_tests.blood` or replace `--seed 7` with `--replay` and the failing tape token.
 

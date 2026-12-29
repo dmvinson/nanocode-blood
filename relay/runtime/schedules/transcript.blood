@@ -7,6 +7,22 @@ priv struct Alarm { restart: bool, rank: u64, delay: u64, duplicate: bool }
 @derive(std.Json)
 priv struct Schedule { turns: Vec<Turn>, alarms: Vec<Alarm>, recovery: Vec<u64> }
 
+// Low nibble identifies a fault site; the high nibble picks its timing or
+// variant. Deleting a byte never shifts the choices at later fault sites.
+@export("world")
+pub fn world(seed: u32, mut out: [u8]) -> i32 {
+    if out.len() < 16 { return -1 }
+    let tape = std.tape.fresh(seed.to_u64())
+    let n = 0u64
+    for site in 0..16 {
+        if tape.bool() {
+            out[n] = (tape.pick(16) * 16 + site).to_u8()
+            n += 1
+        }
+    }
+    n.to_i32()
+}
+
 // Draw before execution so early quiescence never shifts the recovery schedule.
 @export("transcript")
 pub fn transcript(seed: u32, mut out: [u8]) -> i32 {

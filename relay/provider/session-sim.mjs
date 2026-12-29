@@ -24,16 +24,22 @@ const bundle = await build({
   plugins: [{ name: 'omit-kernel', setup(build) {
     build.onLoad({ filter: /runtime[/\\]tasks\.ts$/ }, () => ({ contents: 'export class Workspace {} export class Run {}' }))
   } }],
-  define: { Date: 'Clock' },
-  banner: { js: `let now; class Clock extends Date {
-    static now() { return now }
-    constructor(...args) { super(...(args.length ? args : [now])) }
-  }` },
+  // The only scheduled callback is the issuer revocation retry. Advance the
+  // worker clock instead of sleeping; leave signature and PKCE operations real.
+  define: { Date: 'Clock', setTimeout: 'schedule', 'AbortSignal.timeout': 'virtual.timeout' },
+  banner: { js: `let virtual; class Clock extends Date {
+    static now() { return virtual.now() }
+    constructor(...args) { super(...(args.length ? args : [virtual.now()])) }
+  }
+  function schedule(callback, delay) { virtual.advance(delay); queueMicrotask(callback) }` },
   stdin: { resolveDir: import.meta.dirname, contents: `
+    import { clock } from '../runtime/clock.mjs'
     import router, { RelayCredentials as Credentials } from '${local ? './local.ts' : '../runtime/index.ts'}'
+    virtual = clock(0)
+    function advanceTo(time) { virtual.advance(time - virtual.now()) }
     export class RelayCredentials extends Credentials {
       async tick(time, callers) {
-        now = time
+        advanceTo(time)
         this.remaining = callers
         return Object.fromEntries(await this.ctx.storage.list())
       }
@@ -47,7 +53,7 @@ const bundle = await build({
       const credentials = env.CREDENTIALS.getByName('chatgpt')
       if (new URL(request.url).pathname === '/clock') {
         const { time, callers } = await request.json()
-        now = time
+        advanceTo(time)
         return Response.json(await credentials.tick(time, callers))
       }
       const WORKSPACES = { getByName: () => ({
@@ -79,7 +85,7 @@ const clients = await Promise.all(['web', 'phone', 'mac'].map(sub => gate.sign({
 const stranger = await gate.sign({ email: 'other@example.test' })
 const expired = await gate.sign({ email: owner, exp: now / 1000 })
 let attempt, device, fault, blocked, ioError
-let version = 0, exchanges = 0, rotations = 0
+let version = 0, exchanges = 0, rotations = 0, revocations = 0
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 async function outboundService(req) {
   try {
@@ -93,6 +99,7 @@ async function outboundService(req) {
       return siwc.keys(String(version))
     }
     if (req.url === `${issuer}/api/accounts/oauth/revoke`) {
+      revocations++
       assert.equal(req.method, 'POST')
       assert.deepEqual(Object.fromEntries(new URLSearchParams(await req.text())), {
         client_id: 'issued', token_type_hint: 'refresh_token', token: `refresh-${version}`,
@@ -280,7 +287,9 @@ try {
     assert.equal((await request('credential', 'GET', clients[0]))[name], false)
   }
   fault = 'revoke-outage'
+  const before = revocations
   assert.deepEqual(await request('credential', 'DELETE'), { connected: false, revoked: false })
+  assert.equal(revocations, before + 2)
   await burst(null)
   console.log(`ok: ${clients.length} clients, ${exchanges} exchanges, ${rotations} refresh requests`)
 } finally {
