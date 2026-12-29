@@ -1,9 +1,10 @@
 import type { McpState, Tool } from './mcp/types'
 
 // MCP secrets and grant records live outside the app reducer and its storage.
-export type OwnerState = State & { mcp: McpState }
+export type OwnerState = State & { mcp: McpState; launcher: Launcher }
 // Only ProviderInput crosses the model boundary. IDs are opaque strings.
 export type App = 'pack' | 'trip' | 'expenses' | 'notes'
+export type Launcher = { version: 1; tiles: { target: App | 'connections' | 'memory' | 'approvals'; title: string }[] }
 export interface Plugin {
   id: string
   version: string

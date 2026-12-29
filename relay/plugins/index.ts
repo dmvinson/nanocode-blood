@@ -1,6 +1,20 @@
-import type { AppCommand, Plugin, State } from '../contract.ts'
+import type { AppCommand, Launcher, Plugin, State } from '../contract.ts'
 import { historyFor, visibleTurns } from '../runtime/history.ts'
 import module from './dist/plugins.wasm'
+
+// Presentation only. The installed Blood view owns routes, live values and actions.
+export const launcher: Launcher = { version: 1, tiles: [
+  { target: 'connections', title: 'Connections' },
+  { target: 'memory', title: 'Saved facts' },
+  { target: 'approvals', title: 'Approvals' },
+] }
+
+export const demoLauncher: Launcher = { version: 1, tiles: [
+  { target: 'trip', title: 'Trip planner' },
+  { target: 'pack', title: 'Pack list' },
+  { target: 'expenses', title: 'Expenses' },
+  { target: 'notes', title: 'Field notes' },
+] }
 
 export const plugins: Plugin[] = [
   { id: 'executor', version: '1.0.0', access: ['things.tasks.read'], commands: ['executor.read'], events: ['message.created'] },
@@ -92,24 +106,27 @@ export function summaryFor(state: State, threadId: string, botId: string): strin
 
 export function initialState(fixtures: boolean): State {
   const bots = [{ id: 'scout', name: 'Scout' }, { id: 'writer', name: 'Writer' }]
-  const camps = [
+  const state: State = {
+    revision: 0, bots, messages: [], runs: [], pack: [], approvals: [],
+    threads: bots.map(bot => ({ ...bot, botIds: [bot.id] })),
+    camps: [], campId: '', note: '', expenses: [], memories: [],
+  }
+  if (!fixtures) return state
+
+  state.threads.push({ id: 'big-sur', name: 'Big Sur', botIds: ['scout', 'writer'] })
+  state.camps = [
     { id: 'pfeiffer', name: 'Pfeiffer Big Sur', cost: 90 },
     { id: 'kirk', name: 'Kirk Creek', cost: 70 },
     { id: 'fernwood', name: 'Fernwood', cost: 150 },
   ]
-  const state: State = {
-    revision: 0, bots, messages: [], runs: [], pack: [], approvals: [],
-    threads: [...bots.map(bot => ({ ...bot, botIds: [bot.id] })),
-      { id: 'big-sur', name: 'Big Sur', botIds: ['scout', 'writer'] }],
-    camps, campId: '', note: '', expenses: [
-      { id: 'camp', label: '', cost: 0 }, { id: 'food', label: 'Groceries', cost: 60 },
-      { id: 'gas', label: 'Gas', cost: 40 },
-    ],
-    memories: fixtures ? [
-      { id: 'shortlist', botId: 'scout', text: `Big Sur shortlist: ${camps.map(c => c.name).join(', ')}.`, sharedWith: [] },
-      { id: 'budget', botId: 'scout', text: 'My private trip budget is $275.', sharedWith: [] },
-    ] : [],
-  }
+  state.expenses = [
+    { id: 'camp', label: '', cost: 0 }, { id: 'food', label: 'Groceries', cost: 60 },
+    { id: 'gas', label: 'Gas', cost: 40 },
+  ]
+  state.memories = [
+    { id: 'shortlist', botId: 'scout', text: `Big Sur shortlist: ${state.camps.map(c => c.name).join(', ')}.`, sharedWith: [] },
+    { id: 'budget', botId: 'scout', text: 'My private trip budget is $275.', sharedWith: [] },
+  ]
   applyCommand(state, { type: 'trip.select', campId: 'pfeiffer' })
   return state
 }

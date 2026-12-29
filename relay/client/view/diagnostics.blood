@@ -1,0 +1,49 @@
+namespace relay.view
+
+@derive(std.Json)
+priv struct Diagnostic { stage: str, outcome: str, apple: bool }
+
+// Each host has different recovery controls and wording in Settings.
+priv fn guidance(event: Diagnostic) -> str {
+    let stage = event.stage
+    let outcome = event.outcome
+    let apple = event.apple
+    if outcome == "connect" || (stage == "Provider account" && outcome == "failed") {
+        if apple { return "Sign in to your provider again in Settings." }
+        return "Check provider sign-in in Settings."
+    }
+    if !apple && stage == "notification" && outcome != "ok" {
+        if outcome == "skipped" { return "No push sent. Check device registration and push configuration." }
+        return "Check push credentials and device registration."
+    }
+    if outcome == "waiting" || (stage == "approval" && outcome == "pending") {
+        if apple { return "Check pending approvals in Settings." }
+        return "Check Approvals."
+    }
+    let failure = outcome == "failed" || outcome == "uncertain" || outcome == "partial"
+    if !failure && !(apple && (outcome == "rejected" || outcome == "invalidated")) { return "" }
+    if stage == "auth" {
+        if apple { return "Check your workspace sign-in." }
+        return "Check sign-in and reload Relay."
+    }
+    if stage == "sync" || stage == "socket" {
+        if apple { return "Check your connection and reopen Relay." }
+        return "Check your connection. Relay retries automatically."
+    }
+    if apple {
+        if stage == "blood" { return "Reopen the chat to redraw it." }
+        if stage == "notification" { return "Check notification permissions." }
+        if stage == "tool" || stage == "mcp" { return "Check Connections and verify the action before retrying." }
+        return "Check the chat for delivery before retrying."
+    }
+    if stage == "tool" && outcome == "uncertain" { return "Check the remote service before retrying this action." }
+    if stage == "progress" && outcome == "uncertain" { return "A streaming update was not confirmed. Check the final reply." }
+    if stage == "Blood render" || stage == "Blood load" { return "Reload Relay to restart the view." }
+    if stage == "send" || stage == "retry" { return "Check the conversation before retrying." }
+    "Check the run in Messages and review any pending approvals."
+}
+
+@export("relay_diagnostic_hint")
+pub fn relay_diagnostic_hint(input: [u8], mut out: [u8]) -> i32 {
+    project(input, mut out, guidance)
+}

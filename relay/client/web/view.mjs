@@ -1,9 +1,11 @@
+export let diagnosticHint
+
 export async function load(bytes) {
   const {
     instance: { exports: w },
   } = await WebAssembly.instantiate(bytes)
   w.__wasm_call_ctors()
-  return (request) => {
+  function call(render, request) {
     const bytes = new TextEncoder().encode(JSON.stringify(request))
     const input = w.blood_alloc(bytes.length, 16)
     new Uint8Array(w.memory.buffer, input, bytes.length).set(bytes)
@@ -13,7 +15,7 @@ export async function load(bytes) {
         const output = w.blood_alloc(capacity, 16)
         let size
         try {
-          size = w.relay_view(input, bytes.length, output, capacity)
+          size = render(input, bytes.length, output, capacity)
           if (size <= 0) throw Error('Unexpected workspace data')
           if (size <= capacity)
             return JSON.parse(new TextDecoder().decode(new Uint8Array(w.memory.buffer, output, size)))
@@ -26,4 +28,6 @@ export async function load(bytes) {
       w.blood_free(input, bytes.length)
     }
   }
+  diagnosticHint = (stage, outcome) => call(w.relay_diagnostic_hint, { stage, outcome, apple: false })
+  return (request) => call(w.relay_view, request)
 }

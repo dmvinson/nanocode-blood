@@ -1,4 +1,5 @@
 import { load } from './view.mjs'
+import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
 
 const $ = (selector) => document.querySelector(selector)
@@ -28,6 +29,7 @@ function saveChat() {
     if (compose.length || recipients.length || pending.length)
       sessionStorage.setItem(storageKey, JSON.stringify({ compose, recipients, pending }))
     else sessionStorage.removeItem(storageKey)
+    return true
   } catch {
     // Storage may be disabled or full. Don't resurrect an older snapshot on reload.
     try {
@@ -62,6 +64,7 @@ try {
 
 let view,
   state,
+  idle = false,
   page,
   thread = 'scout',
   busy = false,
@@ -388,7 +391,7 @@ function widget(r, bots) {
   }
   if (kind === 'thread' || kind === 'message') node.append(avatar(title))
   if (kind === 'tile')
-    node.append(el('span', 'glyph', { trip: '◬', pack: '☑', expenses: '▤', notes: '▥' }[target]))
+    node.append(el('span', 'glyph', { connections: '⌘', memory: '▤', approvals: '☑', trip: '◬', pack: '☑', expenses: '▤', notes: '▥' }[target]))
   const text = el('div', 'copy')
   if (kind !== 'mine') text.append(el('b', '', title))
   if (kind === 'message' && r.blocks) {
@@ -450,11 +453,8 @@ function sync(parent, rows, bots) {
 
 function filter() {
   const q = $('#find').value.toLowerCase()
-  for (const tile of document.querySelectorAll('.tile,.hero,.manage'))
-    tile.hidden =
-      page === 'apps' &&
-      !!q &&
-      (tile.classList.contains('hero') || !tile.textContent.toLowerCase().includes(q))
+  for (const tile of document.querySelectorAll('.tile,.manage'))
+    tile.hidden = page === 'apps' && !!q && !tile.textContent.toLowerCase().includes(q)
   const query = $('#search').value.trim().normalize()
   // Match on the text we slice: lowercasing can change its length (e.g. İ).
   const pattern = query && new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu')
@@ -489,12 +489,15 @@ function render(trace) {
   if (route === 'chat' && id) thread = decodeURIComponent(id)
   page = route || 'chat'
   const chat = page === 'chat' || page === 'inbox'
-  const library = ['apps', 'trip', 'expenses', 'pack', 'notes', 'connections', 'inspect'].includes(page)
+  const library = ['apps', 'trip', 'expenses', 'pack', 'notes', 'connections', 'inspect', 'memory', 'approvals'].includes(page)
   const start = performance.now()
   let screen
+  idle = false
   try {
     screen = view({
       state,
+      outbox: Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
+        ({ type, clientId, threadId, runId })),
       page,
       thread,
       connection: decodeURIComponent(id ?? ''),
@@ -503,6 +506,8 @@ function render(trace) {
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
+  for (const [key, entry] of outbox)
+    if (screen.confirmed.includes(entry.command.clientId)) finishSend(key, entry)
   const scroll = $('#scroll')
   const changed = lastRoute !== location.hash
   const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
@@ -546,6 +551,7 @@ function render(trace) {
   $('#rows').role = chat ? 'log' : 'region'
   renderOutbox()
   if (follow) scroll.scrollTop = scroll.scrollHeight
+  idle = screen.idle
 }
 
 function renderOutbox() {
@@ -558,12 +564,6 @@ function renderOutbox() {
     }
   sync($('#outbox'), visible)
   filter()
-}
-
-function confirmed({ command }) {
-  if (command.type === 'message.send')
-    return state.messages.some((m) => m.clientId === command.clientId)
-  return state.runs.some((r) => r.id === command.runId && r.retryClientId === command.clientId)
 }
 
 function finishSend(key, entry) {
@@ -612,7 +612,7 @@ async function send(action, draftKey, input) {
   entry.trace ??= { run: uuid(entry.command.runId) }
   const ok = await request(entry.command, false, entry.trace)
   if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
-  if (!outbox.has(key)) return
+  if (outbox.get(key) !== entry) return
   if (ok) {
     finishSend(key, entry)
   } else {
@@ -668,6 +668,7 @@ async function request(command, mcp = false, trace = {}) {
     }
     if (!command && response.ok) $('#syncError').textContent = ''
     if (response.status === 204) {
+      if (command && chatAction(command)) throw Error(uncertain)
       unchanged = true
       return true
     }
@@ -692,6 +693,8 @@ async function request(command, mcp = false, trace = {}) {
       await request()
       return true
     }
+    if (command && chatAction(command) && (response.status !== 200 || !Number.isSafeInteger(next.revision)))
+      throw Error(uncertain)
     if (!state || next.revision > state.revision) {
       if (!command && state) {
         const previous = new Map(state.runs.map((r) => [r.id, r]))
@@ -702,8 +705,6 @@ async function request(command, mcp = false, trace = {}) {
         if (changed.length === 1) trace.run = uuid(changed[0].id)
       }
       state = next
-      for (const [key, entry] of outbox)
-        if (confirmed(entry)) finishSend(key, entry)
       synced = true
       render(trace)
     }
@@ -738,6 +739,7 @@ async function refresh() {
   refreshing = false
   const behind = !state || revision > state.revision
   timer = setTimeout(refresh, !ok ? 1200 : behind ? 100 : socket?.readyState === 1 ? 15000 : 1200)
+  return ok && !behind
 }
 
 function subscribe() {
@@ -764,6 +766,52 @@ function subscribe() {
     // Some environments only support the polling transport.
   }
 }
+
+function canReload() {
+  if (!idle || !state || signedOut || refreshing || revision > state.revision || busy || outbox.size) return false
+  if (document.hidden || $('dialog[open], input:focus, textarea:focus, select:focus, input:checked')) return false
+  if ($('#search').value || $('#find').value || $('#syncError').textContent || $('#notice').textContent === uncertain) return false
+  // Connection secrets and transport choices never enter the draft map.
+  if ($('form [name="credential"]')) return false
+  for (const [key, draft] of drafts) {
+    if (key.startsWith('compose:') && !draft.text) continue
+    if (key.startsWith('recipient:')) continue
+    return false
+  }
+  return true
+}
+
+const release = $('meta[name="relay-release"]').content
+let checking = false
+async function checkRelease() {
+  if (checking || document.hidden || signedOut) return
+  checking = true
+  try {
+    const response = await fetch('/release.txt', {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000),
+    })
+    if (!response.ok) return
+    const next = await response.text()
+    if (!/^[a-f0-9]{64}$/.test(next)) return
+    // Fail closed without per-tab storage. A stale document must not retry the same navigation.
+    const key = 'relay.reload'
+    const last = JSON.parse(sessionStorage.getItem(key) || 'null')
+    if (next === release) {
+      if (last?.target === release) sessionStorage.removeItem(key)
+      return
+    }
+    if (last?.target === next || last?.from === next || !canReload()) return
+    // A missed socket event can hide an active run. Recheck local edits after the GET too.
+    if (!(await refresh()) || !canReload() || !saveChat()) return
+    sessionStorage.setItem(key, JSON.stringify({ from: release, target: next }))
+    location.reload()
+  } catch {
+    // Offline, sign-in redirect, timeout or unavailable storage. Leave this tab untouched.
+  } finally {
+    checking = false
+  }
+}
+
 $('#search').oninput = $('#find').oninput = filter
 onhashchange = () => render()
 const preferences = $('#preferences')
@@ -786,11 +834,13 @@ fetch('/api/credential', { redirect: 'error', cache: 'no-store' })
   })
 const loadStart = performance.now()
 try {
-  view = await load(await (await fetch('/view.wasm')).arrayBuffer())
+  view = await load(wasm)
   record('Blood load', loadStart, 'ok')
   subscribe()
   refresh()
   window.addEventListener('online', refresh)
+  setInterval(checkRelease, location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? 2000 : 60000)
+  document.addEventListener('visibilitychange', checkRelease)
 } catch (error) {
   record('Blood load', loadStart, 'failed')
   $('#notice').textContent = error.message

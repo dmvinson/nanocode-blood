@@ -67,7 +67,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       if (provider === 2) {
         assert.equal(body.tools[0].type, 'namespace')
         assert.equal(body.tools[0].name, 'relay')
-        assert.equal(body.tools[0].tools[1].strict, false)
+        assert.equal(body.tools[0].tools[0].strict, false)
       }
       const messages = JSON.stringify(body.messages ?? body.input)
       assert.match(messages, /Relay history: handle-7/)

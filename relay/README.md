@@ -18,6 +18,12 @@ Open the printed loopback URL. The demo uses a disposable workspace, generated l
 2. Share Scout's shortlist with Writer. The budget stays private. Change the Big Sur campsite and compare Expenses and Field Notes.
 3. Propose a simulated send, approve it and edit the note. The prior approval no longer authorizes delivery. No message leaves the demo.
 
+## Update Apps without rebuilding the phone app
+
+Change `launcher.tiles` in `plugins/index.ts` and deploy the Worker. On the first workspace read after a change, Relay advances the existing sync revision. Open clients pick it up through the same socket or poll as a message. Redeploying an identical layout does nothing. Restoring an earlier layout advances the revision again, without reverting workspace data.
+
+Version 1 accepts a new order and short titles for Connections, Saved facts and Approvals, each exactly once. The disposable fixture workspace uses a separate trip layout. The shared Blood view supplies the controls, commands and live values. An unsupported or malformed layout falls back to the built-in tiles. Older builds ignore the extra field. Adding a native component or a new destination still requires an app build.
+
 ## Connect MCP tools
 
 Open Apps → Connections and add the sample server. Set Scout's `weather` to Auto and `post_note` to Ask. Message Scout `weather Carmel` or `post note Meet at noon`. Review the exact arguments in Approvals. Results appear there after approval. The demo never contacts a real MCP server.
@@ -48,7 +54,7 @@ Read from the bottom up. Auth measures the Worker’s successful owner check. Di
 
 The same command samples 64 Blood `std.Tape` schedules of 64 plugin commands. After each command it checks draft approvals, simulated receipts and private recall. An edit must invalidate approval even when a later edit restores the original text. From `plugins/`, use `blood test --offline --seed 7 domain/scenario_tests.blood` or replace `--seed 7` with `--replay` and the failing tape token.
 
-After `npm run build`, `npm run simulate` runs 16 schedules twice through the Worker objects, Blood kernel and shared Wasm chat view. Replay one with `RELAY_SEED=7 npm run simulate`. The host controls time, IDs, alarm order, restarts and provider faults. It checks prompt/reply ordering, retries, duplicate deliveries and stale streams against synthetic owner data. These are sampled schedules. Real Cloudflare persistence, network behavior and native rendering need separate checks.
+After `npm run build`, `npm run simulate` runs 16 schedules twice through the Worker objects, Blood kernel and shared Wasm chat view. Replay one with `RELAY_SEED=7 npm run simulate`. Blood draws dispatch, alarm order, delays, duplicates and restarts from `std.Tape` before execution. The host supplies time, IDs and provider faults. The simulation checks prompt/reply ordering, receipt reconciliation after missed acknowledgments, retries and stale streams against synthetic owner data. These are sampled schedules. Real Cloudflare persistence, network behavior and native rendering need separate checks.
 
 After `npm run build`, run `node runtime/replay-diagnostics.mjs 42` with any unsigned 32-bit seed. It drives Worker routing, Workspace and Run, the fixture MCP manager and the Blood view twice with a controlled clock, IDs, storage, alarms and provider. It checks trace equality, retry and approval correlation, recovery from lost RPCs, timing, privacy and retention. The separate exhaustive check covers every reachable size, ambient count, oldest ambient index and incoming event class in the compiled Blood eviction policy. It does not prove the host, network or provider correct.
 

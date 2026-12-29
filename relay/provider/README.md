@@ -24,7 +24,7 @@ Cloudflare remains the default. Bind `CREDENTIALS` to the SQLite Durable Object 
 
 [First registration](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) requires the callback’s issued client ID. Later logins use that ID, may omit it in the callback, and must match the original signed subject. Relay does not send an ID token hint. An identity-only grant cannot run inference. [Terminal refresh errors](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery#refresh-errors) require signing in again; a transport failure or server outage leaves the session available for retry.
 
-The ChatGPT adapter accepts only direct subscription grants and sends requests to OpenAI Responses. To verify live usage after approval, request a packing list, check the streamed reply and card, and verify usage in ChatGPT settings. A mocked reply or a successful OAuth exchange alone does not prove billing.
+The ChatGPT adapter accepts only direct subscription grants and sends requests to OpenAI Responses. To verify live usage after approval, send a message, check the streamed reply, and verify usage in ChatGPT settings. A mocked reply or a successful OAuth exchange alone does not prove billing.
 
 ## Optional local workspace
 
@@ -47,4 +47,4 @@ Pass a uint32 seed and optionally a zero-based stream index to replay one case. 
 
 ## Executor
 
-Set the Worker secret `EXECUTOR_TOKEN` to a dedicated, organization-pinned Executor bearer token for `https://mcp.executor.sh/mcp`. Restrict the connection to the Things Cloud `things_find_tasks` read. The host supplies the fixed search and returns only the count of pending Big Sur tasks. Relay never resumes approval requests or accepts an arbitrary tool path. Missing access or upstream failure is an error, not a zero count.
+Use Connections to configure Executor as an MCP server and grant access per bot and tool. The disposable fixture's example task count never contacts Executor.

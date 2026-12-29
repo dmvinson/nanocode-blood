@@ -4,5 +4,5 @@ Package {
     deps: []
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["relay_view"] }
+    ffi: Ffi { symbols: ["relay_view", "relay_diagnostic_hint"] }
 }

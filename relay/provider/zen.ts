@@ -24,9 +24,12 @@ export async function* zenStep(token: string, body: any, caller: AbortSignal) {
       method: 'POST', signal, redirect: 'manual',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'text/event-stream' },
       body: JSON.stringify({
-        model: body.model, stream: true, parallel_tool_calls: false,
+        model: body.model, stream: true,
         messages: [{ role: 'system', content: body.instructions }, ...body.input.map(message)],
-        tools: body.tools.map(({ type, name, description, parameters }: any) => ({ type, function: { name, description, parameters } })),
+        ...(body.tools.length && {
+          parallel_tool_calls: false,
+          tools: body.tools.map(({ type, name, description, parameters }: any) => ({ type, function: { name, description, parameters } })),
+        }),
       }),
     })
     if (!response.ok) {

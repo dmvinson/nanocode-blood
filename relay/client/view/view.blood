@@ -10,12 +10,12 @@ priv struct Attachment { name: str }
 @derive(std.Json)
 priv struct Message {
     id: str, threadId: str, author: str, text: str, app: str = "", replyTo: str = "",
-    attachment: Option<Attachment>,
+    attachment: Option<Attachment>, clientId: str = "",
 }
 @derive(std.Json)
 priv struct Run {
     id: str, threadId: str, botId: str, status: str, text: str,
-    messageId: str = "", requestId: str = "", code: str = "",
+    messageId: str = "", requestId: str = "", code: str = "", retryClientId: str = "",
 }
 @derive(std.Json)
 priv struct Item { id: str, label: str, done: bool }
@@ -51,9 +51,39 @@ priv struct State {
     bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
     pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
     note: str, memories: Vec<Memory>, approvals: Vec<Approval>, mcp: Mcp = Mcp {},
+    @std.Json(raw: true) launcher: str = "null",
 }
 @derive(std.Json)
-priv struct Request { state: State, page: str, thread: str, connection: str = "", tool: str = "" }
+priv struct Tile { target: str, title: str }
+@derive(std.Json)
+priv struct Launcher { version: u64, tiles: Vec<Tile> }
+@derive(std.Json)
+priv struct Pending {
+    @std.Json(rename: "type") op: str, clientId: str, threadId: str = "", runId: str = "",
+}
+@derive(std.Json)
+priv struct Request {
+    state: State, page: str, thread: str, connection: str = "", tool: str = "",
+    outbox: Vec<Pending> = Vec.new<Pending>(),
+}
+
+// A run retains only its most recent retry receipt. Status changes, including
+// cancellation, prove nothing about which client submitted the command.
+priv fn confirmed(s: State, item: Pending) -> bool {
+    if item.clientId == "" { return false }
+    if item.op == "message.send" && item.threadId != "" {
+        for i in 0..s.messages.len() {
+            let m = s.messages[i]
+            if m.author == "user" && m.threadId == item.threadId && m.clientId == item.clientId { return true }
+        }
+    } else if item.op == "run.retry" && item.runId != "" {
+        for i in 0..s.runs.len() {
+            let r = s.runs[i]
+            if r.id == item.runId && r.retryClientId == item.clientId { return true }
+        }
+    }
+    false
+}
 
 // Commands carry only fixed arguments. Editors bind the named field at submit time.
 @derive(std.Json)
@@ -88,6 +118,27 @@ priv struct Row {
 @derive(std.Json)
 priv struct Screen {
     title: str, inbox: Vec<Row>, rows: Vec<Row>, bots: Vec<Bot>, pending: u64,
+    idle: bool = true,
+    confirmed: Vec<str> = Vec.new<str>(),
+}
+
+// A launcher can reorder and rename installed tiles, never supply actions.
+// Reject the entire layout if it would strand an app or duplicate a route.
+priv fn arrange(mut tiles: Vec<Row>, raw: str) {
+    let layout = try { std.json.decode<Launcher>(raw)? } catch { std.json.Bad { .. } => { return } }
+    if layout.version != 1 || layout.tiles.len() != tiles.len() { return }
+    let available = Map.new<str, u64>()
+    for i in 0..tiles.len() { available.insert(tiles[i].target.clone(), i) }
+    let ordered = Vec.new<Row>()
+    for tile in layout.tiles {
+        let .Some(i) = available.remove(tile.target) else { return }
+        let title = tile.title.trim()
+        if title.is_empty() || title.len() > 80 || title.contains("\n") || title.contains("\r") { return }
+        let row = tiles[i].clone()
+        row.title = title.clone()
+        ordered.push(move row)
+    }
+    tiles = move ordered
 }
 
 priv fn name(s: State, id: str) -> str {
@@ -170,6 +221,12 @@ priv fn assistant(title: str, detail: str, key: str) -> Row {
     row
 }
 
+priv fn membership(ids: Vec<str>) -> Set<str> {
+    let members = Set.new<str>()
+    for id in ids { members.insert(id.clone()) }
+    members
+}
+
 priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run) {
     rows.push(assistant("${name(s, r.botId)} · ${r.status}", r.text, r.id))
     if r.status == "waiting" {
@@ -183,11 +240,10 @@ priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run) {
     if r.status == "queued" || r.status == "running" {
         rows.push(Row { kind: "button", title: "Cancel", action: Action { op: "run.cancel", runId: r.id.clone() } })
         let dm = direct(room)
+        let members = membership(room.botIds)
         for b in s.bots {
             if b.id == r.botId { continue }
-            let allowed = dm
-            for member in room.botIds { if member == b.id { allowed = true } }
-            if !allowed { continue }
+            if !dm && !members.contains(b.id) { continue }
             let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
             rows.push(Row { kind: "button", title: move label, action: Action { op: "run.reassign", runId: r.id.clone(), botId: b.id.clone() } })
         }
@@ -240,9 +296,18 @@ priv fn turns(s: State, tid: str) -> Vec<Turn> {
 
 priv fn render(req: Request) -> Screen {
     let s = req.state
-    let page = req.page
+    let demo = s.mcp.fixtures
+    let page = if !demo && (req.page == "trip" || req.page == "pack" || req.page == "expenses" || req.page == "notes") { "apps" } else { req.page }
     let tid = req.thread
     let v = Screen { title: "Messages", inbox: Vec.new<Row>(), rows: Vec.new<Row>(), bots: s.bots.clone(), pending: 0 }
+    for i in 0..s.runs.len() {
+        let status = s.runs[i].status
+        if status != "completed" && status != "failed" && status != "cancelled" { v.idle = false }
+    }
+    for i in 0..req.outbox.len() {
+        let item = req.outbox[i]
+        if confirmed(s, item) { v.confirmed.push(item.clientId.clone()) }
+    }
     let count = 0u64
     for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }
     let packed = if s.pack.is_empty() { "No items yet" } else { "${count}/${s.pack.len()} packed" }
@@ -251,12 +316,21 @@ priv fn render(req: Request) -> Screen {
     let total = 0.0f64
     for i in 0..s.expenses.len() { total += s.expenses[i].cost }
     let tiles = Vec.new<Row>()
-    tiles.push(Row { kind: "tile", title: "Trip planner", detail: site.clone(), target: "trip" })
-    tiles.push(Row { kind: "tile", title: "Pack list", detail: packed.clone(), target: "pack" })
-    tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
-    tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
-    for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
+    if demo {
+        tiles.push(Row { kind: "tile", title: "Trip planner", detail: site.clone(), target: "trip" })
+        tiles.push(Row { kind: "tile", title: "Pack list", detail: packed.clone(), target: "pack" })
+        tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
+        tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
+        for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
+    }
     for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
+    if !demo && page == "apps" {
+        tiles.push(Row { kind: "tile", title: "Connections", detail: if s.mcp.connections.is_empty() { "Connect a service" } else { "${s.mcp.connections.len()} connected" }, target: "connections" })
+        tiles.push(Row { kind: "tile", title: "Saved facts", detail: if s.memories.is_empty() { "Add a fact" } else { plural(s.memories.len(), "fact") }, target: "memory" })
+        tiles.push(Row { kind: "tile", title: "Approvals", detail: if v.pending == 0 { "All caught up" } else { "${v.pending} waiting" }, target: "approvals" })
+    }
+    arrange(mut tiles, s.launcher)
+    for tile in tiles { if tile.target == page { v.title = tile.title.clone() } }
     // All hosts show active rooms first, then unused rooms in creation order.
     let rooms = Map.new<str, u64>()
     for i in 0..s.threads.len() { rooms.insert(s.threads[i].id.clone(), i) }
@@ -275,16 +349,15 @@ priv fn render(req: Request) -> Screen {
     for i in order {
         let room = s.threads[i]
         let last = latest[i]
+        if !demo && room.id == "big-sur" && last == 0 { continue }
         let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
         let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
         v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
     }
     if page == "apps" {
         v.title = "Apps"
-        v.rows.push(Row { kind: "hero", title: "Big Sur weekend", detail: "${site} · ${money(total)}", target: "trip" })
-        v.rows.push(Row { kind: "heading", title: "Your apps", detail: "4 installed" })
         for i in 0..tiles.len() { v.rows.push(tiles[i].clone()) }
-        v.rows.push(Row { kind: "manage", title: "Connections", detail: "${s.mcp.connections.len()} connected · Manage tools and bot access", target: "connections" })
+        if demo { v.rows.push(Row { kind: "manage", title: "Connections", detail: "${s.mcp.connections.len()} connected · Manage tools and bot access", target: "connections" }) }
     } else if page == "connections" {
         v.title = "Connections"
         v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
@@ -323,13 +396,13 @@ priv fn render(req: Request) -> Screen {
                     v.rows.push(Row { kind: "info", title: "${t.name} · ${access(t)}", detail: t.description.clone() })
                     v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
                     v.rows.push(Row { kind: "heading", title: "Bot access" })
+                    let modes = Map.new<str, str>()
+                    for grant in c.grants {
+                        if grant.tool == t.name { modes.insert(grant.botId.clone(), grant.mode.clone()) }
+                    }
                     for k in 0..s.bots.len() {
                         let b = s.bots[k]
-                        let mode = "off"
-                        for z in 0..c.grants.len() {
-                            let g = c.grants[z]
-                            if g.botId == b.id && g.tool == t.name { mode = g.mode.clone() }
-                        }
+                        let mode = modes.lookup(b.id) ?? "off"
                         v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: "grant", connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
                         if mode != "off" {
                             let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
@@ -349,10 +422,9 @@ priv fn render(req: Request) -> Screen {
             let c = s.camps[i]
             v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: "trip.select", campId: c.id.clone() } })
         }
-        for i in 1..tiles.len() { v.rows.push(tiles[i].clone()) }
+        for tile in tiles { if tile.target != "trip" { v.rows.push(tile.clone()) } }
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "pack" {
-        v.title = "Pack list"
         v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
         if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: "pack.create" } }) }
         v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: "pack.add" } })
@@ -362,7 +434,6 @@ priv fn render(req: Request) -> Screen {
             v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: "pack.remove", itemId: item.id.clone() } })
         }
     } else if page == "expenses" {
-        v.title = "Expenses"
         v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
         v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: "expense.add" } })
         for i in 0..s.expenses.len() {
@@ -371,7 +442,6 @@ priv fn render(req: Request) -> Screen {
             if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: "expense.remove", expenseId: e.id.clone() } }) }
         }
     } else if page == "notes" {
-        v.title = "Field notes"
         v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: "note.edit" } })
         v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: "send.propose" } })
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
@@ -382,6 +452,7 @@ priv fn render(req: Request) -> Screen {
         for i in 0..s.mcp.requests.len() {
             tool_request(mut v.rows, s, s.mcp.requests[s.mcp.requests.len() - 1 - i])
         }
+        if !demo { return v }
         if !s.approvals.is_empty() { v.rows.push(Row { kind: "heading", title: "Simulated sends" }) }
         for i in 0..s.approvals.len() {
             let a = s.approvals[s.approvals.len() - 1 - i]
@@ -399,7 +470,7 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: "bot.create" } })
         v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: "group.create" } })
     } else if page == "memory" {
-        v.title = "Private memory"
+        v.title = "Saved facts"
         for i in 0..s.bots.len() {
             let b = s.bots[i]
             v.rows.push(Row { kind: "heading", title: b.name.clone() })
@@ -408,11 +479,11 @@ priv fn render(req: Request) -> Screen {
                 let m = s.memories[j]
                 if m.botId != b.id { continue }
                 v.rows.push(Row { kind: "message", title: if m.sharedWith.is_empty() { "Private" } else { "Shared" }, detail: m.text.clone(), key: m.id.clone() })
+                let readers = membership(m.sharedWith)
                 for k in 0..s.bots.len() {
                     let other = s.bots[k]
                     if other.id == b.id { continue }
-                    let shared = false
-                    for z in 0..m.sharedWith.len() { if m.sharedWith[z] == other.id { shared = true } }
+                    let shared = readers.contains(other.id)
                     v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { "memory.revoke" } else { "memory.share" }, memoryId: m.id.clone(), botId: other.id.clone() } })
                 }
             }
@@ -441,14 +512,14 @@ priv fn render(req: Request) -> Screen {
                 }
                 for j in turn.runs { run_rows(mut v.rows, s, room, s.runs[j]) }
             }
-            if v.rows.is_empty() && tid == "scout" {
+            if demo && v.rows.is_empty() && tid == "scout" {
                 v.rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
                 let prompt = "Make a packing list for Big Sur"
                 v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: "message.send", text: prompt.clone(), threadId: tid.clone(), botId: tid.clone() } })
             } else if v.rows.is_empty() {
                 v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
             }
-            if direct(room) {
+            if demo && direct(room) {
                 v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: "executor.read", threadId: tid.clone() } })
             }
             v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: "message.send", threadId: tid.clone(), botId: room.botIds[0].clone() } })
@@ -457,12 +528,17 @@ priv fn render(req: Request) -> Screen {
     v
 }
 
-@export("relay_view")
-pub fn relay_view(input: [u8], mut out: [u8]) -> i32 {
+// All client projections share the same size-query ABI on native and Wasm.
+fn project<I: std.Json, O: std.Json>(input: [u8], mut out: [u8], draw: (I) -> O) -> i32 {
     let raw = std.text.from_utf8_slice(input) ?? ""
-    let json = try { std.json.encode(render(std.json.decode<Request>(raw)?)) } catch {
+    let json = try { std.json.encode(draw(std.json.decode<I>(raw)?)) } catch {
         std.json.Bad { .. } => { return -1 },
     }
-    if json.len() <= out.len() { for i in 0..json.len() { out[i] = json.byte(i) } }
+    if json.len() <= out.len() { out.copy_from(json) }
     json.len().to_i32()
+}
+
+@export("relay_view")
+pub fn relay_view(input: [u8], mut out: [u8]) -> i32 {
+    project(input, mut out, render)
 }

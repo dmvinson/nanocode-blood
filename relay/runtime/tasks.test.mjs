@@ -6,14 +6,14 @@ import { Workspace, Run, context } from './simulation.mjs'
 
 const { contextFor, searchFor, summaryFor } = await import('../plugins/index.ts')
 
-function setup(stream) {
+function setup(stream, fixtures = '1', host = context()) {
   const attempts = new Map()
-  const env = { RELAY_FIXTURES: '1', provider: { events: ['delta', 'pack.create', 'approval'], stream },
+  const env = { RELAY_FIXTURES: fixtures, provider: { events: ['delta', 'pack.create', 'approval'], stream },
     WORKSPACES: { getByName: () => workspace }, RUNS: { getByName(id) {
       if (!attempts.has(id)) attempts.set(id, new Run(context(), env))
       return attempts.get(id)
     } } }
-  let workspace = new Workspace(context(), env)
+  let workspace = new Workspace(host, env)
   function restart() {
     workspace = new Workspace(workspace.ctx, env)
     for (const [id, run] of attempts) attempts.set(id, new Run(run.ctx, env))
@@ -26,12 +26,71 @@ function setup(stream) {
   return { get workspace() { return workspace }, request, restart, attempts, latest: () => [...attempts.values()].at(-1) }
 }
 
+test('a launcher deployment wakes an idle client once and rollback preserves workspace data', async t => {
+  t.mock.method(crypto, 'randomUUID', () => '00000000-0000-4000-8000-000000000001')
+  const { demoLauncher: launcher } = await import('../plugins/index.ts')
+  const original = launcher.tiles
+  const client = setup()
+  const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
+  const tiles = (state, page = 'apps') => view({ state, page, thread: 'scout' }).rows.filter(r => r.kind === 'tile')
+  const before = await client.request({ type: 'pack.add', label: 'Gloves' })
+  const poll = revision => client.workspace.fetch(new Request(`https://relay.test/api/state?since=${revision}`))
+  try {
+    const defaults = tiles({ ...before, launcher: undefined })
+    const order = original.map(t => t.target).reverse()
+    launcher.tiles = order.map(target => ({ target, title: `Updated ${target}` }))
+    client.restart()
+    const next = await (await poll(before.revision)).json()
+    assert.equal(next.revision, before.revision + 1)
+    assert.deepEqual(tiles(next).map(r => r.target), order)
+    assert.equal(tiles(next).find(r => r.target === 'pack').detail, '0/1 packed')
+    assert.equal(view({ state: next, page: 'pack', thread: 'scout' }).title, 'Updated pack')
+    assert.deepEqual(tiles(next, 'trip').map(r => r.target), order.filter(id => id !== 'trip'))
+    client.restart()
+    assert.equal((await poll(next.revision)).status, 204)
+    for (const invalid of [{ version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
+      ...[order[0], 'settings'].map(target => ({ version: 1, tiles: launcher.tiles.with(1, { target, title: 'Other' }) }))]) {
+      assert.deepEqual(tiles({ ...next, launcher: invalid }), defaults)
+    }
+  } finally {
+    launcher.tiles = original
+  }
+  client.restart()
+  const restored = await (await poll(before.revision + 1)).json()
+  assert.deepEqual(restored, { ...before, revision: before.revision + 2 })
+
+  const live = setup(undefined, '0')
+  const fresh = await live.request()
+  assert.deepEqual(fresh.launcher, { version: 1, tiles: [
+    { target: 'connections', title: 'Connections' },
+    { target: 'memory', title: 'Saved facts' },
+    { target: 'approvals', title: 'Approvals' },
+  ] })
+  assert.deepEqual(fresh.threads.map(t => t.id), ['scout', 'writer'])
+  for (const key of ['camps', 'expenses', 'pack', 'memories', 'approvals']) assert.deepEqual(fresh[key], [])
+  for (const type of ['executor.read', 'trip.select', 'pack.create', 'expense.add', 'note.edit', 'send.propose', 'approval.decide', 'send.simulate']) {
+    assert.deepEqual(await live.request({ type }, 'command', 400), { error: 'Invalid command' })
+  }
+
+  await client.request({ type: 'send.propose' })
+  const group = await client.request({ type: 'message.send', threadId: 'big-sur', botId: 'scout', text: 'Keep this' })
+  const upgraded = setup(undefined, '0', client.workspace.ctx)
+  const current = await upgraded.request()
+  assert.deepEqual(current, { ...group, revision: group.revision + 1, launcher: fresh.launcher, mcp: fresh.mcp, approvals: [] })
+  upgraded.restart()
+  assert.deepEqual(await upgraded.request(), current)
+  client.restart()
+  assert.deepEqual(await client.request(), { ...group, revision: current.revision + 1 })
+})
+
 test('seeded transcript simulation', async t => {
   const wasm = await readFile(new URL('../client/dist/view.wasm', import.meta.url))
-  let now, serial
+  const { default: schedules } = await import('./dist/schedules.wasm')
+  let now, serial, phase
   t.mock.method(Date, 'now', () => now)
   t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
-  async function recover(pick, trace) {
+  async function recover(delays, trace) {
+    let delivery = 0
     let calls = 0
     const recovery = setup(async function* (input, env, signal, invoke) {
       calls++
@@ -52,9 +111,11 @@ test('seeded transcript simulation', async t => {
       await setAlarm(time)
     }
     async function deliver(object) {
+      phase = `recovery ${delivery}`
       const due = await object.ctx.storage.getAlarm()
       assert.notEqual(due, null)
-      now = Math.max(now, due) + pick(500)
+      assert.ok(delivery < delays.length)
+      now = Math.max(now, due) + delays[delivery++]
       await object.ctx.storage.deleteAlarm()
       await object.alarm()
       const state = await request()
@@ -108,14 +169,22 @@ test('seeded transcript simulation', async t => {
     assert.deepEqual(completed.pack.map(i => i.label), ['Boots'])
     assert.equal(completed.mcp.requests.length, 1)
     assert.equal(completed.messages.at(-1).text, 'Simulated note: Trip')
+    assert.equal(delivery, delays.length)
   }
   async function simulate(seed) {
+    phase = 'schedule'
+    const w = new WebAssembly.Instance(schedules).exports
+    w.__wasm_call_ctors()
+    const output = w.blood_alloc(4096, 16)
+    const size = w.transcript(seed, output, 4096)
+    assert.ok(size > 0 && size <= 4096)
+    const schedule = JSON.parse(new TextDecoder().decode(new Uint8Array(w.memory.buffer, output, size)))
+    w.blood_free(output, 4096)
+    assert.deepEqual(schedule.turns.map(turn => turn.fault ?? null), ['cancel', 'reassign', 'fail', null])
     const view = await load(wasm)
     now = 1700000000000
     serial = 0
-    let rng = seed
-    const pick = n => Math.floor(((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n)
-    const trace = [], turns = []
+    const trace = [], turns = [], submitted = []
     const host = setup(async function* ({ prompt, bot }) {
       yield { type: 'delta', text: 'Reply: ' }
       const turn = turns.find(turn => turn.text === prompt)
@@ -133,7 +202,11 @@ test('seeded transcript simulation', async t => {
     })
     async function check(event) {
       const state = await host.request()
-      const { rows } = view({ state, page: 'chat', thread: 'scout' })
+      // Simulate a restarted client that missed every POST reply. Only commands
+      // actually submitted to the workspace can disappear from its outbox.
+      const outbox = [...submitted, { type: 'message.send', threadId: 'scout', clientId: 'lost' }]
+      const { rows, confirmed } = view({ state, page: 'chat', thread: 'scout', outbox })
+      assert.deepEqual(confirmed, submitted.map(command => command.clientId))
       const keys = []
       assert.equal(state.runs.length, turns.length)
       for (const turn of turns) {
@@ -154,30 +227,36 @@ test('seeded transcript simulation', async t => {
       trace.push([event, now, state.revision, state.runs, state.messages, rows])
       return state
     }
-    for (const fault of ['cancel', 'reassign', 'fail', null]) {
+    for (const { fault, dispatch } of schedule.turns) {
       const text = `turn-${turns.length}`
+      phase = text
       const send = { type: 'message.send', clientId: text, text, threadId: 'scout', botId: 'scout' }
       await host.request(send) // lose acknowledgment, retry after eviction
       host.restart()
       const state = await host.request(send)
+      submitted.push(send)
       turns.push({ text, id: state.runs.at(-1).id, author: 'scout', fault, expected: 'queued', calls: 0 })
       await check('resend')
-      if (pick(2)) await host.workspace.alarm()
+      if (dispatch) {
+        await host.workspace.alarm()
+        await check('dispatch')
+      }
     }
-    for (let step = 0; step < 40; step++) {
-      if (pick(2)) host.restart()
+    for (const [step, { restart, rank, delay, duplicate }] of schedule.alarms.entries()) {
+      phase = `alarm ${step}`
+      if (restart) host.restart()
       const pending = []
       for (const object of [host.workspace, ...host.attempts.values()]) {
         const due = await object.ctx.storage.getAlarm()
         if (due !== null) pending.push({ object, due })
       }
       if (!pending.length) break
-      const { object, due } = pending[pick(pending.length)]
-      now = Math.max(now, due) + pick(500)
+      const { object, due } = pending[rank % pending.length]
+      now = Math.max(now, due) + delay
       await object.ctx.storage.deleteAlarm()
       await object.alarm()
       const state = await check('alarm')
-      if (pick(2)) {
+      if (duplicate) {
         await object.alarm()
         await check('duplicate')
       }
@@ -185,22 +264,29 @@ test('seeded transcript simulation', async t => {
         const retry = { type: 'run.retry', runId: run.id, clientId: `retry-${run.id}` }
         turns.find(turn => turn.id === run.id).expected = 'queued'
         await host.request(retry)
-        await host.request(retry)
+        submitted.push(retry)
         await check('retry')
+        await host.request(retry)
+        await check('duplicate retry')
       }
     }
     const final = await check('settled')
     assert.deepEqual(final.runs.map(r => r.status), Array(4).fill('completed'))
     assert.deepEqual(turns.map(turn => turn.calls), [2, 2, 2, 1])
-    await recover(pick, trace)
-    return trace
+    phase = 'recovery setup'
+    await recover(schedule.recovery, trace)
+    return { schedule, trace }
   }
   const seeds = process.env.RELAY_SEED === undefined ? Array.from({ length: 16 }, (_, i) => i + 1) : [Number(process.env.RELAY_SEED)]
   for (const seed of seeds) {
     assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff)
-    try { assert.deepEqual(await simulate(seed), await simulate(seed)) }
-    catch (error) {
-      t.diagnostic(`Replay: RELAY_SEED=${seed} npm run simulate`)
+    try {
+      const first = await simulate(seed)
+      const second = await simulate(seed)
+      phase = 'replay comparison'
+      assert.deepEqual(first, second)
+    } catch (error) {
+      t.diagnostic(`${phase} failed. Replay: RELAY_SEED=${seed} npm run simulate`)
       throw error
     }
   }

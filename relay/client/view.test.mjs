@@ -6,6 +6,7 @@ import { load } from './web/view.mjs'
 const view = await load(await readFile('dist/view.wasm'))
 const state = {
   revision: 1,
+  mcp: { fixtures: true },
   bots: [
     { id: 'scout', name: 'Scout' },
     { id: 'writer', name: 'Writer' },
@@ -78,6 +79,30 @@ const chat = (changes, thread = 'scout') => view({ state: { ...state, ...changes
 const prompt = state.messages[0]
 const later = { ...prompt, id: 'later', text: 'Second prompt' }
 const run = { id: 'job', botId: 'scout', threadId: 'scout', messageId: prompt.id, status: 'running', text: 'Partial' }
+
+test('delivery replay: lost replies, restart and reordered snapshot receipts', () => {
+  const send = { type: 'message.send', threadId: 'scout', clientId: 'sent' }
+  const retry = { type: 'run.retry', runId: run.id, clientId: 'again' }
+  const message = { ...prompt, clientId: send.clientId }
+  const receipt = { ...run, retryClientId: retry.clientId }
+  const delayed = { ...state, messages: [message], runs: [receipt] }
+  let outbox = [send, retry]
+  function refresh(snapshot, expected) {
+    const { confirmed } = view({ state: snapshot, page: 'inbox', thread: 'writer', outbox })
+    assert.deepEqual(confirmed, expected)
+    outbox = outbox.filter(item => !confirmed.includes(item.clientId))
+  }
+  refresh(state, []) // requests lost
+  outbox = JSON.parse(JSON.stringify(outbox)) // restore after losing both POST replies
+  refresh({ ...state, messages: [{ ...message, threadId: 'writer' }], runs: [{ ...receipt, id: 'other' }] }, [])
+  refresh({ ...state, messages: [{ ...message, clientId: 'again' }], runs: [{ ...receipt, retryClientId: 'sent' }] }, [])
+  refresh(delayed, ['sent', 'again'])
+  refresh(delayed, [])
+  outbox = [{ ...retry, clientId: 'new' }]
+  refresh(delayed, []) // late receipt for the previous attempt on this run
+  refresh({ ...delayed, runs: [{ ...run, status: 'cancelled', retryClientId: 'new' }] }, ['new'])
+  assert.deepEqual(outbox, [])
+})
 
 test('only assistant chat projects fenced blocks; copy and inbox retain the original', () => {
   const text = '📍 **Here**\r\n\r\n  ````md extra\r\n  ```js\n   <img>\n  ```\n~~~~\n````x\n\n`````\t\n~~~\n🙂\n~~~\rDone\n'

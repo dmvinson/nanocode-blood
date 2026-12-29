@@ -1,0 +1,7 @@
+Package {
+    name: "relay.schedules"
+    entry: "relay.schedules.transcript"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["transcript"] }
+}

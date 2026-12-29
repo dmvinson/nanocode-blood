@@ -12,7 +12,7 @@ const hooks = registerHooks({
     if (!url.startsWith('mock:')) return next(url, context)
     return { shortCircuit: true, format: 'module', source: url === 'mock:cloudflare:workers'
       ? 'export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } }'
-      : 'export const providerFor = env => env.provider, readExecutor = () => null, credentialRequest = null, RelayCredentials = null' }
+      : 'export const providerFor = env => env.provider, credentialRequest = null, RelayCredentials = null' }
   },
 })
 export const { default: worker, Workspace, Run } = await import('./index.ts')

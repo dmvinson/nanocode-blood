@@ -115,7 +115,7 @@ test('Bots get their own DM and no group inherits private facts', () => {
 })
 
 test('Camp changes update costs and draft, preserving independent expenses', () => {
-  const s = initialState()
+  const s = initialState(true)
   applyCommand(s, { type: 'expense.add', label: 'Ice', cost: 5.25 })
   const expenseId = s.expenses.at(-1).id
   applyCommand(s, { type: 'send.propose' })
@@ -130,7 +130,7 @@ test('Camp changes update costs and draft, preserving independent expenses', () 
 })
 
 test('Camp changes preserve custom and cleared notes and approvals for unchanged text', () => {
-  const s = initialState()
+  const s = initialState(true)
   const text = `${s.note}\nMeet at noon.`
   applyCommand(s, { type: 'note.edit', text })
   applyCommand(s, { type: 'send.propose' })
@@ -145,7 +145,7 @@ test('Camp changes preserve custom and cleared notes and approvals for unchanged
 })
 
 test('Approval binds account, audience and exact draft, even after editing back', () => {
-  const s = initialState()
+  const s = initialState(true)
   const text = s.note
   applyCommand(s, { type: 'send.propose' })
   const approvalId = s.approvals[0].id
@@ -163,7 +163,7 @@ test('Approval binds account, audience and exact draft, even after editing back'
 })
 
 test('Lost write or lost response: replay yields one durable simulated receipt', () => {
-  const s = initialState()
+  const s = initialState(true)
   applyCommand(s, { type: 'send.propose' })
   const approvalId = s.approvals[0].id
   applyCommand(s, { type: 'approval.decide', approvalId, approve: true })

@@ -9,7 +9,7 @@ import { eventData } from '../sse.ts'
 const bundle = await build({
   bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
   stdin: { resolveDir: import.meta.dirname, contents: `
-    import { providerFor, readExecutor, credentialRequest } from './index.ts'
+    import { providerFor, credentialRequest } from './index.ts'
     export { RelayCredentials } from './index.ts'
     export default { async fetch(request, env) {
       const path = new URL(request.url).pathname
@@ -19,7 +19,6 @@ const bundle = await build({
       const events = []
       const controller = new AbortController()
       try {
-        if (path === '/read') return Response.json(await readExecutor(env))
         const input = { bot: 'Scout', prompt: 'Make a packing list', memories: [], history: [] }
         if (path === '/mcp') input.tools = ['one', 'two'].map(connection => ({
           connection, connectionId: connection, name: 'note.post', description: 'Post', inputSchema: { type: 'object' }
@@ -93,7 +92,6 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-06-01',
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
-    bindings: { EXECUTOR_TOKEN: 'fixture' },
     async outboundService(req) {
       requests++
       if (req.url === 'https://auth.openai.com/.well-known/jwks.json') {
@@ -119,34 +117,18 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
           scope: denyScope ? 'openid' : 'openid offline_access resource.invoke chatgpt.tokens.use.direct',
           access_token: refresh ? 'new' : 'old', refresh_token: refresh ? 'second' : 'first', expires_in: refresh ? 3600 : 60 })
       }
-      if (req.url === 'https://mcp.executor.sh/mcp') {
-        assert.equal(req.headers.get('authorization'), 'Bearer fixture')
-        const { method, params } = await req.json()
-        assert.equal(method, 'tools/call')
-        assert.equal(params.name, 'call')
-        assert.equal(params._meta['io.modelcontextprotocol/protocolVersion'], req.headers.get('mcp-protocol-version'))
-        assert.deepEqual(params.arguments, { calls: {
-          path: 'tools["things-cloud"].things_find_tasks', input: { contains_text: 'Big Sur', status: 'pending' },
-        } })
-        const value = fail ? { ok: false, error: 'private' } : { ok: true, value: [{ note: 'private' }] }
-        const structuredContent = { status: 'completed', execution: { ok: true, value } }
-        return Response.json({ id: 1, result: { structuredContent } })
-      }
       assert.equal(req.url, 'https://api.openai.com/v1/responses')
       assert.equal(req.headers.get('authorization'), 'Bearer new')
       const body = await req.json()
       assert.equal(body.store, false)
       assert.equal(body.stream, true)
-      const tools = body.tools[0].tools
-      assert.equal(tools[0].name, 'create_pack_list')
-      assert.equal(tools[0].strict, true)
-      assert.deepEqual(tools[0].parameters.required, ['items'])
-      const item = { type: 'function_call', call_id: 'c1', name: 'create_pack_list', arguments: '{"items":["Coastal windbreaker"]}' }
-      if (tools.length > 1) {
+      assert.doesNotMatch(body.instructions, /packing list|create_pack_list/i)
+      let item = { type: 'message', content: [{ type: 'output_text', text: 'Ready 🌲' }] }
+      if (body.tools) {
+        const tools = body.tools[0].tools
         assert.equal(body.parallel_tool_calls, false)
-        assert.notEqual(tools[1].name, tools[2].name)
-        item.name = tools[2].name
-        item.arguments = JSON.stringify({ text: 'Meet at noon' })
+        assert.deepEqual(tools.map(t => t.name), ['mcp_0', 'mcp_1'])
+        item = { type: 'function_call', call_id: 'c1', name: tools[1].name, arguments: JSON.stringify({ text: 'Meet at noon' }) }
       }
       const frames = [
         { type: 'response.output_text.delta', delta: 'Ready ' },
@@ -185,22 +167,20 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
   assert.equal((await callback(url)).status, 400)
   const chats = await Promise.all([get('/chat'), get('/chat')])
   for (const chat of chats) assert.deepEqual(await chat.json(), [
-    { type: 'delta', text: 'Ready ' }, { type: 'delta', text: '🌲' }, { type: 'pack.create', items: ['Coastal windbreaker'] },
+    { type: 'delta', text: 'Ready ' }, { type: 'delta', text: '🌲' },
   ])
   assert.equal(refreshes, 1)
   const reply = await (await get('/mcp')).json()
   assert.deepEqual(reply.at(-2), { connection: 'two', args: { text: 'Meet at noon' } })
   assert.equal(reply.at(-1).type, 'approval')
   assert.equal(reply.at(-1).requestId, 'write')
-  assert.equal(await (await get('/read')).json(), 'Things: 1 pending Big Sur task.')
   fail = true
-  assert.equal((await (await get('/read')).json()).error, 'Executor read failed')
   const partial = await (await get('/mcp')).json()
   assert.equal(partial.error, 'Incomplete ChatGPT reply')
   assert.deepEqual(partial.events.map(e => e.type), ['delta', 'delta'])
   await get(credential, 'DELETE')
   assert.equal((await get('/chat')).status, 502)
-  assert.equal(requests, 11)
+  assert.equal(requests, 9)
 })
 
 test('Responses replays auto and approved calls, without executing a pending action twice', async t => {
@@ -252,14 +232,13 @@ test('Responses replays auto and approved calls, without executing a pending act
     assert.deepEqual(await chat({ attachment, continuation, toolResult, tools: [...tools].reverse() }),
       [{ type: 'delta', text: `**${toolResult}**` }])
     assert.deepEqual(bodies.at(-1).input, [...bodies[1].input, note, { type: 'function_call_output', call_id: 'b', output: toolResult }])
-    assert.match(bodies.at(-1).tools[0].tools[2].description, /post_note/)
+    assert.match(bodies.at(-1).tools[0].tools[1].description, /post_note/)
   }
   for (const [next, error] of [
     [[weather], 'Duplicate call ID'],
     [[call('c', 'mcp_1', { tags: ['weather'], text: 'Hello' })], 'Duplicate tool call'],
     [[weather, note], 'Unexpected parallel calls'],
-    [[call('c', 'create_pack_list', { items: [] })], 'Invalid packing list'],
-    [[call('c', 'create_pack_list', {})], 'Invalid packing list'],
+    [[call('c', 'create_pack_list', { items: ['Coastal windbreaker'] })], 'Invalid ChatGPT tool call'],
   ]) {
     outputs.push(next)
     assert.deepEqual(await chat({ continuation, toolResult: 'Rejected' }), { events: [], error })

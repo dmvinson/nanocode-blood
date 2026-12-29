@@ -1,0 +1,29 @@
+namespace relay.schedules
+
+@derive(std.Json)
+priv struct Turn { fault: Option<str>, dispatch: bool }
+@derive(std.Json)
+priv struct Alarm { restart: bool, rank: u64, delay: u64, duplicate: bool }
+@derive(std.Json)
+priv struct Schedule { turns: Vec<Turn>, alarms: Vec<Alarm>, recovery: Vec<u64> }
+
+// Draw before execution so early quiescence never shifts the recovery schedule.
+@export("transcript")
+pub fn transcript(seed: u32, mut out: [u8]) -> i32 {
+    let tape = std.tape.fresh(seed.to_u64())
+    let plan = Schedule { turns: [], alarms: [], recovery: [] }
+    for fault in ["cancel", "reassign", "fail"] {
+        plan.turns.push(Turn { fault: .Some(fault.clone()), dispatch: tape.bool() })
+    }
+    plan.turns.push(Turn { fault: .None, dispatch: tape.bool() })
+    for _ in 0..40 {
+        // 840 is divisible by every possible pending count (workspace + 7 attempts).
+        plan.alarms.push(Alarm { restart: tape.bool(), rank: tape.pick(840),
+            delay: tape.pick(500), duplicate: tape.bool() })
+    }
+    for _ in 0..10 { plan.recovery.push(tape.pick(500)) }
+    let json = std.json.encode(plan)
+    if json.len() > out.len() { return -1 }
+    out.copy_from(json)
+    json.len().to_i32()
+}

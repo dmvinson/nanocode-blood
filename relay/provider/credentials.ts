@@ -4,7 +4,6 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
 export interface ProviderEnv {
   CREDENTIALS?: DurableObjectNamespace<RelayCredentials>
   RELAY_FIXTURES?: string
-  EXECUTOR_TOKEN?: string
 }
 
 const redirect = 'http://127.0.0.1:1455/auth/callback'

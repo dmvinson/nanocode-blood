@@ -395,8 +395,7 @@ textarea {
   field-sizing: content;
   max-height: 26vh;
 }
-.primary,
-.hero .copy:after {
+.primary {
   background: #fafafa;
   color: black;
   font-weight: bold;
@@ -533,7 +532,6 @@ form.call {
   min-width: min(100%, 250px);
   min-height: 74px;
 }
-.hero,
 .poster {
   background:
     linear-gradient(90deg, #141414 30%, transparent 66%),
@@ -547,25 +545,9 @@ form.call {
   grid-column: 1/-1;
   padding: 30px;
 }
-.hero:hover,
 .tile:hover {
   border-color: #888;
 }
-.hero .copy:before {
-  content: 'Trip planner';
-  font: 13px monospace;
-  color: #ccc;
-}
-.hero .copy:after {
-  content: 'Open trip  ↗';
-  display: block;
-  width: fit-content;
-  padding: 10px 16px;
-  border-radius: 8px;
-  margin-top: 22px;
-  font-size: 13px;
-}
-.hero b,
 .poster b {
   display: block;
   font-weight: 500;
@@ -606,7 +588,6 @@ form.call {
   letter-spacing: -0.5px;
 }
 .tile span:not(.glyph),
-.hero span,
 .heading span {
   font: 13px/1.6 monospace;
 }
@@ -722,7 +703,6 @@ form:not(.compose) {
     grid-template-columns: 1fr 1fr;
     gap: 10px;
   }
-  .hero,
   .poster {
     padding: 18px;
     align-items: end;

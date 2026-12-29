@@ -37,8 +37,10 @@ export async function* anthropicStep(token: string, body: any, caller: AbortSign
         'content-type': 'application/json', accept: 'text/event-stream' },
       body: JSON.stringify({
         model: body.model, stream: true, max_tokens: 8192, system: body.instructions, messages: messages(body.input),
-        tools: body.tools.map(({ name, description, parameters }: any) => ({ name, description, input_schema: parameters })),
-        tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+        ...(body.tools.length && {
+          tools: body.tools.map(({ name, description, parameters }: any) => ({ name, description, input_schema: parameters })),
+          tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+        }),
       }),
     })
     if (!response.ok) {

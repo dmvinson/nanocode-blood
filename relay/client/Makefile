@@ -1,8 +1,8 @@
-.PHONY: web test mac sim
+.PHONY: web watch test mac sim
 web:
-	mkdir -p dist
-	blood build relay.view --target wasm32-unknown-unknown --emit cdylib --opt z -o dist/view.wasm
-	cp web/* dist/
+	node build.mjs
+watch:
+	node build.mjs --watch
 test: web
 	node --test view.test.mjs
 mac sim:

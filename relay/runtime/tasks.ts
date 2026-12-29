@@ -4,8 +4,8 @@ import { toolOutput, type Args, type McpCommand } from '../mcp/types'
 import { Manager } from '../mcp/manager/index'
 import { transport } from '../mcp/index'
 import { servers } from '../mcp/stdio/index'
-import { applyCommand, botContext, initialState, plugins } from '../plugins/index'
-import { readExecutor, providerFor } from '../provider/index'
+import { applyCommand, botContext, demoLauncher, initialState, launcher, plugins } from '../plugins/index'
+import { providerFor } from '../provider/index'
 import type { Env } from './index'
 import { Diagnostics } from './diagnostics'
 import { notificationRequest, notifyCompletion } from './notifications'
@@ -42,10 +42,13 @@ function validAttachment(file: Attachment) {
 }
 
 export class Workspace extends DurableObject<Env> {
+  private fixtures = this.env.RELAY_FIXTURES === '1'
+  private launcher = this.fixtures ? demoLauncher : launcher
+  private commands = new Set(plugins.filter(p => this.fixtures || p.id === 'messages' || p.id === 'memory').flatMap(p => p.commands))
   private diagnostics = new Diagnostics(this.ctx.storage.kv)
   private deciding = new Set<string>()
   private mcp = new Manager(this.ctx, transport(this.env), {
-    fixtures: this.env.RELAY_FIXTURES === '1', servers: servers(this.env),
+    fixtures: this.fixtures, servers: servers(this.env),
     changed: () => {
       const state = this.state()
       this.save(state)
@@ -55,14 +58,27 @@ export class Workspace extends DurableObject<Env> {
 
   private ownerView(state: State) {
     // Only the provider needs the file bytes. Clients render the filename.
-    return Response.json({ ...state, mcp: this.mcp.snapshot() } satisfies OwnerState,
+    return Response.json({ ...state, approvals: this.fixtures ? state.approvals : [],
+      launcher: this.launcher, mcp: this.mcp.snapshot() } satisfies OwnerState,
       { headers: { 'cache-control': 'no-store' } })
   }
 
+  private checkedLauncher = false
+
   // SQLite's synchronous KV API keeps each read/modify/write in one input gate.
   private state(): State {
-    const state = loadState(this.ctx.storage.kv) ?? initialState(this.env.RELAY_FIXTURES === '1')
+    const state = loadState(this.ctx.storage.kv) ?? initialState(this.fixtures)
     for (const run of state.runs) run.messageId ??= this.ctx.storage.kv.get<Assignment>(run.id)?.messageId
+    // A deployment can change Apps without a chat write. Reuse the normal
+    // revision and socket path so clients never have to order two clocks.
+    if (!this.checkedLauncher) {
+      const layout = JSON.stringify(this.launcher)
+      if (this.ctx.storage.kv.get<string>('launcher') !== layout) {
+        this.save(state)
+        this.ctx.storage.kv.put('launcher', layout)
+      }
+      this.checkedLauncher = true
+    }
     return state
   }
 
@@ -131,8 +147,8 @@ export class Workspace extends DurableObject<Env> {
         ? new Response(null, { status: 204 }) : this.ownerView(state)
     }
     const cmd = await request.json<Command>().catch(() => null)
-    if (!cmd || !plugins.some(plugin => plugin.commands.includes(cmd.type))) return error(400, 'Invalid command')
-    let state = this.state()
+    if (!cmd || !this.commands.has(cmd.type)) return error(400, 'Invalid command')
+    const state = this.state()
     let dispatch = false
     let stop: string | undefined
     const { kv } = this.ctx.storage
@@ -228,9 +244,7 @@ export class Workspace extends DurableObject<Env> {
         if (!thread || thread.botIds.length !== 1 || thread.id !== thread.botIds[0]) {
           return error(403, 'Select a private conversation')
         }
-        const text = await readExecutor(this.env).catch(() => null)
-        if (!text) return error(502, 'Executor read unavailable')
-        state = this.state() // Do not overwrite commands received during the read.
+        const text = 'Things: 2 pending Big Sur tasks.'
         state.messages.push({ id: crypto.randomUUID(), author: thread.id, threadId: thread.id, text, createdAt: Date.now() })
         break
       }
@@ -430,7 +444,9 @@ export class Workspace extends DurableObject<Env> {
       this.diagnostics.record('provider', connect ? 'connect' : output.failed ? 'failed' : output.approval ? 'waiting' : 'completed', a, end - start, end)
     }
     this.ctx.storage.kv.delete('invoking:' + task.id)
-    if (!output.approval && !output.failed && output.pack) {
+    // Old provider checkpoints may still request the fixture-only packing app.
+    const pack = this.fixtures && output.pack
+    if (!output.approval && !output.failed && pack) {
       // Plugin rejection is deterministic, even for a recovered checkpoint.
       // Leave storage and RPC errors outside this catch so publication retries.
       try { applyCommand(state, { type: 'pack.create', items: output.items }) }
@@ -452,7 +468,7 @@ export class Workspace extends DurableObject<Env> {
       this.ctx.storage.kv.delete('resume:' + task.id)
       state.messages.push({ id: crypto.randomUUID(), replyTo: task.messageId, threadId: task.threadId, author: task.botId, createdAt: Date.now(),
         text: task.text, ...(task.memoryIds?.length ? { memoryIds: task.memoryIds } : {}),
-        ...(output.pack ? { app: 'pack' as const } : {}) })
+        ...(pack ? { app: 'pack' as const } : {}) })
       delete task.memoryIds
     }
     this.save(state)

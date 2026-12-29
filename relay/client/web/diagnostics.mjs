@@ -1,3 +1,5 @@
+import { diagnosticHint } from './view.mjs'
+
 const stages = new Set([
   'auth', 'send', 'retry', 'reassign', 'cancel', 'dispatch', 'claim', 'provider', 'firstDelta',
   'progress', 'tool', 'approval', 'resume', 'publish', 'notification', 'mcp', 'sync', 'socket',
@@ -24,21 +26,6 @@ export function uuid(value) {
 export function record(stage, start, outcome, trace) {
   local.unshift({ at: Date.now(), stage, outcome, ms: Math.round(performance.now() - start), trace })
   if (local.length > limit) local.pop()
-}
-
-function hint(stage, outcome) {
-  if (outcome === 'connect' || (stage === 'Provider account' && outcome === 'failed')) return 'Check provider sign-in in Settings.'
-  if (stage === 'notification' && outcome === 'skipped') return 'No push sent. Check device registration and push configuration.'
-  if (stage === 'notification' && outcome !== 'ok') return 'Check push credentials and device registration.'
-  if (stage === 'tool' && outcome === 'uncertain') return 'Check the remote service before retrying this action.'
-  if (stage === 'progress' && outcome === 'uncertain') return 'A streaming update was not confirmed. Check the final reply.'
-  if (outcome === 'waiting' || (stage === 'approval' && outcome === 'pending')) return 'Check Approvals.'
-  if (!['failed', 'uncertain', 'partial'].includes(outcome)) return
-  if (stage === 'auth') return 'Check sign-in and reload Relay.'
-  if (stage === 'sync' || stage === 'socket') return 'Check your connection. Relay retries automatically.'
-  if (stage === 'Blood render' || stage === 'Blood load') return 'Reload Relay to restart the view.'
-  if (stage === 'send' || stage === 'retry') return 'Check the conversation before retrying.'
-  return 'Check the run in Messages and review any pending approvals.'
 }
 
 function show(server, selected = '') {
@@ -73,7 +60,10 @@ function show(server, selected = '') {
       code.title = id
       row.append(code)
     }
-    const advice = hint(stage, outcome)
+    // A failed module load cannot supply its own recovery hint.
+    const advice = diagnosticHint
+      ? diagnosticHint(stage, outcome)
+      : stage === 'Blood load' && 'Reload Relay to restart the view.'
     if (advice) {
       const note = document.createElement('div')
       note.className = 'hint'

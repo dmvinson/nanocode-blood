@@ -48,6 +48,10 @@ struct Row: Decodable {
   let action: [String: Argument]
   let recipients: [String]
   var command: [String: Any] { action.mapValues(\.value) }
+  var appIcon: String {
+    ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield",
+     "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass", "notes": "book"][target] ?? "square"
+  }
   var draftKey: String {
     if kind == "compose" || kind == "thread" { return "compose:" + key }
     return kind + ":" + key + ":" + title
@@ -58,6 +62,22 @@ struct Screen: Decodable {
   let inbox, rows: [Row]
   let bots: [Bot]
   let pending: Int
+  let confirmed: [String]
+}
+
+typealias BloodRender = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int) -> Int32
+
+private func project<T: Decodable>(_ data: Data, using render: BloodRender) throws -> T {
+  try data.withUnsafeBytes { bytes in
+    let input = bytes.bindMemory(to: UInt8.self).baseAddress
+    var buffer = [UInt8](repeating: 0, count: max(128, data.count * 2))
+    while true {
+      let size = Int(render(input, data.count, &buffer, buffer.count))
+      guard size > 0 else { throw URLError(.cannotParseResponse) }
+      if size <= buffer.count { return try JSONDecoder().decode(T.self, from: Data(buffer.prefix(size))) }
+      buffer = [UInt8](repeating: 0, count: size)
+    }
+  }
 }
 
 private struct Diagnostic: Decodable {
@@ -81,20 +101,12 @@ private struct Diagnostic: Decodable {
       id.uuid.6 >> 4 == 4, id.uuid.8 >> 6 == 2 else { return nil }
     return id
   }
-  var hint: String? {
-    if outcome == .connect { return "Sign in to your provider again in Settings." }
-    if outcome == .waiting || (stage == .approval && outcome == .pending) {
-      return "Check pending approvals in Settings."
-    }
-    guard [.failed, .rejected, .uncertain, .partial, .invalidated].contains(outcome) else { return nil }
-    switch stage {
-    case .auth: return "Check your workspace sign-in."
-    case .blood: return "Reopen the chat to redraw it."
-    case .socket, .sync: return "Check your connection and reopen Relay."
-    case .notification: return "Check notification permissions."
-    case .tool, .mcp: return "Check Connections and verify the action before retrying."
-    default: return "Check the chat for delivery before retrying."
-    }
+  func hint(using render: BloodRender) -> String? {
+    guard let data = try? JSONSerialization.data(withJSONObject: [
+      "stage": stage.rawValue, "outcome": outcome.rawValue, "apple": true,
+    ]) else { return nil }
+    guard let hint: String = try? project(data, using: render), !hint.isEmpty else { return nil }
+    return hint
   }
 }
 
@@ -195,7 +207,9 @@ private struct Diagnostic: Decodable {
   }
   func enqueue(_ command: [String: Any], composing: Bool = false) {
     guard let action = command as? [String: String] else { return }
-    if let run = action["runId"], let item = outbox.first(where: { $0.action["runId"] == run }) {
+    // A second tap on a pending starter or retry repeats the same intent.
+    // Explicitly composing the same text again is a separate send.
+    if !composing, let item = outbox.first(where: { $0.action == action && $0.attachment == nil }) {
       retry(item)
       return
     }
@@ -220,13 +234,6 @@ private struct Diagnostic: Decodable {
   func discard(_ item: Outgoing) {
     outbox.removeAll { $0.id == item.id }
     saveDrafts()
-  }
-  private func reconcile() {
-    guard !outbox.isEmpty else { return }
-    let messages = state["messages"] as? [[String: Any]] ?? []
-    let runs = state["runs"] as? [[String: Any]] ?? []
-    let accepted = Set(messages.compactMap { $0["clientId"] as? String } + runs.compactMap { $0["retryClientId"] as? String })
-    for item in outbox where accepted.contains(item.id) { discard(item) }
   }
   func historyMatches() -> [String: String] {
     guard !search.isEmpty else { return [:] }
@@ -254,7 +261,7 @@ private struct Diagnostic: Decodable {
       switch page {
       case "chat", "inbox", "new": "chat"
       case "apps", "trip", "pack", "expenses", "notes": "apps"
-      default: "settings"
+      default: trail.first?.page == "apps" ? "apps" : "settings"
       }
     }
     func back() {
@@ -290,6 +297,12 @@ private struct Diagnostic: Decodable {
     if pollFailed { notice = "" }
     pollFailed = false
   }
+  #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
+    var preview: PreviewImage?
+    var diagnosticHint: BloodRender { preview?.hint ?? relay_diagnostic_hint }
+  #else
+    var diagnosticHint: BloodRender { relay_diagnostic_hint }
+  #endif
   func render(run: UUID? = nil) throws {
     guard !state.isEmpty else { return }
     let start = ContinuousClock.now
@@ -297,18 +310,20 @@ private struct Diagnostic: Decodable {
     defer { record(.blood, start, rendered, run: run) }
     let data = try JSONSerialization.data(withJSONObject: [
       "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
+      "outbox": outbox.map { item in
+        ["type": item.action["type"] ?? "", "clientId": item.id,
+         "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? ""]
+      },
     ])
-    var buffer = [UInt8](repeating: 0, count: max(16384, data.count * 2))
-    let used = try data.withUnsafeBytes { bytes -> Int in
-      let input = bytes.bindMemory(to: UInt8.self).baseAddress
-      while true {
-        let size = Int(relay_view(input, data.count, &buffer, buffer.count))
-        guard size > 0 else { throw URLError(.cannotParseResponse) }
-        if size <= buffer.count { return size }
-        buffer = [UInt8](repeating: 0, count: size)
-      }
+    #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
+      let relay_view = preview?.view ?? relay_view
+    #endif
+    let next: Screen = try project(data, using: relay_view)
+    screen = next
+    if !next.confirmed.isEmpty {
+      outbox.removeAll { next.confirmed.contains($0.id) }
+      saveDrafts()
     }
-    screen = try JSONDecoder().decode(Screen.self, from: Data(buffer.prefix(used)))
     rendered = true
   }
 
@@ -365,6 +380,7 @@ private struct Diagnostic: Decodable {
       let path = mcp ? "/api/mcp" : command == nil ? "/api/state" + since : "/api/command"
       let (data, code) = try await request(path, command: command)
       if code == 204 {
+        if chat { throw URLError(.badServerResponse) }
         success = command == nil ? nil : true
         recover()
         return true
@@ -397,7 +413,6 @@ private struct Diagnostic: Decodable {
         let previous = state
         state = next
         do { try render(run: run) } catch { state = previous; throw error }
-        reconcile()
       }
       if command != nil || since.isEmpty { notice = "" }
       recover()
@@ -930,7 +945,7 @@ struct Widget: View {
           MessageText(model: model, text: row.detail, blocks: row.blocks)
         }
       }
-    } else if row.kind == "hero" || row.kind == "poster" {
+    } else if row.kind == "poster" {
       Button {
         if !row.target.isEmpty { model.open(row.target) }
       } label: {
@@ -979,12 +994,7 @@ struct Widget: View {
         HStack(spacing: 10) {
           if row.kind == "thread" { Avatar(name: row.title) }
           if row.kind == "tile" || row.kind == "card" {
-            Image(
-              systemName: [
-                "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass",
-                "notes": "book",
-              ][row.target] ?? "square"
-            ).font(.title2)
+            Image(systemName: row.appIcon).font(.title2)
           }
           if row.kind == "check" || row.kind == "choice" {
             Image(systemName: row.selected ? "checkmark.square.fill" : "square")
@@ -1491,11 +1501,7 @@ private struct BotProfile: View {
         ForEach(screen.rows.filter { $0.kind == "tile" }, id: \.target) { app in
           Button { model.open(app.target) } label: {
             VStack(alignment: .leading, spacing: 3) {
-              Image(
-                systemName: [
-                  "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass", "notes": "book",
-                ][app.target] ?? "square"
-              ).font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44)
+              Image(systemName: app.appIcon).font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44)
                 .background(
                   .white.opacity(0.1), in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                 ).padding(.bottom, 10)
@@ -1622,7 +1628,7 @@ private struct Diagnostics: View {
               if let ms = event.ms { Text("\(ms) ms") }
             }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Text("\(event.stage.rawValue) · \(event.outcome.rawValue)").font(.headline)
-            if let hint = event.hint { Text(hint).foregroundStyle(.orange).font(.callout) }
+            if let hint = event.hint(using: model.diagnosticHint) { Text(hint).foregroundStyle(.orange).font(.callout) }
             if let run = event.run {
               Text("Run \(run.uuidString.prefix(8))").font(.caption.monospaced())
             }
@@ -1674,6 +1680,9 @@ struct Root: View {
       #endif
     }.background(Color(white: 0.045)).preferredColorScheme(.dark).buttonStyle(.plain)
       .sheet(isPresented: $model.showingDiagnostics) { Diagnostics(model: model) }
+      #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
+        .task { await model.watchPreview() }
+      #endif
       .task(id: phase) {
         guard phase == .active else { return }
         await model.listen()
@@ -1740,10 +1749,10 @@ struct Root: View {
           Divider()
           VStack(alignment: .leading, spacing: 16) {
             HStack {
-              if ["trip", "expenses", "pack", "notes", "connections", "inspect"].contains(model.page) {
+              if ["trip", "expenses", "pack", "notes", "connections", "inspect", "memory", "approvals"].contains(model.page) {
                 Button("← Apps") { model.open("apps") }
               }
-              Text(model.page == "memory" ? "Saved facts" : screen.title).font(.title.bold())
+              Text(screen.title).font(.title.bold())
               if model.page == "chat", let bot = screen.bots.first(where: { $0.id == model.thread }) {
                 Button("Edit bot", systemImage: "slider.horizontal.3") { profile = bot }
                   .labelStyle(.iconOnly).help("Edit bot")
