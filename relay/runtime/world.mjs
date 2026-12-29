@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { check, host } from './world-host.mjs'
-import { load, syncDecision } from '../client/web/view.mjs'
+import { chatAction, clientStep, load, syncDecision } from '../client/web/view.mjs'
+import { submit } from '../client/commands.sim.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
 
 const { default: schedules } = await import('./dist/schedules.wasm')
@@ -22,16 +23,32 @@ export function schedule(seed) {
 // device persistence are outside the simulator; sync and rendering are not.
 function peer(name, trace) {
   let state, target = -1, outbox = [], signedOut = false
+  const apple = name !== 'web'
+  const drafts = input => clientStep('drafts', { apple, outbox, signedOut, ...input })
   function receive(input) {
     const current = state?.revision ?? -1
     const result = syncDecision({ current, target, signedOut, outbox, ...input })
-    signedOut = result.signOut
-    target = result.target
-    if (result.apply) {
-      check(input.state.revision > current, 'client applied stale revision')
-      state = input.state
+    if (input.event !== undefined) {
+      const hint = clientStep('transport', { event: 'hint', apple, signedOut, plan: result, revision: input.event })
+      check(hint.effect === 'hint', 'valid socket hint ignored')
+      target = hint.target
+    } else if (input.status !== undefined) {
+      const { effect } = clientStep('transport', { event: input.status ? 'response' : 'failure',
+        apple, signedOut, plan: result, current, status: input.status, body: true,
+        command: !!input.command, chat: !!input.chat })
+      if (effect === 'signOut') {
+        signedOut = true
+        state = undefined
+      }
+      if (effect === 'apply') {
+        check(input.state.revision > current, 'client applied stale revision')
+        state = input.state
+      }
+      if (effect === 'apply' || effect === 'accept') {
+        outbox = drafts({ event: 'settle', confirmed: result.confirmed, missing: result.missing }).outbox
+      }
+      trace.push([name, effect])
     }
-    outbox = outbox.filter(item => !result.confirmed.includes(item.clientId) && !result.missing.includes(item.clientId))
     trace.push([name, state?.revision ?? -1, target, outbox.length])
     return result
   }
@@ -39,18 +56,25 @@ function peer(name, trace) {
     receive,
     get state() { return state },
     get pending() { return outbox.length },
-    get next() { return outbox[0] },
+    get next() {
+      const intent = outbox[0]
+      const { send } = drafts({ event: 'enqueue', retry: true, intent })
+      check(send === intent.clientId, 'retry selects pending receipt')
+      return { ...chatAction(intent), clientId: send }
+    },
     queue(intent) {
-      const { send } = syncDecision({ signedOut, outbox, intent })
+      const plan = drafts({ event: 'enqueue', intent })
+      const { send } = plan
       check(send === intent.clientId, 'new intent gets its own receipt')
-      outbox.push(intent)
-      check(syncDecision({ outbox, intent: { ...intent, clientId: 'duplicate' } }).send === send,
+      outbox = plan.outbox
+      check(drafts({ event: 'enqueue', intent: { ...intent, clientId: 'duplicate' } }).send === send,
         'repeated action reuses its pending receipt')
     },
     restart() {
       state = undefined
       target = -1
-      outbox = JSON.parse(JSON.stringify(outbox))
+      const saved = drafts({ event: 'save' })
+      outbox = drafts({ event: 'restore', outbox: JSON.parse(JSON.stringify(saved.outbox)) }).outbox
     },
     screen(page = 'chat') { return view({ state, page, thread: 'scout' }) },
   }
@@ -145,7 +169,7 @@ export async function run(seed, faults) {
   for (const client of peers) client.receive({ state: await request('state'), status: 200 })
   const initial = web.state
   const compose = phone.screen().rows.find(row => row.kind === 'compose')
-  const send = { ...compose.action, text: 'Trip', clientId: 'phone-1' }
+  const { command: send } = submit(phone.state, compose, { text: 'Trip', clientId: 'phone-1' })
   phone.queue(send)
   if (fault.has(2)) world.failAlarms(1)
   let ack
@@ -168,7 +192,7 @@ export async function run(seed, faults) {
     desktop.receive({ status: 200, state: await request('state') })
     const retry = desktop.screen().rows.find(row => row.action.type === 'run.retry')
     check(retry?.action.runId === run.id, 'retry action targets failed run')
-    const command = { ...retry.action, clientId: 'desktop-1' }
+    const { command } = submit(desktop.state, retry, { clientId: 'desktop-1' })
     desktop.queue(command)
     await request('command', command)
     await restart()
@@ -179,7 +203,8 @@ export async function run(seed, faults) {
   const waiting = await request('state')
   desktop.receive({ status: 200, state: waiting })
   const mode = !fault.has(9) ? 'allow' : ['revoke', 'reject', 'race', 'reject'][fault.get(9) % 4]
-  const decision = desktop.screen('approvals').rows.find(row => row.action.approve === (mode !== 'reject'))?.action
+  const approval = desktop.screen('approvals').rows.find(row => row.action.approve === (mode !== 'reject'))
+  const { command: decision } = submit(desktop.state, approval)
   check(decision?.requestId === run.requestId && decision?.type === 'decide', 'approval bound to pending request')
   if (fault.has(8)) {
     world.failAlarms(3)
@@ -268,12 +293,13 @@ export async function run(seed, faults) {
   for (const secret of ['Trip', upstream.key, 'fake-notes', 'simulation-only']) {
     check(!JSON.stringify(events).includes(secret), 'private diagnostics')
   }
+  const rows = web.screen().rows
   await request('state', undefined, 401, { authorization: 'expired' })
   for (const client of peers) {
     const denied = client.receive({ status: 401 })
-    check(denied.signOut && !denied.pollMs && !denied.reconnectMs, 'expired session stops sync')
+    check(!client.state && denied.signOut && !denied.pollMs && !denied.reconnectMs, 'expiry clears transcript and stops sync')
     const late = client.receive({ status: 200, state: final })
-    check(late.signOut && !late.accepted, 'delayed response cannot revive session')
+    check(!client.state && late.signOut && !late.accepted, 'delayed response cannot revive session')
   }
-  return { trace, calls: upstream.calls, outcome, events, messages: final.messages, rows: web.screen().rows }
+  return { trace, calls: upstream.calls, outcome, events, messages: final.messages, rows }
 }

@@ -1,0 +1,125 @@
+namespace relay.view
+
+@derive(Copy, Eq, std.Json)
+priv enum DraftsEvent {
+    @std.Json(rename: "enqueue") Enqueue,
+    @std.Json(rename: "discard") Discard,
+    @std.Json(rename: "settle") Settle,
+    @std.Json(rename: "complete") Complete,
+    @std.Json(rename: "save") Save,
+    @std.Json(rename: "restore") Restore,
+}
+
+@derive(std.Json)
+priv struct DraftText { key: str, text: str, clientId: str = "" }
+
+// Only attachment presence crosses the boundary. Hosts retain the file by room
+// until transfer, then by receipt until confirmation or explicit discard.
+@derive(std.Json)
+priv struct DraftInput {
+    event: DraftsEvent, apple: bool = false, signedOut: bool = false,
+    outbox: Vec<Pending> = Vec.new<Pending>(), intent: Option<Pending>,
+    composing: bool = false, retry: bool = false, clientId: str = "",
+    confirmed: Vec<str> = Vec.new<str>(), missing: Vec<str> = Vec.new<str>(),
+    entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
+    composed: Vec<str> = Vec.new<str>(), accepted: bool = false,
+    visible: bool = false, error: str = "",
+}
+
+@derive(std.Json)
+priv struct DraftPlan {
+    outbox: Vec<Pending> = Vec.new<Pending>(), send: str = "", append: bool = false,
+    clear: Vec<str> = Vec.new<str>(), transfer: str = "", remove: Vec<str> = Vec.new<str>(),
+    entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
+    storage: str = "", refresh: bool = false, hideNotice: bool = false, error: str = "",
+}
+
+priv fn draftValid(item: Pending) -> bool {
+    item.clientId != "" && ((item.op == "message.send" && item.threadId != "" && item.botId != "" &&
+        (item.text != "" || item.attached)) || (item.op == "run.retry" && item.runId != ""))
+}
+
+priv fn drafts(req: DraftInput) -> DraftPlan {
+    let plan = DraftPlan {}
+    let uncertain = "Could not confirm this change. Check your connection and try again."
+    let composed = membership(req.composed)
+    let confirmed = membership(req.confirmed)
+    let missing = membership(req.missing)
+    let seen = Set.new<str>()
+    let occupied = Set.new<str>()
+    let snapshot = req.event == DraftsEvent.Save || req.event == DraftsEvent.Restore
+    for entry in req.entries {
+        if snapshot && (!entry.key.starts_with("compose:") && !entry.key.starts_with("recipient:") || entry.text == "") { continue }
+        occupied.insert(entry.key.clone())
+        if snapshot { plan.entries.push(entry.clone()) }
+    }
+    for item in req.outbox {
+        if snapshot && (!draftValid(item) || seen.contains(item.clientId)) { continue }
+        seen.insert(item.clientId.clone())
+        let key = "compose:${item.threadId}"
+        match req.event {
+            .Settle => {
+                if confirmed.contains(item.clientId) || missing.contains(item.clientId) {
+                    plan.remove.push(item.clientId.clone())
+                    if confirmed.contains(item.clientId) && composed.contains(item.clientId) {
+                        for entry in req.entries {
+                            if entry.key == key && entry.clientId == item.clientId { plan.clear.push(key.clone()) }
+                        }
+                    }
+                    continue
+                }
+            },
+            .Discard => {
+                if item.clientId == req.clientId && !item.sending {
+                    plan.remove.push(item.clientId.clone())
+                    continue
+                }
+            },
+            .Complete => {
+                if item.clientId == req.clientId && !req.accepted && !req.signedOut && !req.apple {
+                    plan.error = if req.error == "" { uncertain.clone() } else { req.error.clone() }
+                    plan.hideNotice = req.visible && item.op == "message.send"
+                    if composed.contains(item.clientId) && !occupied.contains(key) {
+                        plan.entries.push(DraftText { key: key.clone(), text: item.text.clone(), clientId: item.clientId.clone() })
+                    }
+                }
+            },
+            .Restore => {
+                if !req.apple {
+                    plan.error = uncertain.clone()
+                    if item.op == "message.send" && composed.contains(item.clientId) && !occupied.contains(key) {
+                        occupied.insert(key.clone())
+                        plan.entries.push(DraftText { key: key.clone(), text: item.text.clone(), clientId: item.clientId.clone() })
+                    }
+                }
+            },
+            .Save => {},
+            .Enqueue => {},
+        }
+        plan.outbox.push(item.clone())
+    }
+    if snapshot && req.apple { plan.files = req.files.clone() }
+    if req.event == DraftsEvent.Save && !req.signedOut {
+        plan.storage = if plan.entries.len() + plan.files.len() + plan.outbox.len() == 0 { "remove" } else { "write" }
+    }
+    if req.event == DraftsEvent.Complete { plan.refresh = req.apple && !req.accepted && !req.signedOut }
+    if req.event == DraftsEvent.Enqueue && req.intent is .Some(intent) {
+        // A retry identifies the original item, including any transferred file,
+        // by receipt. The current composer may be empty or hold another file.
+        if !req.retry && !draftValid(intent) { return move plan }
+        let decision = decide(SyncInput { signedOut: req.signedOut, intent: req.intent.clone(), state: Option.None,
+            fresh: req.apple && req.composing && !req.retry, retry: req.retry, outbox: req.outbox.clone() })
+        if decision.send == "" { return move plan }
+        plan.send = decision.send.clone()
+        plan.append = !seen.contains(plan.send)
+        if plan.append { plan.outbox.push(intent.clone()) }
+        if req.composing && !req.retry && intent.op == "message.send" && (plan.append || !req.apple) {
+            plan.clear.push("compose:${intent.threadId}")
+            if req.apple && intent.attached { plan.transfer = intent.threadId.clone() }
+        }
+    }
+    move plan
+}
+
+@export("relay_drafts")
+pub fn relay_drafts(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, drafts) }

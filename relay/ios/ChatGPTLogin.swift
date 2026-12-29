@@ -62,15 +62,18 @@ private struct AccountSection: View {
   @State private var failed = false
   @State private var unconfirmed = false
 
+  private var providerID: String { String(provider.prefix.dropLast()) }
+
   var body: some View {
+    let plan = try? clientStep("accounts", ["event": "account", "apple": true, "provider": providerID,
+      "connected": connected, "editing": editingKey, "local": model.credentials?.local == true,
+      "present": !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty])
     Section {
-      LabeledContent(provider.rawValue, value: connected ? (provider == .chatGPT ? "Connected" : "Key saved") : "Not connected")
-      if provider == .chatGPT {
-        if !connected {
-          Button("Connect ChatGPT") { login = true }
-            .sheet(isPresented: $login) { ChatGPTLogin(model: model) }
-        }
-      } else if editingKey {
+      LabeledContent(provider.rawValue, value: plan?["message"] as? String ?? "Unavailable")
+      if plan?["showLogin"] as? Bool == true {
+        Button("Connect ChatGPT") { login = true }
+          .sheet(isPresented: $login) { ChatGPTLogin(model: model) }
+      } else if plan?["edit"] as? Bool == true {
         SecureField("\(provider.rawValue) API key", text: $key).autocorrectionDisabled()
           .focused($focused).onAppear { focused = true }
           #if os(iOS)
@@ -78,20 +81,19 @@ private struct AccountSection: View {
           #endif
         Button("Save key") {
           update(key.trimmingCharacters(in: .whitespacesAndNewlines))
-        }.disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }.disabled(plan?["save"] as? Bool != true)
         Button("Cancel") { key = ""; editingKey = false }
-      } else {
-        Button(connected ? "Replace key" : "Add key") { editingKey = true }
+      } else if let label = plan?["label"] as? String, !label.isEmpty {
+        Button(label) { editingKey = true }
       }
-      if connected && !editingKey {
+      if plan?["showDisconnect"] as? Bool == true {
         Button("Disconnect \(provider.rawValue)", role: .destructive) { confirming = true }
           .confirmationDialog("Disconnect \(provider.rawValue) for all workspace devices?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { update(nil) }
           }
       }
     } footer: {
-      if provider == .chatGPT {
-        let retention = model.credentials?.local == true ? "Your local host saves this login on disk." : "Sign in again if the workspace restarts."
+      if let retention = plan?["retention"] as? String, !retention.isEmpty {
         Text("\(provider.billing) \(retention)")
       } else { Text(provider.billing) }
     }.alert("Couldn’t confirm the account change", isPresented: $failed) {
@@ -110,21 +112,24 @@ private struct AccountSection: View {
     Task {
       defer { saving = false }
       do {
-        var url = model.access.origin.appending(path: "api/credential")
-        if provider != .chatGPT { url.append(path: String(provider.prefix.dropLast())) }
+        let action = value == nil ? "remove" : "save"
+        let plan = try clientStep("accounts", ["event": "credential", "action": action, "provider": providerID,
+          "present": value?.isEmpty == false])
+        guard plan["effect"] as? String == "request", let path = plan["path"] as? String,
+          let url = URL(string: model.base + path) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
-        request.httpMethod = value == nil ? "DELETE" : "POST"
+        request.httpMethod = plan["method"] as? String
         if let value {
           request.setValue("application/json", forHTTPHeaderField: "Content-Type")
           request.httpBody = try JSONEncoder().encode(["key": value])
         }
         let (data, response) = try await model.access.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
-        else { throw URLError(.badServerResponse) }
+        let result = try clientStep("accounts", ["event": "changed", "action": action, "provider": providerID,
+          "status": (response as? HTTPURLResponse)?.statusCode ?? 0,
+          "revoked": (try? JSONDecoder().decode([String: Bool].self, from: data))?["revoked"] == true])
+        guard result["effect"] as? String != "failed" else { throw URLError(.badServerResponse) }
         await model.refreshCredential()
-        if provider == .chatGPT {
-          unconfirmed = try JSONDecoder().decode([String: Bool].self, from: data)["revoked"] != true
-        }
+        unconfirmed = result["effect"] as? String == "warn"
       } catch { failed = true }
     }
   }
@@ -169,10 +174,10 @@ struct ChatGPTLogin: View {
             ProgressView("Waiting for ChatGPT…")
             Text("Finish in your browser. Relay will reopen automatically.").foregroundStyle(.secondary)
             Link("Reopen browser", destination: authorization)
-            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
           }.padding(32).onAppear { NSWorkspace.shared.open(authorization) }
         #else
-          AuthorizationBrowser(url: authorization) { if !finishing { stop(); dismiss() } }.ignoresSafeArea()
+          AuthorizationBrowser(url: authorization, cancel: cancel).ignoresSafeArea()
         #endif
       } else if failure {
         ContentUnavailableView {
@@ -181,19 +186,22 @@ struct ChatGPTLogin: View {
           Text("Your messages are still here. Try signing in again.")
         } actions: {
           Button("Try again") { failure = false; attempt = UUID() }
-          Button("Cancel") { dismiss() }
+          Button("Cancel", action: cancel)
         }
       } else {
         VStack(spacing: 16) {
           ProgressView(finishing ? "Finishing sign-in…" : "Opening ChatGPT…")
-          if !finishing { Button("Cancel") { stop(); dismiss() } }
+          if !finishing { Button("Cancel", action: cancel) }
         }.padding(32)
       }
     }.interactiveDismissDisabled(finishing).task(id: attempt) {
       do {
-        let data = try await post("login", body: [:])
+        let plan = try clientStep("accounts", ["event": "credential", "action": "login"])
+        guard let delay = plan["delay"] as? Int else { throw URLError(.badServerResponse) }
+        let (data, status) = try await post(plan, body: [:])
         guard let url = try JSONDecoder().decode([String: URL].self, from: data)["url"],
-          url.scheme == "https", url.host == "auth.openai.com",
+          try clientStep("accounts", ["event": "login", "action": "login", "apple": true, "status": status, "present": true,
+            "secure": url.scheme == "https", "trusted": url.host == "auth.openai.com"])["effect"] as? String == "authorize",
           let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "state" })?.value else { throw URLError(.badURL) }
         try Task.checkCancellation()
@@ -216,12 +224,19 @@ struct ChatGPTLogin: View {
         }
         listener = server
         server.start(queue: .main)
-        try await Task.sleep(for: .seconds(600))
+        try await Task.sleep(for: .milliseconds(delay))
         if listener === server { stop(); failure = true }
       } catch {
         if !Task.isCancelled { stop(); failure = true }
       }
     }.onDisappear { stop() }
+  }
+
+  private func cancel() {
+    guard let plan = try? clientStep("accounts", ["event": "login", "action": "cancel", "apple": true,
+      "finishing": finishing]), plan["effect"] as? String == "dismiss" else { return }
+    stop()
+    dismiss()
   }
 
   private func stop() {
@@ -230,14 +245,14 @@ struct ChatGPTLogin: View {
     authorization = nil
   }
 
-  private func post(_ path: String, body: [String: String]) async throws -> Data {
-    var request = URLRequest(url: model.access.origin.appending(path: "api/credential/" + path))
-    request.httpMethod = "POST"
+  private func post(_ plan: [String: Any], body: [String: String]) async throws -> (Data, Int) {
+    guard let path = plan["path"] as? String, let url = URL(string: model.base + path) else { throw URLError(.badURL) }
+    var request = URLRequest(url: url)
+    request.httpMethod = plan["method"] as? String
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONEncoder().encode(body)
     let (data, response) = try await model.access.data(for: request)
-    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-    return data
+    return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
   }
 
   private func receive(_ connection: NWConnection, state: String, bytes: Data = Data()) {
@@ -250,17 +265,23 @@ struct ChatGPTLogin: View {
           return receive(connection, state: state, bytes: data)
         }
         let fields = String(decoding: data[..<end.lowerBound], as: UTF8.self).split(separator: " ")
-        guard listener != nil, fields.count == 3, fields[0] == "GET", fields[1].hasPrefix("/auth/callback?"),
+        guard fields.count == 3, fields[0] == "GET", fields[1].hasPrefix("/auth/callback?"),
           let callback = URLComponents(string: "http://127.0.0.1:1455" + fields[1]),
-          callback.queryItems?.first(where: { $0.name == "state" })?.value == state,
+          let plan = try? clientStep("accounts", ["event": "credential", "action": "callback", "apple": true,
+            "active": listener != nil, "matches": callback.queryItems?.first(where: { $0.name == "state" })?.value == state]),
+          plan["effect"] as? String == "request",
           let url = callback.string else { return connection.cancel() }
         finishing = true
         stop()
-        do {
-          _ = try await post("callback", body: ["url": url])
-          await model.refreshCredential()
-        } catch { failure = true }
-        let result = failure ? "Sign-in failed. Return to Relay to try again." : "ChatGPT connected. You can close this tab."
+        let response = try? await post(plan, body: ["url": url])
+        guard let next = try? clientStep("accounts", ["event": "login", "action": "callback",
+          "apple": true, "status": response?.1 ?? 0]), let result = next["message"] as? String else {
+          failure = true
+          finishing = false
+          return connection.cancel()
+        }
+        failure = next["effect"] as? String != "complete"
+        if !failure { await model.refreshCredential() }
         connection.send(content: Data("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\(result)".utf8), completion: .contentProcessed { _ in connection.cancel() })
         #if os(macOS)
           NSApp.activate(ignoringOtherApps: true)

@@ -1,4 +1,4 @@
-import { load, syncDecision } from './view.mjs'
+import { chatAction, load, syncDecision, clientStep } from './view.mjs'
 import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
 
@@ -6,29 +6,30 @@ const $ = (selector) => document.querySelector(selector)
 const drafts = new Map()
 const outbox = new Map()
 const storageKey = 'relay.chat.v1'
-const uncertain = 'Could not confirm this change. Check your connection and try again.'
 
-// Keep the wire shape explicit: never persist other forms, server errors or arbitrary commands.
-function chatAction({ type, threadId, botId, text, runId }) {
-  if (type === 'run.retry' && typeof runId === 'string') return { type, runId }
-  if (type === 'message.send' && [threadId, botId, text].every((v) => typeof v === 'string'))
-    return { type, threadId, botId, text }
+function draftState() {
+  return {
+    signedOut,
+    entries: Array.from(drafts, ([key, value]) => ({ key,
+      text: typeof value === 'string' ? value : value.text ?? '', clientId: value.clientId ?? '' })),
+    outbox: Array.from(outbox.values(), entry => entry.command),
+    composed: Array.from(outbox.values()).filter(entry => entry.draftKey).map(entry => entry.command.clientId),
+  }
 }
 
 function saveChat() {
   try {
-    const compose = []
-    const recipients = []
-    const pending = []
-    for (const [key, value] of drafts) {
-      if (key.startsWith('compose:') && value.text) compose.push([key, value.text, value.clientId])
-      if (key.startsWith('recipient:')) recipients.push([key, value])
-    }
-    for (const { action, command, draftKey } of outbox.values())
-      pending.push([chatAction(action), command.clientId, !!draftKey])
-    if (compose.length || recipients.length || pending.length)
+    const current = draftState()
+    const plan = clientStep('drafts', { event: 'save', ...current })
+    if (plan.storage === 'write') {
+      const compose = [], recipients = []
+      for (const { key, text, clientId } of plan.entries) {
+        if (key.startsWith('recipient:')) recipients.push([key, text])
+        else compose.push([key, text, clientId || null])
+      }
+      const pending = plan.outbox.map(item => [chatAction(item), item.clientId, current.composed.includes(item.clientId)])
       sessionStorage.setItem(storageKey, JSON.stringify({ compose, recipients, pending }))
-    else sessionStorage.removeItem(storageKey)
+    } else if (plan.storage === 'remove') sessionStorage.removeItem(storageKey)
     return true
   } catch {
     // setItem is atomic. Keep the last durable snapshot and the newer text in memory.
@@ -36,27 +37,35 @@ function saveChat() {
   }
 }
 
-try {
-  const saved = JSON.parse(sessionStorage.getItem(storageKey))
-  if (saved) {
-    for (const [key, text, clientId] of saved.compose)
-      if (key.startsWith('compose:') && typeof text === 'string') drafts.set(key, { text, clientId })
-    for (const [key, id] of saved.recipients)
-      if (key.startsWith('recipient:') && typeof id === 'string') drafts.set(key, id)
-    for (const [raw, clientId, composed] of saved.pending) {
-      const action = chatAction(raw)
-      if (!action || typeof clientId !== 'string' || !clientId) continue
-      const draftKey =
-        composed && action.type === 'message.send' ? `compose:${action.threadId}` : undefined
-      const command = { ...action, clientId }
-      if (draftKey && (!drafts.has(draftKey) || drafts.get(draftKey).clientId === clientId))
-        drafts.set(draftKey, command)
-      outbox.set(clientId, { action, command, draftKey, error: uncertain })
+function restoreChat() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey))
+    if (!saved) return
+    // Decode v1 tuples individually so a bad field cannot hide unrelated drafts.
+    const tuples = rows => Array.isArray(rows) ? rows.filter(Array.isArray) : []
+    const entries = [], pending = [], composed = []
+    for (const [key, text, id] of [...tuples(saved.compose), ...tuples(saved.recipients)]) {
+      if (typeof key === 'string' && typeof text === 'string')
+        entries.push({ key, text, clientId: typeof id === 'string' ? id : '' })
     }
+    for (const [raw, clientId, typed] of tuples(saved.pending)) {
+      const action = chatAction(raw ?? {})
+      if (!action || typeof clientId !== 'string') continue
+      pending.push({ ...action, clientId })
+      if (typed) composed.push(clientId)
+    }
+    const plan = clientStep('drafts', { event: 'restore', composed, entries, outbox: pending })
+    for (const { key, text, clientId } of plan.entries)
+      drafts.set(key, key.startsWith('recipient:') ? text : { text, clientId })
+    for (const item of plan.outbox) {
+      const action = chatAction(item)
+      const draftKey = composed.includes(item.clientId) && action.threadId ? `compose:${action.threadId}` : undefined
+      outbox.set(item.clientId, { action, command: { ...action, clientId: item.clientId }, draftKey, error: plan.error })
+    }
+  } catch {
+    drafts.clear()
+    outbox.clear()
   }
-} catch {
-  drafts.clear()
-  outbox.clear()
 }
 
 let view,
@@ -98,49 +107,37 @@ function setup(servers) {
   for (const name of servers) server.add(new Option(name, name))
   node.onchange = (event) => {
     if (event.target !== transport && event.target !== auth) return
-    const local = transport.value === 'stdio'
+    const plan = clientStep('accounts', { event: 'setup', transport: transport.value, auth: auth.value })
     const fieldset = node.querySelector('fieldset')
-    fieldset.disabled = fieldset.hidden = local
-    server.parentElement.hidden = !local
+    fieldset.disabled = fieldset.hidden = plan.local
+    server.parentElement.hidden = !plan.local
     credential.value = ''
-    credential.required = ['headers', 'bearer'].includes(auth.value)
-    credential.parentElement.hidden = auth.value === 'none'
-    credential.previousElementSibling.textContent =
-      {
-        bearer: 'Bearer token',
-        headers: 'Headers as a JSON object',
-        oauth: 'OAuth client ID (optional)',
-      }[auth.value] ?? ''
+    credential.required = plan.required
+    credential.parentElement.hidden = !plan.label
+    credential.previousElementSibling.textContent = plan.label
   }
   node.onsubmit = async (event) => {
     event.preventDefault()
-    const method = { type: auth.value }
-    const target =
-      transport.value === 'stdio'
-        ? { type: 'stdio', server: server.value }
-        : { type: 'http', url: endpoint.value, auth: method }
-    if (target.type === 'http') {
-      if (method.type === 'oauth' && credential.value) method.clientId = credential.value
-      if (method.type === 'bearer') method.token = credential.value
-      if (method.type === 'headers') {
-        try {
-          const headers = JSON.parse(credential.value)
-          if (
-            !headers ||
-            Array.isArray(headers) ||
-            typeof headers !== 'object' ||
-            Object.values(headers).some((value) => typeof value !== 'string')
-          )
-            throw Error()
-          method.headers = headers
-        } catch {
-          $('#notice').textContent = 'Use a JSON object with text header values.'
-          return
-        }
-      }
+    let headers
+    if (auth.value === 'headers') {
+      try { headers = JSON.parse(credential.value) } catch { /* Invalid shape below. */ }
     }
+    const plan = clientStep('accounts', { event: 'setup', transport: transport.value, auth: auth.value,
+      present: !!credential.value, object: !!headers && typeof headers === 'object' && !Array.isArray(headers),
+      textValues: Object.values(headers ?? {}).every(value => typeof value === 'string') })
+    if (plan.effect !== 'connect') {
+      $('#notice').textContent = plan.message
+      return
+    }
+    const method = { type: auth.value }
+    if (plan.field) method[plan.field] = plan.field === 'headers' ? headers : credential.value
+    const target = plan.local ? { type: plan.target, server: server.value }
+      : { type: plan.target, url: endpoint.value, auth: method }
     credential.value = ''
-    if (await request({ type: 'connect', name: label.value.trim(), target }, true)) node.reset()
+    if (await request({ type: plan.effect, name: label.value.trim(), target }, true)) {
+      node.reset()
+      node.onchange({ target: transport })
+    }
   }
   return node
 }
@@ -148,6 +145,7 @@ function setup(servers) {
 function profile(bot) {
   const node = el('details', 'profile')
   const key = `profile:${bot.id}`
+  node.id = key
   const draft = drafts.get(key)
   node.open = !!draft
   const editor = el('form', 'setup')
@@ -162,15 +160,16 @@ function profile(bot) {
   }
   editor.append($('#modelSettings').content.cloneNode(true))
   const { provider, model } = editor.elements
-  const saved = bot.model ?? ''
-  provider.value = draft?.provider ?? saved.match(/^(zen:|anthropic:)/)?.[0] ?? ''
-  model.value = draft?.model ?? saved.slice(provider.value.length)
+  const saved = draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' })
+  provider.value = saved.provider
+  model.value = saved.model
   function selectModels() {
+    const fields = clientStep('forms', { event: 'model', provider: provider.value })
     const id = provider.value.slice(0, -1) || 'chatgpt'
     const list = $(`#${id}-models`)
     model.setAttribute('list', list.id)
-    model.required = !!provider.value
-    model.maxLength = 128 - provider.value.length
+    model.required = fields.required
+    model.maxLength = fields.limit
     model.placeholder = model.required ? `e.g. ${list.options[0].value}` : 'Default model'
   }
   selectModels()
@@ -183,12 +182,17 @@ function profile(bot) {
   editor.onsubmit = async (event) => {
     event.preventDefault()
     const sent = drafts.get(key)
-    const { provider, model, ...fields } = Object.fromEntries(new FormData(editor))
-    if (await request({ type: 'bot.update', botId: bot.id, ...fields, model: provider + model })) {
-      if (drafts.get(key) !== sent) return
+    const { name, ...fields } = Object.fromEntries(new FormData(editor))
+    const result = clientStep('forms', { event: 'submit', kind: 'profile', busy,
+      action: { botId: bot.id }, text: name, ...fields })
+    if (result.notice) $('#notice').textContent = result.notice
+    if (!result.command) return
+    const accepted = await request(result.command)
+    const done = clientStep('forms', { event: 'complete', kind: 'profile', accepted, unchanged: drafts.get(key) === sent })
+    if (done.clear) {
       drafts.delete(key)
-      node.open = false
-      $('#notice').textContent = 'Profile saved.'
+      document.getElementById(key)?.removeAttribute('open')
+      $('#notice').textContent = done.notice
     }
   }
   editor.append(el('button', 'primary', 'Save profile'))
@@ -197,19 +201,18 @@ function profile(bot) {
 }
 
 function form(row, bots) {
-  const { kind, title, field, action } = row
-  const key = kind === 'compose' ? `compose:${action.threadId}` : JSON.stringify(action)
+  const { kind, title, action, recipients, editorKey: key } = row
   const node = el('form', kind)
-  const add = action.type === 'pack.add' || action.type === 'expense.add'
-  if (add) node.dataset.add = action.type
+  node.id = key
+  const ids = kind === 'group' ? bots.map(bot => bot.id) : []
+  let members = clientStep('forms', { event: 'select', bots: ids, members: drafts.get(key)?.members }).members
+  node.onreset = () => { members = [] }
   const input = el(['compose', 'editor', 'call'].includes(kind) ? 'textarea' : 'input', '')
   input.placeholder = input.ariaLabel = title
   input.value = drafts.get(key)?.text ?? row.detail
   let cost
   input.oninput = () => {
-    drafts.set(key, add
-      ? { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent }
-      : { text: input.value })
+    drafts.set(key, { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent, members })
     if (kind === 'compose') {
       saveChat()
       if ($('#search').value) filter()
@@ -222,6 +225,11 @@ function form(row, bots) {
       const checkbox = el('input', '')
       checkbox.type = 'checkbox'
       checkbox.value = bot.id
+      checkbox.checked = members.includes(bot.id)
+      checkbox.onchange = () => {
+        members = clientStep('forms', { event: 'select', bots: ids, members, toggle: bot.id }).members
+        input.oninput()
+      }
       label.prepend(checkbox)
       node.append(label)
     }
@@ -231,9 +239,9 @@ function form(row, bots) {
     for (const id of row.recipients)
       select.add(new Option(bots.find((b) => b.id === id)?.name ?? id, id))
     const recipient = drafts.get(`recipient:${action.threadId}`)
-    if (row.recipients.includes(recipient)) select.value = recipient
+    select.value = clientStep('forms', { event: 'select', recipients, recipient }).recipient
     select.onchange = () => {
-      drafts.set(`recipient:${action.threadId}`, select.value)
+      drafts.set(`recipient:${action.threadId}`, clientStep('forms', { event: 'select', recipients, recipient: select.value }).recipient)
       saveChat()
     }
     node.append(select)
@@ -271,39 +279,25 @@ function form(row, bots) {
   node.append(button)
   node.onsubmit = async (e) => {
     e.preventDefault()
-    if (input.required && !input.value.trim()) return
-    const command = { ...action, [field]: input.value }
-    if (kind === 'call') {
-      try {
-        command.args = JSON.parse(input.value)
-        if (!command.args || typeof command.args !== 'object' || Array.isArray(command.args))
-          throw Error()
-      } catch {
-        $('#notice').textContent = 'Arguments must be a JSON object.'
-        return
-      }
-    }
-    if (kind === 'group') command.botIds = [...node.querySelectorAll(':checked')].map((x) => x.value)
-    if (cost) command.cost = cost.valueAsNumber
-    if (row.recipients.length > 1) command.botId = node.querySelector('select').value
-    if (kind === 'compose') return send(command, key, input)
-    if (add) {
-      if (saving()) return
-      const previous = drafts.get(key)?.intent
-      command.clientId = previous && previous.label === command.label && previous.cost === command.cost
-        ? previous.clientId
-        : crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+    const { command, effect, notice } = clientStep('forms', { event: 'submit', kind, action, busy,
+      text: input.value, amount: cost?.value, members, bots: ids, recipients,
+      recipient: node.querySelector('select')?.value, previous: drafts.get(key)?.intent,
+      clientId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-') })
+    if (notice) $('#notice').textContent = notice
+    if (!command) return
+    if (effect === 'send') return send(command, input)
+    if (command.clientId)
       drafts.set(key, { text: input.value, amount: cost?.value, intent: command })
-    }
     const sent = drafts.get(key)
-    if (!(await request(command, kind === 'call'))) return
+    const accepted = await request(command, effect === 'mcp')
     const current = drafts.get(key)
-    if (current?.intent === command) delete current.intent
-    if (current === sent) {
+    const done = clientStep('forms', { event: 'complete', kind, action, accepted, unchanged: current === sent,
+      clientId: command.clientId, currentId: current?.intent?.clientId })
+    if (done.retire) delete current.intent
+    if (done.clear) {
       drafts.delete(key)
-      // Adding the first item can move the form to a different row during render.
-      if (add) $(`form[data-add="${action.type}"]`)?.reset()
-      else if (kind !== 'editor') node.reset()
+      // Sync can move or replace the submitting form before it returns.
+      if (done.reset) document.getElementById(key)?.reset()
     }
   }
   return node
@@ -312,15 +306,16 @@ function form(row, bots) {
 function widget(r, bots) {
   if (r.kind === 'profile') return profile(r.bot)
   if (r.kind === 'pending') {
-    const { command, error, action, draftKey } = r.entry
+    const { command, error, action } = r.entry
     const bubble = el('div', 'mine pending', command.text ?? 'Retry run')
     bubble.append(el('small', '', error || 'Sending…'))
     if (error) {
       const retry = el('button', '', 'Retry send')
-      retry.onclick = () => send(action, draftKey, undefined, command.clientId)
+      retry.onclick = () => send(action, undefined, command.clientId)
       const dismiss = el('button', '', 'Dismiss')
       dismiss.onclick = () => {
-        outbox.delete(r.key)
+        const plan = clientStep('drafts', { event: 'discard', ...draftState(), clientId: r.key })
+        for (const key of plan.remove) outbox.delete(key)
         saveChat()
         renderOutbox()
       }
@@ -347,26 +342,25 @@ function widget(r, bots) {
     menu.onchange = async () => {
       const mode = menu.value
       menu.value = detail
-      await request({ ...action, mode }, true)
+      await submitAction(mode)
     }
     label.append(menu)
     return label
   }
   const link = kind === 'thread' || target
   const node = el(link ? 'a' : action.type ? 'button' : 'div', kind)
-  if (link) node.href = kind === 'thread' ? '#chat/' + encodeURIComponent(r.key) : '#' + target
-  if (target === 'inspect')
-    node.href +=
-      '/' + encodeURIComponent(r.key) + (kind === 'toolEntry' ? '/' + encodeURIComponent(title) : '')
-  if (action.type)
-    node.onclick = () => {
-      if (action.type === 'message.send' || action.type === 'run.retry') return send(action)
-      if (kind === 'fixture')
-        return request({ ...action, name: 'Demo tools', target: { type: 'fixture' } }, true)
-      if (action.type === 'disconnect' && !confirm('Disconnect this server and remove bot access?'))
-        return
-      return request(action, kind === 'mcp')
+  if (link) node.href = clientStep('navigation', { event: 'link', kind, target, key: r.key, title }).href
+  function submitAction(mode, confirmed = false) {
+    const { effect, command, notice } = clientStep('forms', { event: 'submit', kind, action, selected, mode, confirmed, busy })
+    if (effect === 'confirm') {
+      if (confirm('Disconnect this server and remove bot access?')) return submitAction(mode, true)
+      return
     }
+    if (effect === 'send') return send(command)
+    if (command) return request(command, effect === 'mcp')
+    if (notice) $('#notice').textContent = notice
+  }
+  if (action.type) node.onclick = () => submitAction()
   if (kind === 'thread') {
     node.dataset.focusKey = node.href
     node.ariaCurrent = String(selected)
@@ -411,11 +405,12 @@ function widget(r, bots) {
     copy.ariaLabel = `Copy message from ${kind === 'mine' ? 'you' : title}`
     copy.onclick = async () => {
       try {
-        await navigator.clipboard.writeText(detail)
-        copy.textContent = 'Copied'
-        setTimeout(() => (copy.textContent = 'Copy'), 1600)
+        await navigator.clipboard.writeText(clientStep('messages', { event: 'copy', text: detail }).value)
+        const result = clientStep('messages', { event: 'clipboard', ok: true })
+        copy.textContent = result.value
+        setTimeout(() => (copy.textContent = 'Copy'), result.delay)
       } catch {
-        $('#notice').textContent = 'Clipboard unavailable. Select the message text to copy it.'
+        $('#notice').textContent = clientStep('messages', { event: 'clipboard', ok: false }).value
       }
     }
     text.append(copy)
@@ -449,74 +444,65 @@ function sync(parent, rows, bots) {
 }
 
 function filter() {
-  const q = $('#find').value.toLowerCase()
-  for (const tile of document.querySelectorAll('.tile,.manage'))
-    tile.hidden = page === 'apps' && !!q && !tile.textContent.toLowerCase().includes(q)
-  const query = $('#search').value.trim().normalize()
-  // Match on the text we slice: lowercasing can change its length (e.g. İ).
-  const pattern = query && new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu')
-  function snippet(value) {
-    const text = value.normalize()
-    const position = text.search(pattern)
-    if (position < 0) return
-    const start = Math.max(0, position - 20)
-    return start ? '…' + text.slice(start).replace(/^[\uDC00-\uDFFF]/, '') : text
-  }
-  const matches = new Map()
-  if (pattern && state)
-    for (const { threadId, text, attachment } of state.messages) {
-      const match = snippet(text) ?? (attachment && snippet(attachment.name))
-      if (match) matches.set(threadId, match)
-    }
-  for (const entry of $('#inbox').children) {
-    const draft = drafts.get(`compose:${entry.threadId}`)?.text
-    const draftMatch = pattern && draft && snippet(draft)
-    const match = draftMatch ? `Draft: ${draftMatch}` : matches.get(entry.threadId)
-    const preview = match ?? entry.preview
+  if (!view) return
+  const tiles = [...document.querySelectorAll('.tile,.manage')]
+  const entries = [...$('#inbox').children]
+  const query = $('#search').value.normalize()
+  const { show, visible, snippets } = clientStep('navigation', {
+    event: 'search', current: { page }, query, find: $('#find').value,
+    items: tiles.map(tile => ({ kind: tile.className, title: tile.textContent })),
+    rooms: entries.map(entry => ({
+      key: entry.threadId, title: entry.querySelector('b').textContent.normalize(),
+      draft: drafts.get(`compose:${entry.threadId}`)?.text?.normalize(),
+    })),
+    messages: query && state ? state.messages.map(({ threadId, text, attachment }) => ({
+      threadId, text: text.normalize(), file: attachment?.name.normalize(),
+    })) : [],
+  })
+  tiles.forEach((tile, i) => { tile.hidden = !show[i] })
+  for (const [i, entry] of entries.entries()) {
+    const preview = snippets[i] || entry.preview
     const span = entry.querySelector('.copy span')
     if (span.textContent !== preview) span.textContent = preview
-    entry.hidden = !!pattern && !match && !pattern.test(entry.querySelector('b').textContent.normalize())
+    entry.hidden = !visible[i]
   }
 }
 
 function render(trace) {
   if (!state) return
-  let [route, id, tool] = location.hash.slice(1).split('/')
-  if (route === 'apps' && id) route = id
-  if (route === 'chat' && id) thread = decodeURIComponent(id)
-  page = route || 'chat'
-  const chat = page === 'chat' || page === 'inbox'
-  const library = ['apps', 'trip', 'expenses', 'pack', 'notes', 'connections', 'inspect', 'memory', 'approvals'].includes(page)
+  const hash = location.hash.slice(1)
+  const nav = clientStep('navigation', { event: 'hash', target: hash, previous: lastRoute, thread })
+  page = nav.route.page
+  thread = nav.thread
+  const chat = nav.section === 'chat'
+  const library = nav.section === 'apps'
   const start = performance.now()
   let screen
   idle = false
   try {
-    screen = view({
-      state,
-      page,
-      thread,
-      connection: decodeURIComponent(id ?? ''),
-      tool: decodeURIComponent(tool ?? ''),
-    })
+    screen = view({ state, thread, ...nav.route })
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
   const scroll = $('#scroll')
-  const changed = lastRoute !== location.hash
+  const changed = nav.changed
   const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
-  if (changed) {
-    $('#find').value = ''
-    scroll.scrollTop = 0
+  if (nav.clearFind) $('#find').value = ''
+  if (changed) scroll.scrollTop = 0
+  lastRoute = hash
+  if (nav.showSettings) {
+    history.replaceState(null, '', nav.href)
+    lastRoute = location.hash.slice(1)
+    preferences.showModal()
   }
-  lastRoute = location.hash
   $('main').hidden = false
   $('main').className = (library ? 'library ' : '') + page
   $('#apps').ariaCurrent = String(library)
   $('#messages').ariaCurrent = String(chat)
-  $('#messages').href = '#chat/' + encodeURIComponent(thread)
+  $('#messages').href = nav.href
   $('#approvals').textContent = 'Approvals' + (screen.pending ? ` (${screen.pending})` : '')
   $('#settings').textContent = screen.pending ? `Settings (${screen.pending})` : 'Settings'
-  $('#back').href = library ? '#apps' : '#inbox'
+  $('#back').href = nav.back
   $('h1').textContent = screen.title
   $('#find').hidden = page !== 'apps'
   $('#profiles').hidden = page !== 'new'
@@ -559,36 +545,41 @@ function renderOutbox() {
   filter()
 }
 
-function finishSend(key, entry) {
-  if (entry.trace && !entry.trace.run) {
-    const message = state.messages.find((m) => m.clientId === entry.command.clientId)
-    if (message) entry.trace.run = uuid(state.runs.find((r) => r.messageId === message.id)?.id)
+function settleDrafts({ confirmed, missing }) {
+  const plan = clientStep('drafts', { event: 'settle', ...draftState(), confirmed, missing })
+  if (!plan.remove.length) return
+  for (const key of plan.remove) {
+    const { trace } = outbox.get(key)
+    if (trace && !trace.run) {
+      trace.run = uuid(clientStep('debug', { event: 'correlate', clientId: key, messages: state.messages, after: state.runs }).run)
+    }
+    outbox.delete(key)
   }
-  outbox.delete(key)
-  // A revision can confirm delivery after a lost POST response. Only remove
-  // the draft we restored, never text typed while the request was in flight.
-  if (drafts.get(entry.draftKey) === entry.command) {
-    drafts.delete(entry.draftKey)
-    if (thread === entry.command.threadId && $('.compose')) $('.compose textarea').value = ''
+  for (const key of plan.clear) {
+    drafts.delete(key)
+    if (key === `compose:${thread}` && $('.compose')) $('.compose textarea').value = ''
   }
+  saveChat()
+  renderOutbox()
 }
 
 function saving() {
-  if (busy) $('#notice').textContent = 'Another change is saving. Try again in a moment.'
-  return busy
+  const plan = clientStep('transport', { event: 'begin', command: true, signedOut, busy })
+  if (plan.notice) $('#notice').textContent = plan.notice
+  return plan.effect === 'stop'
 }
 
-async function send(action, draftKey, input, retryId) {
+async function send(action, input, retryId) {
   if (saving()) return
   const clientId = retryId ?? crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
-  const { send: key } = decide({ intent: { ...action, clientId }, retry: !!retryId,
-    outbox: Array.from(outbox.values(), entry => entry.command) })
+  const { send: key, clear } = clientStep('drafts', { event: 'enqueue', ...draftState(),
+    intent: { ...action, clientId }, retry: !!retryId, composing: !!input })
   if (!key) return
-  const entry = outbox.get(key) ?? { action, draftKey, command: { ...action, clientId: key } }
-  if (input) {
-    entry.draftKey = draftKey
+  const entry = outbox.get(key) ?? { action, command: { ...action, clientId: key } }
+  for (const cleared of clear) {
+    entry.draftKey = cleared
     input.value = ''
-    drafts.delete(draftKey)
+    drafts.delete(cleared)
     input.focus()
   }
   entry.error = ''
@@ -600,14 +591,16 @@ async function send(action, draftKey, input, retryId) {
   entry.trace ??= { run: uuid(entry.command.runId) }
   const ok = await request(entry.command, false, entry.trace)
   if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
-  if (ok || outbox.get(key) !== entry) return
-  entry.error = $('#notice').textContent
-  if (action.type === 'message.send' && action.threadId === thread && $('.compose'))
-    $('#notice').textContent = ''
-  if (draftKey && !drafts.has(draftKey)) {
-    drafts.set(draftKey, entry.command)
+  const visible = action.threadId === thread && !!$('.compose')
+  const plan = clientStep('drafts', { event: 'complete', ...draftState(), clientId: key,
+    accepted: ok, visible, error: $('#notice').textContent })
+  if (!plan.error) return
+  entry.error = plan.error
+  if (plan.hideNotice) $('#notice').textContent = ''
+  for (const { key, text, clientId } of plan.entries) {
+    drafts.set(key, { text, clientId })
     saveChat()
-    if (thread === action.threadId && $('.compose')) $('.compose textarea').value = action.text
+    if (visible) $('.compose textarea').value = text
   }
   renderOutbox()
 }
@@ -617,30 +610,34 @@ function decide(input) {
     connected: socket?.readyState === 1, ...input })
 }
 
+function feedback(plan) {
+  if (['clearAll', 'clear', 'notice'].includes(plan.feedback)) $('#notice').textContent = plan.notice
+  if (['clearAll', 'syncError', 'recover'].includes(plan.feedback)) $('#syncError').textContent = plan.notice
+}
+
 async function request(command, mcp = false, trace = {}) {
-  if (signedOut || (command && saving())) return false
-  const action = command ? chatAction(command) : undefined
+  const input = { command: !!command, op: command?.type, client: !!command?.clientId, mcp, current: state?.revision }
+  const begin = clientStep('transport', { event: 'begin', ...input, signedOut, busy })
+  feedback(begin)
+  if (begin.effect !== 'request') return false
+  input.chat = begin.chat
   const responsePlan = (status, next) => decide({
-    status, command: !!command, chat: !!action,
-    clientId: action ? command.clientId : undefined,
+    status, command: !!command, chat: begin.chat,
+    clientId: begin.chat ? command.clientId : undefined,
     state: next,
-    outbox: (next || action) && Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
-      ({ type, clientId, threadId, runId })),
+    outbox: (next || begin.chat) ? Array.from(outbox.values(), ({ command: { type, clientId, threadId, runId } }) =>
+      ({ type, clientId, threadId, runId })) : undefined,
   })
-  if (command) busy = true
+  if (begin.exclusive) busy = true
   const start = performance.now()
   let synced = false, unchanged = false
   try {
     const response = await fetch(
-      mcp
-        ? '/api/mcp'
-        : command
-          ? '/api/command'
-          : '/api/state' + (state ? `?since=${state.revision}` : ''),
+      begin.path,
       {
         cache: 'no-store',
         redirect: 'error',
-        signal: AbortSignal.timeout(mcp ? 90000 : 20000),
+        signal: AbortSignal.timeout(begin.ms),
         ...(command && {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -648,9 +645,21 @@ async function request(command, mcp = false, trace = {}) {
         }),
       },
     )
-    if (signedOut) return false
-    const plan = responsePlan(response.status)
-    if (plan.signOut) {
+    const status = response.status
+    let decision = responsePlan(status)
+    let plan = clientStep('transport', { event: 'response', ...input, signedOut, status, plan: decision })
+    let next, url
+    if (plan.effect === 'snapshot' || plan.effect === 'decode') {
+      next = await response.json()
+      if (plan.effect === 'snapshot') decision = responsePlan(status, next)
+      else {
+        decision = responsePlan(status)
+        if (response.ok && next?.authorizeUrl) url = new URL(next.authorizeUrl)
+      }
+      plan = clientStep('transport', { event: 'response', ...input, signedOut, status, plan: decision,
+        body: true, redirect: !!url, protocol: url?.protocol, message: next?.error })
+    }
+    if (plan.effect === 'signOut') {
       signedOut = true
       clearDiagnostics()
       socket?.close()
@@ -662,71 +671,39 @@ async function request(command, mcp = false, trace = {}) {
       for (const id of ['inbox', 'rows', 'composer', 'tools', 'outbox', 'profiles'])
         $('#' + id).replaceChildren()
       $('#syncError').textContent = ''
-      $('#notice').textContent = 'Sign in and reload Relay.'
+      $('#notice').textContent = plan.notice
       return false
     }
-    if (!command && response.ok) $('#syncError').textContent = ''
-    if (response.status === 204) {
-      if (!plan.accepted) throw Error(uncertain)
-      unchanged = true
+    feedback(plan)
+    unchanged = plan.unchanged
+    if (plan.effect === 'redirect') {
+      location.assign(url.href)
       return true
     }
-    const next = await response.json()
-    if (signedOut) return false
-    if (!response.ok)
-      throw Error(
-        command?.type === 'connect'
-          ? 'Could not connect. Check your server and authentication.'
-          : next.error || 'Unable to sync',
-      )
-    if (command || !state) $('#notice').textContent = ''
-    if (mcp) {
-      if (next.authorizeUrl) {
-        const url = new URL(next.authorizeUrl)
-        if (url.protocol !== 'https:') throw Error('Expected a secure OAuth URL.')
-        location.assign(url.href)
-        return true
-      }
-      if (command.type === 'disconnect') location.hash = 'connections'
-      if (command.type === 'call') location.hash = 'approvals'
+    if (plan.effect === 'refresh') {
+      const { href } = clientStep('navigation', { event: 'completed', target: command.type })
+      if (href) location.hash = href
       await request()
       return true
     }
-    const decision = responsePlan(response.status, next)
-    if (!decision.accepted) throw Error(uncertain)
-    if (decision.apply) {
+    if (plan.effect === 'apply') {
       if (!command && state) {
-        const previous = new Map(state.runs.map((r) => [r.id, r]))
-        const changed = next.runs.filter((r) => {
-          const old = previous.get(r.id)
-          return !old || old.status !== r.status || old.text !== r.text || old.retryClientId !== r.retryClientId
-        })
-        if (changed.length === 1) trace.run = uuid(changed[0].id)
+        trace.run = uuid(clientStep('debug', { event: 'correlate', before: state.runs, after: next.runs }).run)
       }
       const previous = state
       state = next
       try { render(trace) } catch (error) { state = previous; throw error }
-    }
-    if (decision.confirmed.length || decision.missing.length) {
-      for (const key of decision.missing) outbox.delete(key)
-      for (const key of decision.confirmed) finishSend(key, outbox.get(key))
-      saveChat()
-      renderOutbox()
-    }
+    } else if (plan.effect !== 'accept') return false
+    settleDrafts(decision)
     synced = true
     return true
   } catch (error) {
-    if (signedOut) return false
-    if (!command) $('#syncError').textContent = 'Unable to refresh Relay. Retrying…'
-    else if (responsePlan(0).accepted) return true
-    else
-      $('#notice').textContent =
-        error instanceof TypeError || error instanceof SyntaxError || error.name === 'TimeoutError' || error.message === 'Unexpected workspace data'
-          ? uncertain
-          : error.message
-    return false
+    const plan = clientStep('transport', { event: 'failure', ...input, signedOut, plan: responsePlan(0),
+      message: error.message, errorName: error.name })
+    feedback(plan)
+    return plan.effect === 'accept'
   } finally {
-    if (command) busy = false
+    if (begin.exclusive) busy = false
     else if (!signedOut && !unchanged) record('sync', start, synced ? 'ok' : 'failed', trace)
   }
 }
@@ -737,79 +714,71 @@ let socket,
   refreshing = false,
   revision = -1
 async function refresh() {
-  if (refreshing || signedOut) return
+  if (clientStep('transport', { event: 'refresh', refreshing, signedOut }).effect !== 'refresh') return false
   clearTimeout(timer)
   refreshing = true
   const ok = await request()
   refreshing = false
-  const plan = decide({ pollOK: ok })
-  if (!plan.signOut) timer = setTimeout(refresh, plan.pollMs)
-  return ok && !plan.signOut && !plan.refresh
+  const plan = clientStep('transport', { event: 'poll', ok, plan: decide({ pollOK: ok }) })
+  if (plan.effect === 'schedule') timer = setTimeout(refresh, plan.ms)
+  return plan.ready
 }
 
 function subscribe() {
-  if (signedOut || !window.WebSocket) return
+  const start = clientStep('transport', { event: 'subscribe', signedOut, available: !!window.WebSocket, protocol: location.protocol })
+  if (start.effect !== 'connect') return
   try {
-    const url = new URL('/api/events', location.href)
-    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = new URL(start.path, location.href)
+    url.protocol = start.route + ':'
     socket = new WebSocket(url)
     socket.onmessage = ({ data }) => {
       try {
         const event = JSON.parse(data)
-        if (!Number.isSafeInteger(event.revision)) throw Error()
-        const plan = decide({ event: event.revision })
+        const plan = clientStep('transport', { event: 'hint', revision: event.revision, plan: decide({ event: event.revision }) })
+        if (plan.effect !== 'hint') return socket.close()
         revision = plan.target
-        if (plan.refresh) refresh()
+        if (plan.wake) refresh()
       } catch {
         socket.close()
       }
     }
     socket.onclose = () => {
-      refresh()
-      const plan = decide()
-      if (!plan.signOut) setTimeout(subscribe, plan.reconnectMs)
+      const plan = clientStep('transport', { event: 'close', plan: decide() })
+      if (plan.wake) refresh()
+      if (plan.effect === 'schedule') setTimeout(subscribe, plan.ms)
     }
   } catch {
     // Some environments only support the polling transport.
   }
 }
 
-function canReload() {
-  if (!idle || !state || signedOut || refreshing || decide().refresh || busy || outbox.size) return false
-  if (document.hidden || $('dialog[open], input:focus, textarea:focus, select:focus, input:checked')) return false
-  if ($('#search').value || $('#find').value || $('#syncError').textContent || $('#notice').textContent === uncertain) return false
-  // Connection secrets and transport choices never enter the draft map.
-  if ($('form [name="credential"]')) return false
-  for (const [key, draft] of drafts) {
-    if (key.startsWith('compose:') && !draft.text) continue
-    if (key.startsWith('recipient:')) continue
-    return false
-  }
-  return true
-}
-
 const release = $('meta[name="relay-release"]').content
 let checking = false
 async function checkRelease() {
-  if (checking || document.hidden || signedOut) return
+  const start = clientStep('transport', { event: 'check', checking, hidden: document.hidden, signedOut })
+  if (start.effect !== 'check') return
   checking = true
   try {
-    const response = await fetch('/release.txt', {
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000),
+    const response = await fetch(start.path, {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(start.timeout),
     })
-    if (!response.ok) return
     const next = await response.text()
-    if (!/^[a-f0-9]{64}$/.test(next)) return
     // Fail closed without per-tab storage. A stale document must not retry the same navigation.
     const key = 'relay.reload'
     const last = JSON.parse(sessionStorage.getItem(key) || 'null')
-    if (next === release) {
-      if (last?.target === release) sessionStorage.removeItem(key)
-      return
-    }
-    if (last?.target === next || last?.from === next || !canReload()) return
+    const evaluate = (refreshed, ok) => clientStep('transport', { event: 'release', release, next, status: response.status,
+      lastTarget: last?.target, lastFrom: last?.from, refreshed, ok, idle, current: state?.revision,
+      signedOut, refreshing, plan: decide(), busy, pending: !!outbox.size, hidden: document.hidden,
+      editing: !!$('dialog[open], input:focus, textarea:focus, select:focus, input:checked'),
+      searching: !!($('#search').value || $('#find').value), syncError: !!$('#syncError').textContent,
+      notice: $('#notice').textContent, credential: !!$('form [name="credential"]'),
+      drafts: Array.from(drafts, ([key, draft]) => ({ key, text: !!draft.text })) })
+    const plan = evaluate(false)
+    if (plan.effect === 'clear') sessionStorage.removeItem(key)
+    if (plan.effect !== 'refresh') return
     // A missed socket event can hide an active run. Recheck local edits after the GET too.
-    if (!(await refresh()) || !canReload() || !saveChat()) return
+    if (evaluate(true, await refresh()).effect !== 'save') return
+    if (clientStep('transport', { event: 'saved', ok: saveChat() }).effect !== 'reload') return
     sessionStorage.setItem(key, JSON.stringify({ from: release, target: next }))
     location.reload()
   } catch {
@@ -828,25 +797,29 @@ preferences.onclick = event => {
   if (event.target.closest('a')) preferences.close()
 }
 preferences.onclose = () => { preferences.querySelector('details').open = false }
-const authStart = performance.now()
-fetch('/api/credential', { redirect: 'error', cache: 'no-store' })
-  .then(async (response) => {
-    if (!response.ok) return record('Provider account', authStart, response.status === 404 ? 'skipped' : 'failed')
-    const { connected, zen, anthropic } = await response.json()
-    record('Provider account', authStart, connected || zen || anthropic ? 'ok' : 'connect')
-    $('#connection').hidden = false
-  })
-  .catch(() => {
+async function checkAccounts() {
+  const authStart = performance.now()
+  try {
+    const { path, method } = clientStep('accounts', { event: 'credential', action: 'check' })
+    const response = await fetch(path, { method, redirect: 'error', cache: 'no-store' })
+    const { connected, zen, anthropic } = response.ok ? await response.json() : {}
+    const plan = clientStep('accounts', { event: 'settings', status: response.status, connected, zen, anthropic })
+    record('Provider account', authStart, plan.outcome)
+    $('#connection').hidden = plan.effect !== 'show'
+  } catch {
     record('Provider account', authStart, 'failed')
-  })
+  }
+}
 const loadStart = performance.now()
 try {
   view = await load(wasm)
+  restoreChat()
+  checkAccounts()
   record('Blood load', loadStart, 'ok')
   subscribe()
   refresh()
   window.addEventListener('online', refresh)
-  setInterval(checkRelease, location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? 2000 : 60000)
+  setInterval(checkRelease, clientStep('transport', { event: 'check', hostname: location.hostname }).ms)
   document.addEventListener('visibilitychange', checkRelease)
 } catch (error) {
   record('Blood load', loadStart, 'failed')

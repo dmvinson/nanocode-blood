@@ -1,0 +1,195 @@
+namespace relay.view
+
+@derive(Copy, Eq, std.Json)
+priv enum MediaEvent {
+    @std.Json(rename: "read") Read,
+    @std.Json(rename: "photo") Photo,
+    @std.Json(rename: "remove") Remove,
+    @std.Json(rename: "cancelImport") CancelImport,
+    @std.Json(rename: "importError") ImportError,
+    @std.Json(rename: "file") File,
+    @std.Json(rename: "jpeg") Jpeg,
+    @std.Json(rename: "start") Start,
+    @std.Json(rename: "speech") Speech,
+    @std.Json(rename: "microphone") Microphone,
+    @std.Json(rename: "audio") Audio,
+    @std.Json(rename: "audioError") AudioError,
+    @std.Json(rename: "result") Result,
+    @std.Json(rename: "stop") Stop,
+    @std.Json(rename: "timeout") Timeout,
+    @std.Json(rename: "leave") Leave,
+    @std.Json(rename: "interrupt") Interrupt,
+    @std.Json(rename: "cancel") Cancel,
+    @std.Json(rename: "restore") Restore,
+    @std.Json(rename: "settings") Settings,
+    @std.Json(rename: "enable") Enable,
+    @std.Json(rename: "authorization") Authorization,
+    @std.Json(rename: "disable") Disable,
+    @std.Json(rename: "token") Token,
+    @std.Json(rename: "registrationError") RegistrationError,
+    @std.Json(rename: "response") Response,
+}
+
+// File bytes, audio buffers and APNs tokens never cross this boundary.
+@derive(std.Json)
+priv struct MediaVoice { phase: str = "idle", session: str = "", transcript: str = "" }
+@derive(std.Json)
+priv struct MediaInput {
+    event: MediaEvent, voice: MediaVoice = MediaVoice {}, session: str = "",
+    allowed: bool = false, restricted: bool = false, available: bool = false,
+    text: str = "", final: bool = false, failed: bool = false, draft: str = "",
+    attached: bool = false, cancelled: bool = false, bytes: i64 = 0, utf8: bool = false, nul: bool = false,
+    name: str = "", attempt: i32 = 0, error: str = "",
+    enabled: bool = false, installed: bool = false, current: bool = false, expired: bool = false,
+    removing: bool = false, provisional: bool = false, status: i32 = 0,
+}
+@derive(std.Json)
+priv struct MediaResult {
+    effect: str = "none", message: str = "", voice: MediaVoice = MediaVoice {},
+    draft: str = "", seconds: i32 = 0, limit: i32 = 0, attempt: i32 = 0,
+    size: i32 = 0, quality: i32 = 0, name: str = "", mime: str = "",
+}
+
+// Unicode White_Space. Blood 0.0.26 str.trim() only recognizes ASCII.
+fn clientTrim(text: str) -> str {
+    let start = 0u64
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let last = text.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(text, last).c) { break }
+        end = last
+    }
+    text[start..end].clone()
+}
+
+priv fn mediaFinish(req: MediaInput, transcript: str) -> MediaResult {
+    let text = clientTrim(transcript)
+    if text.is_empty() { return MediaResult { effect: "release", message: "No speech recognized. Please try again." } }
+    let space = if req.draft.is_empty() || std.text.is_whitespace(std.text.decode_char(req.draft, req.draft.floor_char_boundary(req.draft.len() - 1)).c) { "" } else { " " }
+    MediaResult { effect: "insert", draft: "${req.draft}${space}${text}" }
+}
+
+priv fn mediaEncode(attempt: i32) -> MediaResult {
+    if attempt < 0 || attempt >= 10 { return MediaResult { message: "Couldn’t prepare this photo. Try another image." } }
+    let size = if attempt < 2 { 1600 } else if attempt < 4 { 1024 } else if attempt < 6 { 768 }
+        else if attempt < 8 { 512 } else { 320 }
+    MediaResult { effect: "encode", attempt: attempt, size: size, quality: if attempt % 2 == 0 { 82 } else { 55 } }
+}
+
+priv fn mediaDisable(req: MediaInput) -> MediaResult {
+    MediaResult { effect: if req.enabled || req.installed { "unregister" } else { "disconnect" } }
+}
+
+priv fn mediaStep(req: MediaInput) -> MediaResult {
+    let v = req.voice
+    let same = v.session != "" && v.session == req.session
+    let listening = v.phase == "listening"
+    let stopping = v.phase == "stopping"
+    match req.event {
+        .Read => { return MediaResult { effect: "read", limit: 131073 } },
+        .Photo => { return mediaEncode(0) },
+        .Remove => { return MediaResult { effect: "remove" } },
+        .CancelImport => { return MediaResult { effect: "clear" } },
+        .ImportError => {
+            if req.cancelled { return MediaResult {} }
+            return MediaResult { message: if req.error.is_empty() { "Couldn’t open the selected file." } else { req.error.clone() } }
+        },
+        .File => {
+            if req.cancelled || req.attached { return MediaResult {} }
+            if req.bytes > 131072 { return MediaResult { message: "Choose a text file no larger than 128 KiB." } }
+            if req.bytes <= 0 || req.nul || !req.utf8 { return MediaResult { message: "Choose a nonempty UTF-8 text file." } }
+            return MediaResult { effect: "attach", name: req.name.clone(), mime: "text/plain" }
+        },
+        .Jpeg => {
+            if req.cancelled || req.attached { return MediaResult {} }
+            if req.failed { return mediaEncode(10) }
+            if req.bytes <= 0 || req.bytes > 131072 { return mediaEncode(req.attempt + 1) }
+            return MediaResult { effect: "attach", name: "Photo.jpg", mime: "image/jpeg" }
+        },
+        .Start => {
+            if v.phase == "idle" && req.session != "" {
+                if !req.available { return MediaResult { message: "On-device dictation isn’t available for this language." } }
+                return MediaResult { effect: "speech", voice: MediaVoice { phase: "speech", session: req.session.clone() } }
+            }
+        },
+        .Speech => {
+            if same && v.phase == "speech" {
+                if !req.allowed { return MediaResult { effect: "release", message: if req.restricted { "Speech recognition is restricted on this device." } else { "Allow Speech Recognition for Relay in Settings to dictate." } } }
+                return MediaResult { effect: "microphone", voice: MediaVoice { phase: "microphone", session: req.session.clone() } }
+            }
+        },
+        .Microphone => {
+            if same && v.phase == "microphone" {
+                if !req.allowed { return MediaResult { effect: "release", message: "Allow microphone access for Relay in Settings to dictate." } }
+                if !req.available { return MediaResult { effect: "release", message: "Dictation is currently unavailable." } }
+                return MediaResult { effect: "open", voice: MediaVoice { phase: "opening", session: req.session.clone() } }
+            }
+        },
+        .Audio => {
+            if same && v.phase == "opening" {
+                if !req.available { return MediaResult { effect: "release", message: "No microphone is available." } }
+                return MediaResult { effect: "record", voice: MediaVoice { phase: "listening", session: req.session.clone() } }
+            }
+        },
+        .AudioError => {
+            if same { return MediaResult { effect: "release", message: "Couldn’t start the microphone. Please try again." } }
+        },
+        .Result => {
+            if same && (listening || stopping) {
+                let text = if req.text.is_empty() { v.transcript.clone() } else { req.text.clone() }
+                if req.final || req.failed { return mediaFinish(req, text) }
+                return MediaResult { voice: MediaVoice { phase: v.phase.clone(), session: v.session.clone(), transcript: move text } }
+            }
+        },
+        .Stop => {
+            if same && listening { return MediaResult { effect: "endAudio", seconds: 3,
+                voice: MediaVoice { phase: "stopping", session: v.session.clone(), transcript: v.transcript.clone() } } }
+        },
+        .Timeout => { if same && stopping { return mediaFinish(req, v.transcript) } },
+        .Leave => {
+            if same && stopping && !clientTrim(v.transcript).is_empty() { return mediaFinish(req, v.transcript) }
+            if same { return MediaResult { effect: "release" } }
+        },
+        .Interrupt => {
+            if same && listening { return MediaResult { effect: "release", message: "Dictation was interrupted. Please try again." } }
+        },
+        .Cancel => { if same { return MediaResult { effect: "release" } } },
+        .Restore => {
+            if req.enabled { return MediaResult { effect: "settings" } }
+            if req.installed { return mediaDisable(req) }
+        },
+        .Settings => {
+            if req.current && req.enabled {
+                if !req.allowed && !req.provisional { return mediaDisable(req) }
+                if !req.expired { return MediaResult { effect: "register" } }
+            }
+        },
+        .Enable => { return MediaResult { effect: "authorize" } },
+        .Authorization => {
+            if req.current && !req.expired {
+                if req.allowed { return MediaResult { effect: "enable", message: "Registering this iPhone…" } }
+                return MediaResult { effect: "message", message: "Allow notifications for Relay in iPhone Settings." }
+            }
+        },
+        .Disable => { return mediaDisable(req) },
+        .Token => { if req.enabled && req.current && !req.expired { return MediaResult { effect: "upload" } } },
+        .RegistrationError => {
+            if req.enabled { return MediaResult { effect: "message", message: "Registration failed. Turn alerts off and on to retry." } }
+        },
+        .Response => {
+            if req.removing != req.enabled {
+                if req.status == 204 { return MediaResult { effect: if req.removing { "forget" } else { "message" } } }
+                return MediaResult { effect: "message", message: if req.removing { "Removal pending. Relay will retry at next sign-in." } else { "Alerts unavailable. Turn alerts off and on to retry." } }
+            }
+        },
+    }
+    MediaResult { voice: req.voice.clone() }
+}
+
+@export("relay_media")
+pub fn relay_media(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, mediaStep) }

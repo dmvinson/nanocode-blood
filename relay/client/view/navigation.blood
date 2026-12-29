@@ -1,0 +1,211 @@
+namespace relay.view
+
+@derive(Copy, Eq, std.Json)
+priv enum NavigationEvent {
+    @std.Json(rename: "open") Open,
+    @std.Json(rename: "tab") Tab,
+    @std.Json(rename: "back") Back,
+    @std.Json(rename: "hash") Hash,
+    @std.Json(rename: "link") Link,
+    @std.Json(rename: "completed") Completed,
+    @std.Json(rename: "search") Search,
+}
+@derive(Eq, std.Json)
+priv struct NavRoute { page: str = "chat", connection: str = "", tool: str = "" }
+@derive(std.Json)
+priv struct NavRoom {
+    key: str, title: str, detail: str = "", active: bool = false, draft: str = "", draftIndex: str = "",
+}
+@derive(std.Json)
+priv struct NavMessage { threadId: str, text: str, file: str = "", textIndex: str = "", fileIndex: str = "" }
+@derive(std.Json)
+priv struct NavItem { kind: str, title: str }
+@derive(std.Json)
+priv struct NavRequest {
+    event: NavigationEvent, platform: str = "web", current: NavRoute = NavRoute {},
+    trail: Vec<NavRoute> = [], thread: str = "scout", target: str = "", key: str = "",
+    kind: str = "", title: str = "", previous: Option<str>,
+    query: str = "", queryIndex: str = "", find: str = "", rooms: Vec<NavRoom> = [], messages: Vec<NavMessage> = [], items: Vec<NavItem> = [],
+}
+@derive(std.Json)
+priv struct NavResult {
+    route: NavRoute = NavRoute {}, trail: Vec<NavRoute> = [], thread: str = "", section: str = "",
+    href: str = "", back: str = "", changed: bool = false, clearNotice: bool = false,
+    clearFind: bool = false, clearSearch: bool = false, showSettings: bool = false,
+    visible: Vec<bool> = [], snippets: Vec<str> = [], show: Vec<bool> = [],
+}
+
+priv fn nav_section(page: str, trail: Vec<NavRoute>, phone: bool) -> str {
+    match page {
+        "chat" | "inbox" => "chat",
+        "new" => if phone { "chat" } else { "" },
+        "settings" => if phone { "settings" } else { "" },
+        "apps" | "trip" | "pack" | "expenses" | "notes" => "apps",
+        _ => if !phone || (!trail.is_empty() && trail[0].page == "apps") { "apps" } else { "settings" },
+    }
+}
+
+priv fn nav_href(route: NavRoute, thread: str) -> str {
+    let href = "#${route.page}"
+    if route.page == "chat" || route.page == "inspect" {
+        href.push("/")
+        std.url.encode_component(mut href, if route.page == "chat" { thread } else { route.connection })
+        if route.tool != "" {
+            href.push("/")
+            std.url.encode_component(mut href, route.tool)
+        }
+    }
+    href
+}
+
+priv fn nav_segment(parts: Vec<str>, i: u64) -> str {
+    let value = ""
+    if i < parts.len() {
+        try { std.url.decode_segment(parts[i], mut value)? } catch { std.Malformed { .. } => { return "" } }
+    }
+    value
+}
+
+priv fn nav_fold(text: str) -> str {
+    let folded = ""
+    for c in text.chars() { std.text.push_char(mut folded, std.text.fold_char(c)) }
+    folded
+}
+
+// Folding can change byte widths. Locate the same scalar in the original before clipping.
+priv fn nav_snippet(text: str, index: str, query: str, web: bool) -> str {
+    let folded = nav_fold(if index == "" { text } else { index })
+    let pos = folded.find(query) ?? folded.len()
+    if pos == folded.len() { return "" }
+    let start = 0u64
+    let end = text.len()
+    if web {
+        let count = std.text.char_count(folded[0..pos])
+        for i in 0..count { start += std.text.decode_char(text, start).len }
+        let units = 0u64
+        while start > 0 && units < 20 {
+            let before = std.text.char_start_before(text, start)
+            units += if start - before == 4 { 2u64 } else { 1u64 }
+            if units <= 20 { start = before }
+        }
+    } else {
+        // The native index is accent-insensitive. Map graphemes back to the original text.
+        let offset = 0u64
+        let clusters = 0u64
+        while offset < pos {
+            offset = std.text.cluster_at(folded, offset).end
+            clusters += 1
+        }
+        while clusters > 28 && start < text.len() {
+            start = std.text.cluster_at(text, start).end
+            clusters -= 1
+        }
+        end = start
+        for j in 0..160 {
+            if end == text.len() { break }
+            end = std.text.cluster_at(text, end).end
+        }
+    }
+    if start == 0 { text[0..end].clone() } else { "…${text[start..end]}" }
+}
+
+priv fn nav_search(req: NavRequest) -> NavResult {
+    let result = NavResult {}
+    let web = req.platform == "web"
+    let query = nav_fold(if web { clientTrim(req.query) } else { req.query })
+    let standard = if web || req.queryIndex == "" { query.clone() } else { nav_fold(req.queryIndex) }
+    let matches = Map.new<str, str>()
+    if query != "" {
+        for offset in 0..req.messages.len() {
+            let m = req.messages[req.messages.len() - 1 - offset]
+            if matches.contains(m.threadId) { continue }
+            let hit = nav_snippet(m.text, if web { "" } else { m.textIndex }, standard, web)
+            if hit == "" { hit = nav_snippet(m.file, if web { "" } else { m.fileIndex }, standard, web) }
+            if hit != "" { matches.insert(m.threadId.clone(), move hit) }
+        }
+    }
+    for room in req.rooms {
+        let snippet = matches.get(room.key) ?? ""
+        let visible = query == "" || snippet != ""
+        if query != "" {
+            if web {
+                let draft = nav_snippet(room.draft, "", query, true)
+                if draft != "" { snippet = "Draft: $draft" }
+                visible = visible || draft != "" || nav_fold(room.title).contains(query)
+            } else if req.platform == "mac" {
+                let draft = if room.draftIndex == "" { room.draft } else { room.draftIndex }
+                visible = visible || nav_fold(draft).contains(standard) || nav_fold("${room.title}${room.detail}").contains(query)
+            } else {
+                visible = visible || nav_fold(room.draft).contains(query) || nav_fold(room.title).contains(query) ||
+                    (room.active && nav_fold(room.detail).contains(query))
+            }
+        }
+        result.visible.push(visible)
+        result.snippets.push(move snippet)
+    }
+    let find = std.text.lower(req.find)
+    for item in req.items {
+        result.show.push(req.current.page != "apps" || find == "" ||
+            ((item.kind == "tile" || item.kind == "manage") && std.text.lower(item.title).contains(find)))
+    }
+    result
+}
+
+priv fn navigate(req: NavRequest) -> NavResult {
+    let phone = req.platform == "ios"
+    let section = nav_section(req.current.page, req.trail, phone)
+    let next = NavRoute { page: req.target.clone() }
+    let key = req.key.clone()
+    let changed = true
+    match req.event {
+        .Search => { return nav_search(req) },
+        .Open | .Link => {
+            if req.kind == "thread" { next.page = "chat" }
+            if req.kind == "toolEntry" { next.tool = req.title.clone() }
+        },
+        .Tab => { if section == "chat" && req.target == "chat" { next.page = "inbox" } },
+        .Back => {
+            if !req.trail.is_empty() { next = req.trail[req.trail.len() - 1].clone() }
+            else { next.page = if req.current.page == "new" { "inbox" } else { section.clone() } }
+            key = next.connection.clone()
+        },
+        .Hash => {
+            let parts = req.target.split("/")
+            next.page = parts.get(0) ?? "chat"
+            key = nav_segment(parts, 1)
+            if next.page == "apps" && key != "" { next.page = key.clone() }
+            if next.page == "inspect" { next.tool = nav_segment(parts, 2) }
+            if req.previous is .Some(last) { changed = last != req.target }
+        },
+        .Completed => {
+            if req.target == "disconnect" { next.page = "connections" }
+            else if req.target == "call" && (req.platform == "web" || req.current.page != "chat") { next.page = "approvals" }
+            else { return NavResult {} }
+        },
+    }
+    match next.page {
+        "inspect" => { next.connection = key.clone() },
+        "chat" | "inbox" | "apps" | "new" | "trip" | "pack" | "expenses" | "notes" | "memory" | "connections" | "approvals" | "settings" => {},
+        _ => { next = NavRoute {}; key = "" },
+    }
+    let settings = req.event == .Hash && next.page == "settings"
+    if settings { next = NavRoute {}; key = "" }
+    let thread = if next.page == "chat" && key != "" { key.clone() } else { req.thread.clone() }
+    let trail = Vec.new<NavRoute>()
+    if phone && next.page != "chat" && next.page != "inbox" && next.page != "apps" && next.page != "settings" {
+        for entry in req.trail {
+            if entry == next { break }
+            trail.push(entry.clone())
+        }
+        if trail.len() == req.trail.len() && req.current != next { trail.push(req.current.clone()) }
+    }
+    let active = nav_section(next.page, trail, phone)
+    let href = if req.event == .Hash { nav_href(NavRoute {}, thread) } else { nav_href(next, thread) }
+    NavResult { route: move next, thread: move thread, trail: move trail, href: move href,
+        back: if active == "apps" { "#apps" } else { "#inbox" }, section: move active,
+        changed: changed, clearNotice: phone, clearSearch: req.platform != "web", showSettings: settings && changed,
+        clearFind: (req.event == .Hash && changed) || (req.event == .Tab && req.target == "apps") }
+}
+
+@export("relay_navigation")
+pub fn relay_navigation(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, navigate) }

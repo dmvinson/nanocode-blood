@@ -1,0 +1,189 @@
+namespace relay.view
+
+@derive(Copy, Eq, std.Json)
+priv enum AccountsEvent {
+    @std.Json(rename: "restore") Restore,
+    @std.Json(rename: "session") Session,
+    @std.Json(rename: "workspace") Workspace,
+    @std.Json(rename: "settings") Settings,
+    @std.Json(rename: "account") Account,
+    @std.Json(rename: "credential") Credential,
+    @std.Json(rename: "changed") Changed,
+    @std.Json(rename: "wait") Wait,
+    @std.Json(rename: "login") Login,
+    @std.Json(rename: "setup") Setup,
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum AccountsAction {
+    @std.Json(rename: "start") Start,
+    @std.Json(rename: "cancel") Cancel,
+    @std.Json(rename: "logout") Logout,
+    @std.Json(rename: "expire") Expire,
+    @std.Json(rename: "finish") Finish,
+    @std.Json(rename: "check") Check,
+    @std.Json(rename: "login") Login,
+    @std.Json(rename: "callback") Callback,
+    @std.Json(rename: "save") Save,
+    @std.Json(rename: "remove") Remove,
+}
+
+// Hosts retain cookies, keys, URLs and OAuth state. Only send facts about them.
+@derive(std.Json)
+priv struct AccountInput {
+    event: AccountsEvent, action: Option<AccountsAction>, provider: str = "", status: i32 = 0,
+    apple: bool = false, connected: bool = false, zen: bool = false, anthropic: bool = false,
+    local: bool = false, editing: bool = false, present: bool = false, revoked: Option<bool>,
+    secure: bool = false, trusted: bool = false, matches: bool = false, active: bool = false,
+    popup: bool = false, offline: bool = false, get: bool = false, json: bool = false,
+    now: i64 = 0, expires: Option<i64>, transport: str = "", auth: str = "",
+    object: bool = false, textValues: bool = false, listed: bool = false, finishing: bool = false,
+}
+
+@derive(std.Json)
+priv struct AccountPlan {
+    effect: str, path: str = "", method: str = "", message: str = "", label: str = "",
+    showLogin: bool = false, showDisconnect: bool = false, showCancel: bool = false,
+    edit: bool = false, save: bool = false, retention: str = "", outcome: str = "",
+    delay: i32 = 0, local: bool = false, required: bool = false, field: str = "",
+    target: str = "", connected: bool = false,
+}
+
+priv fn accounts(req: AccountInput) -> AccountPlan {
+    let ok = req.status >= 200 && req.status < 300
+    let chatGPT = req.provider == ""
+    let plan = AccountPlan { effect: "reject" }
+    match req.event {
+        .Restore => {
+            if req.expires is .Some(end) && end <= req.now { return AccountPlan { effect: "clear" } }
+            return AccountPlan { effect: if req.present { "resume" } else { "browser" } }
+        },
+        .Session => {
+            let denied = (req.status >= 300 && req.status < 400) || req.status == 401 ||
+                (req.status == 403 && (req.get || !req.json))
+            return AccountPlan { effect: if denied { "expire" } else { "continue" } }
+        },
+        .Workspace => {
+            match req.action {
+                .Some(.Start) => { plan.effect = "browser" },
+                .Some(.Cancel) => { plan.effect = "idle" },
+                .Some(.Logout) => { plan.effect = "discard" },
+                .Some(.Expire) => { plan.effect = "idle"; plan.message = "Your session ended. Sign in again." },
+                .Some(.Finish) => {
+                    plan.effect = if !req.active { "ignore" } else if req.present { "persist" } else { "idle" }
+                    if plan.effect == "idle" {
+                        plan.message = if req.offline { "You’re offline. Check your connection and try again." }
+                            else { "We couldn’t finish signing you in. Please try again." }
+                    }
+                },
+                _ => {},
+            }
+            return move plan
+        },
+        .Settings => {
+            if !ok { return AccountPlan { effect: "hide", outcome: if req.status == 404 { "skipped" } else { "failed" } } }
+            return AccountPlan { effect: "show", outcome: if req.connected || req.zen || req.anthropic { "ok" } else { "connect" },
+                retention: if req.local { "Your local host saves the sign-in on disk across restarts." }
+                    else { "Session only. Sign in again after the workspace restarts." } }
+        },
+        .Account => {
+            if !chatGPT && req.provider != "zen" && req.provider != "anthropic" { return move plan }
+            plan.effect = "render"
+            plan.message = if req.connected { if chatGPT { "Connected" } else { "Key saved" } } else { "Not connected" }
+            if !req.apple { plan.message = if req.connected { "Key saved." } else { "No key saved." } }
+            if !chatGPT { plan.label = if req.connected { "Replace key" } else { "Add key" } }
+            plan.showLogin = chatGPT && !req.connected && !req.listed
+            plan.edit = !chatGPT && req.editing
+            plan.save = plan.edit && req.present
+            plan.showDisconnect = req.connected && !plan.edit
+            if chatGPT { plan.retention = if req.local { "Your local host saves this login on disk." } else { "Sign in again if the workspace restarts." } }
+            return move plan
+        },
+        .Credential => {
+            plan.effect = "request"
+            plan.path = "/api/credential"
+            plan.method = "POST"
+            match req.action {
+                .Some(.Check) => { plan.method = "GET" },
+                .Some(.Login) => { plan.path = "/api/credential/login"; plan.delay = 600000 },
+                .Some(.Callback) => {
+                    // Web pastes the callback directly to the validating server.
+                    if !req.active || (req.apple && !req.matches) { return AccountPlan { effect: "ignore" } }
+                    plan.path = "/api/credential/callback"
+                },
+                .Some(.Save) | .Some(.Remove) => {
+                    if req.provider == "zen" { plan.path = "/api/credential/zen" }
+                    else if req.provider == "anthropic" { plan.path = "/api/credential/anthropic" }
+                    else if !chatGPT || req.action == .Some(.Save) { return AccountPlan { effect: "reject" } }
+                    if req.action == .Some(.Remove) { plan.method = "DELETE" }
+                    else if !req.present { return AccountPlan { effect: "reject" } }
+                },
+                _ => { plan.effect = "reject" },
+            }
+            return move plan
+        },
+        .Changed => {
+            if !ok { return AccountPlan { effect: "failed", message: "Couldn’t confirm the change. Reload to check and try again." } }
+            if chatGPT && req.action == .Some(.Remove) && !(req.revoked ?? false) { return AccountPlan { effect: "warn" } }
+            return AccountPlan { effect: "refresh", connected: req.action == .Some(.Save) }
+        },
+        .Wait => {
+            if req.connected { return AccountPlan { effect: "reload" } }
+            if req.expires is .Some(end) {
+                if req.now >= end { return AccountPlan { effect: "reload" } }
+                return AccountPlan { effect: "poll", delay: 3000 }
+            }
+            return AccountPlan { effect: "wait", delay: 600000, showCancel: true,
+                message: "Waiting for Relay… Open Settings → Workspace accounts on your iPhone or Mac and connect ChatGPT. This page will update automatically." }
+        },
+        .Login => {
+            if req.apple && req.action == .Some(.Callback) {
+                if req.status == 200 { return AccountPlan { effect: "complete", message: "ChatGPT connected. You can close this tab." } }
+                return AccountPlan { effect: "failed", message: "Sign-in failed. Return to Relay to try again." }
+            }
+            if req.action == .Some(.Cancel) {
+                return AccountPlan { effect: if req.finishing { "ignore" } else if req.apple { "dismiss" } else { "reload" } }
+            }
+            if req.apple && req.status != 200 { return AccountPlan { effect: "failed" } }
+            if req.status == 0 || (ok && req.present && (!req.secure || !req.trusted)) {
+                return AccountPlan { effect: "failed", message: "Can’t reach Relay. Reload to try again.", showCancel: true }
+            }
+            if !ok {
+                let retry = req.action == .Some(.Login) || req.action == .Some(.Callback)
+                return AccountPlan { effect: "failed", showLogin: retry, message: if retry {
+                    "Sign-in failed. Start again to get a fresh link." } else { "Sign-in is unavailable in this workspace." } }
+            }
+            if req.present {
+                return AccountPlan { effect: "authorize", showCancel: true,
+                    message: if req.popup { "Finish signing in with OpenAI." } else { "Open the sign-in link below." } }
+            }
+            return AccountPlan { effect: "render", showLogin: !req.connected, showDisconnect: req.connected,
+                message: if !(req.revoked ?? true) { "Disconnected from Relay. Revocation was not confirmed. Disconnect Relay in ChatGPT Settings." }
+                    else if req.connected { "Connected to ChatGPT." } else { "ChatGPT is not connected." } }
+        },
+        .Setup => {
+            if req.transport == "stdio" { return AccountPlan { effect: "connect", target: "stdio", local: true } }
+            if req.transport != "http" { return move plan }
+            plan.target = "http"
+            plan.effect = "connect"
+            match req.auth {
+                "none" => {},
+                "oauth" => { plan.label = "OAuth client ID (optional)"; if req.present { plan.field = "clientId" } },
+                "bearer" => { plan.label = "Bearer token"; plan.required = true; plan.field = "token" },
+                "headers" => {
+                    plan.label = "Headers as a JSON object"
+                    plan.required = true
+                    plan.field = "headers"
+                    if !req.object || !req.textValues { plan.effect = "reject"; plan.message = "Use a JSON object with text header values." }
+                },
+                _ => { plan.effect = "reject" },
+            }
+            if plan.required && !req.present { plan.effect = "reject" }
+            return move plan
+        },
+    }
+    move plan
+}
+
+@export("relay_accounts")
+pub fn relay_accounts(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, accounts) }

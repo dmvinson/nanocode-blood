@@ -1,0 +1,83 @@
+namespace relay.view
+
+@derive(Copy, std.Json)
+priv enum DebugEvent {
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "response") Response,
+    @std.Json(rename: "display") Display,
+    @std.Json(rename: "filter") Filter,
+    @std.Json(rename: "correlate") Correlate,
+}
+@derive(std.Json)
+priv struct DebugInput {
+    event: DebugEvent, status: i32 = 0, cancelled: bool = false, now: i64 = 0,
+    dates: Vec<i64> = [], runs: Vec<str> = [], selected: str = "",
+    before: Vec<Run> = [], after: Vec<Run> = [], messages: Vec<Message> = [], clientId: str = "",
+}
+@derive(std.Json)
+priv struct DebugOutput { effect: str, indices: Vec<u64> = [], path: str = "", run: str = "" }
+
+// A poll can coalesce several chats. Never guess which one caused an update.
+priv fn trace_run(req: DebugInput) -> str {
+    if req.clientId != "" {
+        for message in req.messages {
+            if message.clientId != req.clientId || message.author != "user" { continue }
+            for run in req.after {
+                if run.messageId == message.id { return run.id.clone() }
+            }
+        }
+        return ""
+    }
+    let previous = Map.new<str, u64>()
+    for i in 0..req.before.len() { previous.insert(req.before[i].id.clone(), i) }
+    let found = 0u64
+    let changed = ""
+    for run in req.after {
+        if previous.lookup(run.id) is .Some(i) {
+            found += 1
+            let old = req.before[i]
+            if old.status == run.status && old.text == run.text && old.retryClientId == run.retryClientId { continue }
+        }
+        if changed != "" { return "" }
+        changed = run.id.clone()
+    }
+    if found == req.before.len() { move changed } else { "" }
+}
+
+// Index the bounded feed without moving diagnostic contents through the UI ABI.
+priv fn debug_plan(req: DebugInput) -> DebugOutput {
+    match req.event {
+        .Correlate => DebugOutput { effect: "tag", run: trace_run(req) },
+        .Refresh => DebugOutput { effect: "fetch", path: "/api/diagnostics" },
+        .Response => {
+            let effect = if req.cancelled { "ignore" } else if req.status == 401 || req.status == 403 { "clear" }
+                else if req.status == 200 { "show" } else { "unavailable" }
+            DebugOutput { effect }
+        },
+        .Display => {
+            let order = Vec.new<u64>()
+            for i in 0..req.dates.len() {
+                let at = req.dates[i]
+                if at < req.now - 86400000 || at > req.now + 60000 { continue }
+                let j = order.len()
+                order.push(i)
+                while j > 0 && req.dates[order[j - 1]] < at {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = i
+            }
+            DebugOutput { effect: "show", indices: move order }
+        },
+        .Filter => {
+            let indices = Vec.new<u64>()
+            for i in 0..req.runs.len() {
+                if req.selected == "" || req.runs[i] == req.selected { indices.push(i) }
+            }
+            DebugOutput { effect: "show", indices: move indices }
+        },
+    }
+}
+
+@export("relay_debug")
+pub fn relay_debug(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, debug_plan) }

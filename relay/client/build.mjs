@@ -13,19 +13,23 @@ function build() {
     execFileSync(process.env.BLOOD || 'blood', ['build', 'relay.view', '--target', 'wasm32-unknown-unknown', '--emit',
       'cdylib', '--opt', 'z', '-o', `${stage}/view.wasm`], { stdio: 'inherit' })
     // One response pins the DOM, styles, modules and WASM even across a rolling deployment.
-    const { outputFiles } = buildSync({
+    const options = {
       absWorkingDir: import.meta.dirname,
-      entryPoints: ['web/host.mjs', 'web/relay.css'], outdir: stage, write: false,
+      outdir: stage, write: false,
       alias: { 'relay:view': `./${stage}/view.wasm` }, loader: { '.wasm': 'binary', '.png': 'dataurl' },
       bundle: true, format: 'esm', minify: true, logOverride: { 'css-syntax-error': 'error' },
-    })
+    }
+    const { outputFiles } = buildSync({ ...options, entryPoints: ['web/host.mjs', 'web/relay.css'] })
     const css = outputFiles.find(file => file.path.endsWith('.css')).text
     const js = outputFiles.find(file => file.path.endsWith('.js')).text
     const template = readFileSync('web/index.html', 'utf8')
     if (!template.includes('/* relay.css */') || !template.includes('/* host.mjs */') || !template.includes('RELEASE'))
       throw Error('Missing Relay build markers in index.html')
     const html = template.replace('/* relay.css */', () => css).replace('/* host.mjs */', () => js)
-    const connect = readFileSync('web/connect.html', 'utf8').replace('/* relay.css */', () => css)
+    const accounts = readFileSync('web/connect.html', 'utf8').replace('/* relay.css */', () => css)
+    const script = accounts.match(/<script type="module">([\s\S]*?)<\/script>/)[1]
+    const bundle = buildSync({ ...options, stdin: { contents: script, resolveDir: `${import.meta.dirname}/web` } })
+    const connect = accounts.replace(script, () => bundle.outputFiles[0].text)
     const release = createHash('sha256').update(html).update(connect).digest('hex')
     writeFileSync(`${stage}/index.html`, html.replace('RELEASE', release))
     writeFileSync(`${stage}/connect.html`, connect)

@@ -28,21 +28,21 @@ private struct SavedSession: Codable {
     SecItemAdd(item as CFDictionary, nil)
   }
 
-  static func restore() -> HTTPCookie? {
+  static func restore() -> SavedSession? {
     var lookup = query
     lookup[kSecReturnData as String] = true
     var result: CFTypeRef?
     guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess,
       let data = result as? Data, let saved = try? JSONDecoder().decode(Self.self, from: data)
     else { return nil }
-    if let expires = saved.expires, expires <= Date() {
-      clear()
-      return nil
-    }
+    return saved
+  }
+
+  var cookie: HTTPCookie? {
     var properties: [HTTPCookiePropertyKey: Any] = [
-      .name: "CF_Authorization", .value: saved.value, .originURL: workspace, .path: "/", .secure: "TRUE"
+      .name: "CF_Authorization", .value: value, .originURL: workspace, .path: "/", .secure: "TRUE"
     ]
-    properties[.expires] = saved.expires
+    properties[.expires] = expires
     return HTTPCookie(properties: properties)
   }
 }
@@ -62,11 +62,32 @@ struct SavedDrafts: Codable {
     return (try? JSONDecoder().decode(Self.self, from: data)) ?? SavedDrafts()
   }
 
-  static func save(_ drafts: SavedDrafts) {
-    if drafts.text.isEmpty && drafts.attachments.isEmpty && drafts.outbox.isEmpty {
-      try? FileManager.default.removeItem(at: file)
-      return
+  func input(event: String) -> [String: Any] {
+    ["event": event, "apple": true, "files": Array(attachments.keys), "outbox": outbox.map(\.pending),
+      "entries": text.map { ["key": $0.key, "text": $0.value] }]
+  }
+
+  func projected(_ plan: [String: Any]) -> SavedDrafts? {
+    guard let entries = plan["entries"] as? [[String: String]], let files = plan["files"] as? [String],
+      let pending = plan["outbox"] as? [[String: Any]] else { return nil }
+    var result = SavedDrafts()
+    for entry in entries {
+      if let key = entry["key"] { result.text[key] = entry["text"] }
     }
+    for room in files { result.attachments[room] = attachments[room] }
+    for entry in pending {
+      if let id = entry["clientId"] as? String, let item = outbox.first(where: { $0.id == id }) {
+        result.outbox.append(item)
+      }
+    }
+    return result
+  }
+
+  static func clear() {
+    try? FileManager.default.removeItem(at: file)
+  }
+
+  static func save(_ drafts: SavedDrafts) {
     do {
       try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
       try JSONEncoder().encode(drafts).write(to: file, options: [.atomic, .completeFileProtection])
@@ -125,9 +146,8 @@ struct SavedDrafts: Codable {
       url.port == origin.port else { throw URLError(.badURL) }
     let result = try await session.data(for: request, delegate: self)
     if let http = result.1 as? HTTPURLResponse,
-      (300..<400).contains(http.statusCode) || http.statusCode == 401
-        || (http.statusCode == 403 && (request.httpMethod == "GET" || http.mimeType != "application/json"))
-    {
+      try clientStep("accounts", ["event": "session", "status": http.statusCode,
+        "get": request.httpMethod == "GET", "json": http.mimeType == "application/json"])["effect"] as? String == "expire" {
       disconnect()
       throw URLError(.userAuthenticationRequired)
     }
@@ -145,30 +165,50 @@ struct WorkspaceSetup: View {
   @State private var model: Model?
   @State private var error = ""
 
+  private func transition(_ action: String, cookie: HTTPCookie? = nil, offline: Bool = false) {
+    guard let plan = try? clientStep("accounts", ["event": "workspace", "action": action,
+      "active": signingIn, "present": cookie != nil, "offline": offline]),
+      let effect = plan["effect"] as? String, effect != "ignore" else { return }
+    signingIn = effect == "browser"
+    error = plan["message"] as? String ?? ""
+    if signingIn { browserHost = "" }
+    if effect == "persist", let cookie {
+      SavedSession.save(cookie)
+      model = Model(access: WorkspaceAccess(origin: workspace, cookie: cookie))
+    } else if effect == "idle" {
+      model = nil
+    } else if effect == "discard", let model {
+      Task {
+        #if os(iOS)
+          await notifications.signOut(model: model)
+        #endif
+        SavedDrafts.clear()
+        model.access.disconnect()
+        self.model = nil
+      }
+    }
+  }
+
   var body: some View {
     Group {
       if restoring {
         ProgressView().task {
-          if let cookie = SavedSession.restore() {
+          let saved = SavedSession.restore()
+          var input: [String: Any] = ["event": "restore", "present": saved != nil,
+            "now": Int(Date.now.timeIntervalSince1970 * 1000)]
+          if let expires = saved?.expires { input["expires"] = Int(expires.timeIntervalSince1970 * 1000) }
+          let plan = try? clientStep("accounts", input)
+          if plan?["effect"] as? String == "resume", let cookie = saved?.cookie {
             model = Model(access: WorkspaceAccess(origin: workspace, cookie: cookie))
           } else {
-            signingIn = true
+            if plan?["effect"] as? String == "clear" { SavedSession.clear() }
+            transition("start")
           }
           restoring = false
         }
       } else if let model, !model.access.expired {
         @Bindable var access = model.access
-        Root(model: model) {
-          Task {
-            #if os(iOS)
-              await notifications.signOut(model: model)
-            #endif
-            SavedDrafts.save(SavedDrafts())
-            model.access.disconnect()
-            self.model = nil
-            error = ""
-          }
-        }
+        Root(model: model) { transition("logout") }
         #if os(iOS)
           .task { await notifications.restore(model: model) }
         #endif
@@ -181,19 +221,14 @@ struct WorkspaceSetup: View {
             Text(browserHost.isEmpty ? workspace.host ?? workspace.absoluteString : browserHost)
               .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             Spacer()
-            Button("Cancel") { signingIn = false }.tint(.primary).fixedSize()
+            Button("Cancel") { transition("cancel") }.tint(.primary).fixedSize()
           }.padding()
           AccessBrowser(origin: workspace, host: $browserHost) { result in
-            guard signingIn else { return }
-            signingIn = false
             switch result {
             case .success(let cookie):
-              SavedSession.save(cookie)
-              model = Model(access: WorkspaceAccess(origin: workspace, cookie: cookie))
+              transition("finish", cookie: cookie)
             case .failure(let failure):
-              error = (failure as? URLError)?.code == .notConnectedToInternet
-                ? "You’re offline. Check your connection and try again."
-                : "We couldn’t finish signing you in. Please try again."
+              transition("finish", offline: (failure as? URLError)?.code == .notConnectedToInternet)
             }
           }
         }
@@ -205,19 +240,14 @@ struct WorkspaceSetup: View {
             Text("Relay").font(.largeTitle.bold())
             if !error.isEmpty { Text(error).foregroundStyle(.orange) }
             Button {
-              error = ""
-              browserHost = ""
-              signingIn = true
+              transition("start")
             } label: {
               Label("Sign in", systemImage: "lock.fill")
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
             }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
           }.padding(24)
         }.onAppear {
-          if model?.access.expired == true {
-            model = nil
-            error = "Your session ended. Sign in again."
-          }
+          if model?.access.expired == true { transition("expire") }
         }
       }
     }.preferredColorScheme(.dark)

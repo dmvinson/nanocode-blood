@@ -34,9 +34,15 @@ For a local Worker outside the demo, the native host defaults to `http://localho
 
 ## Screen contract
 
-`view/view.blood` decodes the owner's state and route, projects thread and app rows, calculates summaries and binds commands. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding WASM module and native static libraries. DOM and SwiftUI provide platform controls, navigation, search, clipboard, draft buffers and HTTP. No provider credentials go into Blood.
+`view/view.blood` decodes the owner's state and route, projects thread and app rows, calculates summaries and binds commands. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding Wasm module and native static libraries. Blood handles navigation, forms, messages, drafts, transport, accounts, media and diagnostics decisions. DOM and SwiftUI render controls, collect input and execute effects such as storage, clipboard access and HTTP.
 
 Hosts watch `/api/events` for revisions and poll when disconnected. The demo uses polling only. The signed iPhone app saves chat drafts and unconfirmed sends in a protected file excluded from backups. Web saves them in tab-scoped session storage when available. Retry uses the original client ID; reopening a chat never automatically resubmits an uncertain action. Save a note before proposing it.
+
+## Client coverage gate
+
+From `relay/`, run `bun run build && bun client/coverage.mjs`. The gate reads the compiler's inventory of `RowCommand`, `*Event` and `*Action` variants. Each event domain must have a matching `relay_<domain>` Wasm export. Give each variant a unique `@std.Json` name within its enum and exercise it in `<domain>.sim.mjs` with an assertion about the result. For a new row command, extend `commands.sim.mjs` so the view offers it, the form binds it and the fixture Worker advances the workspace revision.
+
+The gate compares two fresh Wasm runs with a native Blood library using the same C interface as Swift. It checks declared actions, not every input or ordering. A decision written only in a host is invisible to this inventory. Keep decisions in Blood and check rendering, OS permissions, secure storage and external sign-in on the relevant platform.
 
 ## Replay sync decisions
 

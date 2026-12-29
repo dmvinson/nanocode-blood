@@ -10,6 +10,12 @@ struct Outgoing: Codable, Identifiable {
   let id, thread: String
   let action: [String: String]
   let attachment: [String: String]?
+  var pending: [String: Any] {
+    var fields: [String: Any] = action
+    fields["clientId"] = id
+    fields["attached"] = attachment != nil
+    return fields
+  }
   var command: [String: Any] {
     var result: [String: Any] = action
     result["clientId"] = id
@@ -52,10 +58,8 @@ struct Row: Decodable {
     ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield",
      "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass", "notes": "book"][target] ?? "square"
   }
-  var draftKey: String {
-    if kind == "compose" || kind == "thread" { return "compose:" + key }
-    return kind + ":" + key + ":" + title
-  }
+  let editorKey: String?
+  var draftKey: String { editorKey ?? (kind + ":" + key + ":" + title) }
 }
 struct Screen: Decodable {
   let title: String
@@ -67,22 +71,49 @@ private struct SyncDecision: Decodable {
   let apply, accepted, signOut, refresh: Bool
   let target, pollMs, reconnectMs: Int
   let confirmed, missing: [String]
-  let send: String
+  var transport: [String: Any] {
+    ["apply": apply, "accepted": accepted, "signOut": signOut, "refresh": refresh,
+     "target": target, "pollMs": pollMs, "reconnectMs": reconnectMs]
+  }
 }
 
 typealias BloodRender = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int) -> Int32
 
-private func project<T: Decodable>(_ data: Data, using render: BloodRender) throws -> T {
+private func projection(_ data: Data, using render: BloodRender) throws -> Data {
   try data.withUnsafeBytes { bytes in
     let input = bytes.bindMemory(to: UInt8.self).baseAddress
     var buffer = [UInt8](repeating: 0, count: max(128, data.count * 2))
     while true {
       let size = Int(render(input, data.count, &buffer, buffer.count))
       guard size > 0 else { throw URLError(.cannotParseResponse) }
-      if size <= buffer.count { return try JSONDecoder().decode(T.self, from: Data(buffer.prefix(size))) }
+      if size <= buffer.count { return Data(buffer.prefix(size)) }
       buffer = [UInt8](repeating: 0, count: size)
     }
   }
+}
+
+private func project<T: Decodable>(_ data: Data, using render: BloodRender) throws -> T {
+  try JSONDecoder().decode(T.self, from: projection(data, using: render))
+}
+
+func clientStep(_ domain: String, _ input: [String: Any]) throws -> [String: Any] {
+  let render: BloodRender
+  switch domain {
+  case "messages": render = relay_messages
+  case "debug": render = relay_debug
+  case "navigation": render = relay_navigation
+  case "forms": render = relay_forms
+  case "drafts": render = relay_drafts
+  case "transport": render = relay_transport
+  case "accounts": render = relay_accounts
+  case "media": render = relay_media
+  default: throw URLError(.unsupportedURL)
+  }
+  let data = try projection(JSONSerialization.data(withJSONObject: input), using: render)
+  guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    throw URLError(.cannotParseResponse)
+  }
+  return result
 }
 
 private struct Diagnostic: Decodable {
@@ -152,11 +183,13 @@ private struct Diagnostic: Decodable {
 
   fileprivate func diagnostics() async throws -> [Diagnostic] {
     struct Feed: Decodable { let events: [Diagnostic] }
-    let (data, code) = try await request("/api/diagnostics")
-    guard code == 200 else { throw URLError(.badServerResponse) }
-    let now = Int(Date.now.timeIntervalSince1970 * 1000)
+    guard let path = try clientStep("debug", ["event": "refresh"])["path"] as? String else { throw URLError(.badURL) }
+    let (data, code) = try await request(path)
+    let plan = try clientStep("debug", ["event": "response", "status": code ?? 0, "cancelled": Task.isCancelled])
+    if plan["effect"] as? String == "clear" { localEvents.removeAll() }
+    guard plan["effect"] as? String == "show" else { throw URLError(.badServerResponse) }
     return try JSONDecoder().decode(Feed.self, from: data).events.prefix(128).filter { event in
-      event.at >= now - 86_400_000 && (event.ms ?? 0) >= 0
+      (event.ms ?? 0) >= 0
         && [event.run, event.attempt].compactMap { $0 }.allSatisfy { Diagnostic.id($0.uuidString) != nil }
     }
   }
@@ -171,14 +204,22 @@ private struct Diagnostic: Decodable {
     var showingAccounts = false
     init(access: WorkspaceAccess) {
       self.access = access
-      let saved = SavedDrafts.load()
+      let source = SavedDrafts.load()
+      guard let plan = try? clientStep("drafts", source.input(event: "restore")),
+        let saved = source.projected(plan) else { return }
+      changingDrafts = true
       outbox = saved.outbox
       attachments = saved.attachments
       drafts = saved.text
+      changingDrafts = false
+      open(page)
     }
     func refreshCredential() async {
       let start = ContinuousClock.now
-      if let (data, code) = try? await request("/api/credential"), code == 200,
+      if let check = try? clientStep("accounts", ["event": "credential", "action": "check"]),
+        let path = check["path"] as? String, let (data, code) = try? await request(path),
+        let plan = try? clientStep("accounts", ["event": "settings", "status": code ?? 0]),
+        plan["effect"] as? String == "show",
         let status = try? JSONDecoder().decode(Credentials.self, from: data) {
         credentials = status
         record(.auth, start, true)
@@ -189,6 +230,7 @@ private struct Diagnostic: Decodable {
     }
   #else
     let base = ProcessInfo.processInfo.environment["RELAY_URL"] ?? "http://localhost:8787"
+    init() { open(page) }
   #endif
   private var state: [String: Any] = [:]
   private var busy = false
@@ -201,104 +243,139 @@ private struct Diagnostic: Decodable {
   var attachments: [String: [String: String]] = [:] { didSet { saveDrafts() } }
   private(set) var outbox: [Outgoing] = []
   private(set) var sending = Set<String>()
+  private var changingDrafts = false
   private func saveDrafts() {
     #if RELAY_ACCESS
-      guard !access.expired else { return }
-      let saved = drafts.filter {
-        ($0.key.hasPrefix("compose:") || $0.key.hasPrefix("recipient:")) && !$0.value.isEmpty
-      }
-      SavedDrafts.save(SavedDrafts(text: saved, attachments: attachments, outbox: outbox))
+      guard !changingDrafts else { return }
+      let source = SavedDrafts(text: drafts, attachments: attachments, outbox: outbox)
+      var input = source.input(event: "save")
+      input["signedOut"] = access.expired || signedOut
+      guard let plan = try? clientStep("drafts", input) else { return }
+      if plan["storage"] as? String == "remove" { SavedDrafts.clear() }
+      if plan["storage"] as? String == "write", let saved = source.projected(plan) { SavedDrafts.save(saved) }
     #endif
+  }
+  private var pendingDrafts: [[String: Any]] {
+    outbox.map { item in
+      var fields = item.pending
+      fields["sending"] = sending.contains(item.id)
+      return fields
+    }
   }
   func enqueue(_ command: [String: Any], composing: Bool = false, retryID: String? = nil) {
     guard let action = command as? [String: String] else { return }
-    var intent = action
+    let room = action["threadId"] ?? thread
+    var intent = command
     intent["clientId"] = retryID ?? UUID().uuidString
-    guard let id = try? decide(intent: intent, fresh: composing, retry: retryID != nil).send, !id.isEmpty else { return }
-    let item: Outgoing
-    if let existing = outbox.first(where: { $0.id == id }) {
-      item = existing
-    } else {
-      let room = action["threadId"] ?? thread
-      item = Outgoing(id: id, thread: room, action: action, attachment: composing ? attachments[room] : nil)
-      outbox.append(item)
-      if composing {
-        if item.attachment != nil { attachments[room] = nil }
-        drafts["compose:" + room] = nil
-      } else { saveDrafts() }
+    intent["attached"] = composing && attachments[room] != nil
+    guard let plan = try? clientStep("drafts", ["event": "enqueue", "apple": true, "signedOut": signedOut,
+      "intent": intent, "composing": composing, "retry": retryID != nil, "outbox": pendingDrafts]),
+      let id = plan["send"] as? String, !id.isEmpty, let transfer = plan["transfer"] as? String,
+      let clear = plan["clear"] as? [String] else { return }
+    if plan["append"] as? Bool == true {
+      changingDrafts = true
+      let file = transfer.isEmpty ? nil : attachments.removeValue(forKey: transfer)
+      outbox.append(Outgoing(id: id, thread: room, action: action, attachment: file))
+      for key in clear { drafts[key] = nil }
+      changingDrafts = false
+      saveDrafts()
     }
+    guard let item = outbox.first(where: { $0.id == id }) else { return }
     sending.insert(id)
     Task {
       let accepted = await sync(item.command)
       sending.remove(id)
-      if !accepted { await sync() }
+      let result = try? clientStep("drafts", ["event": "complete", "apple": true,
+        "clientId": id, "accepted": accepted, "signedOut": signedOut])
+      if result?["refresh"] as? Bool == true { await sync() }
     }
   }
   func discard(_ item: Outgoing) {
-    outbox.removeAll { $0.id == item.id }
+    retireDrafts(["event": "discard", "clientId": item.id, "outbox": pendingDrafts])
+  }
+  private func settleDrafts(_ decision: SyncDecision) {
+    retireDrafts(["event": "settle", "confirmed": decision.confirmed, "missing": decision.missing, "outbox": pendingDrafts])
+  }
+  private func retireDrafts(_ input: [String: Any]) {
+    guard let plan = try? clientStep("drafts", input), let ids = plan["remove"] as? [String], !ids.isEmpty else { return }
+    outbox.removeAll { ids.contains($0.id) }
     saveDrafts()
   }
-  func historyMatches() -> [String: String] {
-    guard !search.isEmpty else { return [:] }
-    var matches: [String: String] = [:]
-    for message in (state["messages"] as? [[String: Any]] ?? []).reversed() {
-      guard let id = message["threadId"] as? String, matches[id] == nil else { continue }
-      let file = (message["attachment"] as? [String: Any])?["name"] as? String
-      for text in [message["text"] as? String, file].compactMap({ $0 }) {
-        guard let match = text.localizedStandardRange(of: search) else { continue }
-        let start = text.index(match.lowerBound, offsetBy: -28, limitedBy: text.startIndex) ?? text.startIndex
-        matches[id] = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(160))
-        break
-      }
+  #if os(iOS)
+    private let platform = "ios"
+  #else
+    private let platform = "mac"
+  #endif
+  func filtered(_ screen: Screen) -> (rooms: [Row], matches: [String: String], rows: [Row]) {
+    guard !search.isEmpty || !appSearch.isEmpty else { return (screen.inbox, [:], screen.rows) }
+    // Supply native collation keys alongside original spelling for snippets.
+    func index(_ text: String) -> String {
+      let folded = text.folding(options: .diacriticInsensitive, locale: .current)
+      return folded == text ? "" : folded
     }
-    return matches
+    let rooms: [[String: Any]] = screen.inbox.map { room in
+      let draft = (drafts[room.draftKey] ?? "").precomposedStringWithCanonicalMapping
+      return ["key": room.key, "title": room.title.precomposedStringWithCanonicalMapping,
+              "active": room.activity != nil, "detail": room.detail.precomposedStringWithCanonicalMapping,
+              "draft": draft, "draftIndex": index(draft)]
+    }
+    let history: [[String: Any]] = search.isEmpty ? [] : (state["messages"] as? [[String: Any]] ?? [])
+    let messages = history.map { message in
+      let text = (message["text"] as? String ?? "").precomposedStringWithCanonicalMapping
+      let file = ((message["attachment"] as? [String: Any])?["name"] as? String ?? "").precomposedStringWithCanonicalMapping
+      return ["threadId": message["threadId"] as? String ?? "", "text": text, "file": file,
+              "textIndex": index(text), "fileIndex": index(file)]
+    }
+    guard let result = try? clientStep("navigation", [
+      "event": "search", "platform": platform, "current": ["page": page],
+      "query": search.precomposedStringWithCanonicalMapping, "queryIndex": index(search),
+      "rooms": rooms, "messages": messages, "find": appSearch.precomposedStringWithCanonicalMapping,
+      "items": screen.rows.map { ["kind": $0.kind, "title": $0.title.precomposedStringWithCanonicalMapping] },
+    ]), let visible = result["visible"] as? [Bool], let snippets = result["snippets"] as? [String],
+      let show = result["show"] as? [Bool] else { return (screen.inbox, [:], screen.rows) }
+    var matches: [String: String] = [:]
+    for (room, snippet) in zip(screen.inbox, snippets) where !snippet.isEmpty { matches[room.key] = snippet }
+    return (zip(screen.inbox, visible).compactMap { $1 ? $0 : nil }, matches,
+            zip(screen.rows, show).compactMap { $1 ? $0 : nil })
   }
   var notice = ""
   var search = ""
+  var appSearch = ""
   // Marks a notice from background polling, which the next successful poll clears.
   private var pollFailed = false
-  #if os(iOS)
-    // Pages above the current one. "inbox" and "settings" are host pages; Blood renders them as chat.
-    @ObservationIgnored private var trail: [(page: String, connection: String, tool: String)] = []
-    var section: String {
-      switch page {
-      case "chat", "inbox", "new": "chat"
-      case "apps", "trip", "pack", "expenses", "notes": "apps"
-      default: trail.first?.page == "apps" ? "apps" : "settings"
-      }
-    }
-    func back() {
-      let last = trail.last ?? (page: page == "new" ? "inbox" : section, connection: "", tool: "")
-      open(last.page, last.connection.isEmpty ? nil : last.connection, tool: last.tool)
-    }
-  #endif
-  func open(_ route: String, _ id: String? = nil, tool: String = "") {
-    #if os(iOS)
-      let next = (page: route, connection: route == "inspect" ? id ?? "" : "", tool: tool)
-      if ["chat", "inbox", "apps", "settings"].contains(route) {
-        trail = []
-      } else if let i = trail.firstIndex(where: { $0 == next }) {
-        trail.removeSubrange(i...)
-      } else if (page, connection, self.tool) != next {
-        trail.append((page: page, connection: connection, tool: self.tool))
-      }
-      notice = ""
-    #endif
-    search = ""
-    page = route
-    if route == "chat", let id { thread = id }
-    connection = route == "inspect" ? id ?? "" : ""
-    self.tool = tool
-    do { try render() } catch { notice = error.localizedDescription }
+  @ObservationIgnored private var trail: [[String: String]] = []
+  private(set) var section = ""
+  func open(_ route: String, _ id: String = "") {
+    navigate(["event": "open", "target": route, "key": id])
   }
-  private func fail(_ message: String, poll: Bool) {
-    if poll && !pollFailed && !notice.isEmpty { return }
-    notice = message
-    pollFailed = poll
+  func navigate(_ action: [String: Any]) {
+    do {
+      var input = action
+      input["platform"] = platform
+      input["thread"] = thread
+      input["trail"] = trail
+      input["current"] = ["page": page, "connection": connection, "tool": tool]
+      let result = try clientStep("navigation", input)
+      guard result["changed"] as? Bool == true, let route = result["route"] as? [String: String],
+        let page = route["page"], let connection = route["connection"], let tool = route["tool"],
+        let thread = result["thread"] as? String, let section = result["section"] as? String,
+        let trail = result["trail"] as? [[String: String]] else { return }
+      if result["clearNotice"] as? Bool == true { notice = "" }
+      if result["clearSearch"] as? Bool == true { search = "" }
+      if result["clearFind"] as? Bool == true { appSearch = "" }
+      self.page = page
+      self.connection = connection
+      self.tool = tool
+      self.thread = thread
+      self.section = section
+      self.trail = trail
+      try render()
+    } catch { notice = error.localizedDescription }
   }
-  private func recover() {
-    if pollFailed { notice = "" }
-    pollFailed = false
+  private func feedback(_ plan: [String: Any]) {
+    guard let feedback = plan["feedback"] as? String, !feedback.isEmpty else { return }
+    if feedback != "recover" { notice = plan["notice"] as? String ?? "" }
+    pollFailed = feedback == "poll"
   }
   #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
     var preview: PreviewImage?
@@ -327,8 +404,7 @@ private struct Diagnostic: Decodable {
   private var pollDelay: Task<Void, Never>?
 
   private func decide(status: Int = 0, command: Bool = false, client: String? = nil,
-                      next: [String: Any]? = nil, event: Int = -1, pollOK: Bool = false,
-                      intent: [String: String]? = nil, fresh: Bool = false, retry: Bool = false) throws -> SyncDecision {
+                      next: [String: Any]? = nil, event: Int = -1, pollOK: Bool = false) throws -> SyncDecision {
     var input: [String: Any] = [
       "current": state["revision"] as? Int ?? -1, "target": target, "event": event,
       "status": status, "command": command, "chat": client != nil, "pollOK": pollOK,
@@ -336,22 +412,11 @@ private struct Diagnostic: Decodable {
     ]
     input["clientId"] = client
     input["state"] = next
-    if let intent {
-      input["intent"] = intent
-      input["fresh"] = fresh
-      input["retry"] = retry
-    }
-    if next != nil || client != nil || (intent != nil && !fresh) {
+    if next != nil || client != nil {
       input["outbox"] = outbox.map { item -> [String: Any] in
-        var entry: [String: Any] = ["type": item.action["type"] ?? "", "clientId": item.id,
+        ["type": item.action["type"] ?? "", "clientId": item.id,
           "threadId": item.action["threadId"] ?? "", "runId": item.action["runId"] ?? "",
           "sending": sending.contains(item.id)]
-        if intent != nil && !retry {
-          entry["text"] = item.action["text"]
-          entry["botId"] = item.action["botId"]
-          entry["attached"] = item.attachment != nil
-        }
-        return entry
       }
     }
     return try project(JSONSerialization.data(withJSONObject: input), using: relay_sync)
@@ -359,43 +424,25 @@ private struct Diagnostic: Decodable {
 
   private func runID(for command: [String: Any]?, in snapshot: [String: Any]) -> UUID? {
     if let id = Diagnostic.id(command?["runId"]) { return id }
-    guard let client = command?["clientId"] as? String,
-      let messages = snapshot["messages"] as? [[String: Any]],
-      let message = messages.last(where: { $0["clientId"] as? String == client })?["id"] as? String,
-      let runs = snapshot["runs"] as? [[String: Any]] else { return nil }
-    return Diagnostic.id(runs.last(where: { $0["messageId"] as? String == message })?["id"])
-  }
-
-  // A GET can coalesce revisions from several chats. Only tag an unambiguous update.
-  private func changedRun(in next: [String: Any]) -> UUID? {
-    guard let before = state["runs"] as? [[String: Any]],
-      let after = next["runs"] as? [[String: Any]] else { return nil }
-    var previous: [String: [String: Any]] = [:]
-    for run in before {
-      guard let id = run["id"] as? String else { return nil }
-      previous[id] = run
-    }
-    var changed: String?
-    for run in after {
-      guard let id = run["id"] as? String else { return nil }
-      if let old = previous.removeValue(forKey: id),
-        ["status", "text", "retryClientId"].allSatisfy({ old[$0] as? String == run[$0] as? String }) {
-        continue
-      }
-      guard changed == nil else { return nil }
-      changed = id
-    }
-    return previous.isEmpty ? Diagnostic.id(changed) : nil
+    var input: [String: Any] = ["event": "correlate"]
+    input["after"] = snapshot["runs"]
+    if let client = command?["clientId"] {
+      input["clientId"] = client
+      input["messages"] = snapshot["messages"]
+    } else if let before = state["runs"] { input["before"] = before }
+    else { return nil }
+    return Diagnostic.id(try? clientStep("debug", input)["run"])
   }
 
   @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false) async -> Bool {
-    guard !signedOut else { return false }
-    // A long tool request must not block streaming revisions or a different thread's send.
-    let type = command?["type"] as? String
-    let chat = command?["clientId"] != nil && (type == "message.send" || type == "run.retry")
+    let type = command?["type"] as? String ?? ""
+    let current = state["revision"] as? Int ?? -1
+    guard let begin = try? clientStep("transport", ["event": "begin", "apple": true, "signedOut": signedOut,
+      "current": current, "busy": busy, "command": command != nil, "op": type, "mcp": mcp,
+      "client": command?["clientId"] != nil]), begin["effect"] as? String == "request",
+      let path = begin["path"] as? String, let chat = begin["chat"] as? Bool,
+      let exclusive = begin["exclusive"] as? Bool else { return false }
     let client = chat ? command?["clientId"] as? String : nil
-    let exclusive = command != nil && !chat
-    if exclusive && busy { return false }
     if exclusive { busy = true }
     defer { if exclusive { busy = false } }
     let start = ContinuousClock.now
@@ -407,79 +454,79 @@ private struct Diagnostic: Decodable {
         record(chat ? (type == "run.retry" ? .retry : .send) : .sync, start, success, run: run)
       }
     }
-    let since = (state["revision"] as? Int).map { "?since=\($0)" } ?? ""
-    do {
-      let path = mcp ? "/api/mcp" : command == nil ? "/api/state" + since : "/api/command"
-      let (data, code) = try await request(path, command: command)
-      guard !signedOut else { return false }
-      let plan = try decide(status: code ?? 0, command: command != nil, client: client)
-      if plan.signOut { throw URLError(.userAuthenticationRequired) }
-      if code == 204 {
-        if !plan.accepted { throw URLError(.badServerResponse) }
-        success = command == nil ? nil : true
-        recover()
-        return true
-      }
-      if mcp, let code, (200...299).contains(code) {
-        notice = ""
-        if command?["type"] as? String == "disconnect" { open("connections") }
-        if command?["type"] as? String == "call", page != "chat" { open("approvals") }
-        await sync()
-        success = true
-        return true
-      }
-      guard code == 200, let next = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-      else {
-        if plan.accepted { success = true; return true }
-        fail(
-          (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
-            ?? "Unable to sync", poll: command == nil)
-        return false
-      }
-      let decision = try decide(status: 200, command: command != nil, client: client, next: next)
-      guard decision.accepted else { throw URLError(.badServerResponse) }
-      if chat { run = runID(for: command, in: next) }
-      if decision.apply {
-        if command == nil { run = changedRun(in: next) }
-        let previous = state
-        state = next
-        do { try render(run: run) } catch { state = previous; throw error }
-      }
-      if !decision.confirmed.isEmpty || !decision.missing.isEmpty {
-        outbox.removeAll { decision.confirmed.contains($0.id) || decision.missing.contains($0.id) }
-        saveDrafts()
-      }
-      if command != nil || since.isEmpty { notice = "" }
-      recover()
-      success = true
-      return true
-    } catch {
-      if command == nil && Task.isCancelled { return false }
-      if signedOut { return false }
-      if (error as? URLError)?.code == .userAuthenticationRequired {
+    func finish(_ plan: [String: Any]) -> Bool {
+      feedback(plan)
+      if plan["effect"] as? String == "signOut" {
         signedOut = true
         pollDelay?.cancel()
         state = [:]
         screen = nil
-        notice = ""
+        notice = plan["notice"] as? String ?? ""
+        pollFailed = false
         record(.auth, start, false, run: run)
       }
-      // A revision can confirm delivery before the corresponding POST times out.
-      if chat, (try? decide(command: true, client: client))?.accepted == true {
+      success = plan["effect"] as? String == "accept"
+      return success == true
+    }
+    do {
+      let (data, code) = try await request(path, command: command)
+      var decision = try decide(status: code ?? 0, command: command != nil, client: client)
+      func response(body: Bool = false, message: String = "") throws -> [String: Any] {
+        try clientStep("transport", ["event": "response", "apple": true, "signedOut": signedOut,
+          "command": command != nil, "op": type, "mcp": mcp, "chat": chat, "current": current,
+          "status": code ?? 0, "plan": decision.transport, "body": body,
+          "pollFailed": pollFailed, "hasNotice": !notice.isEmpty, "cancelled": Task.isCancelled,
+          "message": message])
+      }
+      var plan = try response(message: URLError(decision.signOut ? .userAuthenticationRequired : .badServerResponse).localizedDescription)
+      var next: [String: Any]?
+      switch plan["effect"] as? String {
+      case "snapshot":
+        next = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        decision = try decide(status: code ?? 0, command: command != nil, client: client, next: next)
+        plan = try response(body: true, message: next == nil ? "" : URLError(.badServerResponse).localizedDescription)
+      case "decode":
+        let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
+        plan = try response(body: true, message: message ?? "")
+      case "refresh":
+        feedback(plan)
+        navigate(["event": "completed", "target": type])
+        await sync()
         success = true
         return true
+      default: break
       }
-      fail(error.localizedDescription, poll: command == nil || chat)
-      return false
+      if plan["effect"] as? String == "apply", let next {
+        run = chat || command == nil ? runID(for: command, in: next) : nil
+        let previous = state
+        state = next
+        do { try render(run: run) } catch { state = previous; throw error }
+      } else if plan["effect"] as? String != "accept" {
+        return finish(plan)
+      }
+      settleDrafts(decision)
+      feedback(plan)
+      success = plan["unchanged"] as? Bool == true ? nil : true
+      return true
+    } catch {
+      // A revision can confirm delivery before the corresponding POST times out.
+      let auth = (error as? URLError)?.code == .userAuthenticationRequired
+      guard let decision = try? decide(status: auth ? 401 : 0, command: command != nil, client: client),
+        let plan = try? clientStep("transport", ["event": "failure", "apple": true, "signedOut": signedOut,
+          "command": command != nil, "chat": chat, "plan": decision.transport, "message": error.localizedDescription,
+          "pollFailed": pollFailed, "hasNotice": !notice.isEmpty, "cancelled": Task.isCancelled]) else { return false }
+      return finish(plan)
     }
   }
 
   // Keep a low-frequency safety poll even if a suspended socket never reports a close.
   func poll() async {
-    while !Task.isCancelled && !signedOut {
+    while !Task.isCancelled {
       let ok = await sync()
-      guard let plan = try? decide(pollOK: ok), !plan.signOut else { return }
-      let delay = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(plan.pollMs)) }
+      guard let decision = try? decide(pollOK: ok),
+        let plan = try? clientStep("transport", ["event": "poll", "ok": ok, "plan": decision.transport]),
+        plan["effect"] as? String == "schedule", let ms = plan["ms"] as? Int else { return }
+      let delay = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(ms)) }
       pollDelay = delay
       await withTaskCancellationHandler { await delay.value } onCancel: { delay.cancel() }
       pollDelay = nil
@@ -488,11 +535,14 @@ private struct Diagnostic: Decodable {
 
   func listen() async {
     struct Event: Decodable { let revision: Int }
-    guard var parts = URLComponents(string: base + "/api/events"),
-      parts.scheme == "https" || ["localhost", "127.0.0.1"].contains(parts.host) else { return }
-    parts.scheme = parts.scheme == "https" ? "wss" : "ws"
-    guard let url = parts.url else { return }
-    while !Task.isCancelled && !signedOut {
+    while !Task.isCancelled {
+      guard var parts = URLComponents(string: base),
+        let start = try? clientStep("transport", ["event": "subscribe", "apple": true, "signedOut": signedOut,
+          "protocol": (parts.scheme ?? "") + ":", "hostname": parts.host ?? ""]),
+        start["effect"] as? String == "connect", let path = start["path"] as? String else { return }
+      parts.scheme = start["route"] as? String
+      parts.path += path
+      guard let url = parts.url else { return }
       #if RELAY_ACCESS
         guard let socket = access.socket(for: url) else { return }
       #else
@@ -512,17 +562,21 @@ private struct Diagnostic: Decodable {
           @unknown default: continue
           }
           guard let event = try? JSONDecoder().decode(Event.self, from: data),
-            let plan = try? decide(event: event.revision), !plan.signOut else { break }
+            let decision = try? decide(event: event.revision),
+            let plan = try? clientStep("transport", ["event": "hint", "revision": event.revision, "plan": decision.transport]),
+            plan["effect"] as? String == "hint", let revision = plan["target"] as? Int else { break }
           connected = true
-          target = plan.target
-          if plan.refresh { pollDelay?.cancel() }
+          target = revision
+          if plan["wake"] as? Bool == true { pollDelay?.cancel() }
         }
       } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
       socket.cancel(with: .goingAway, reason: nil)
       connected = false
-      pollDelay?.cancel()
-      guard let plan = try? decide(), !plan.signOut else { return }
-      try? await Task.sleep(for: .milliseconds(plan.reconnectMs))
+      guard let decision = try? decide(),
+        let plan = try? clientStep("transport", ["event": "close", "plan": decision.transport, "cancelled": Task.isCancelled]),
+        plan["effect"] as? String == "schedule", let ms = plan["ms"] as? Int else { return }
+      if plan["wake"] as? Bool == true { pollDelay?.cancel() }
+      try? await Task.sleep(for: .milliseconds(ms))
     }
   }
 }
@@ -565,20 +619,41 @@ enum Provider: String, CaseIterable {
   }
 }
 
+private extension Model {
+  func submitForm(_ fields: [String: Any]) -> (effect: String, command: [String: Any])? {
+    var input = fields
+    input["event"] = "submit"
+    do {
+      let result = try clientStep("forms", input)
+      if let message = result["notice"] as? String, !message.isEmpty { notice = message }
+      guard let command = result["command"] as? [String: Any], let effect = result["effect"] as? String else { return nil }
+      return (effect, command)
+    } catch {
+      notice = error.localizedDescription
+      return nil
+    }
+  }
+
+  func formReady(_ fields: [String: Any]) -> Bool {
+    var input = fields
+    input["event"] = "ready"
+    return (try? clientStep("forms", input)["ready"] as? Bool) == true
+  }
+}
+
 struct BotModel {
   var provider: Provider
   var id: String
 
-  init(_ value: String = "") {
-    provider = Provider.allCases.first { !$0.prefix.isEmpty && value.hasPrefix($0.prefix) } ?? .chatGPT
-    id = String(value.dropFirst(provider.prefix.count))
+  init() {
+    provider = .chatGPT
+    id = ""
   }
 
-  var value: String? {
-    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard provider == .chatGPT || !trimmed.isEmpty, !trimmed.contains(":"),
-      !trimmed.contains(where: \.isWhitespace) else { return nil }
-    return provider.prefix + trimmed
+  init(_ value: String) {
+    let fields = try? clientStep("forms", ["event": "model", "model": value])
+    provider = Provider.allCases.first { $0.prefix == fields?["provider"] as? String } ?? .chatGPT
+    id = fields?["model"] as? String ?? value
   }
 }
 
@@ -606,77 +681,77 @@ struct Editor: View {
   @State var amount = ""
   private var recipient: Binding<String> {
     let key = "recipient:" + row.key
-    return Binding(get: {
-      if let id = model.drafts[key], row.recipients.contains(id) { return id }
-      return row.recipients.first ?? ""
-    }, set: { model.drafts[key] = $0 })
+    func select(_ id: String) -> String? {
+      try? clientStep("forms", ["event": "select", "recipients": row.recipients, "recipient": id])["recipient"] as? String
+    }
+    return Binding(get: { select(model.drafts[key] ?? "") ?? "" }, set: { model.drafts[key] = select($0) })
   }
-  @State var members = Set<String>()
+  @State var members = [String]()
   @State var sending = false
-  @State private var intent: (label: String, cost: Double?, id: String)?
+  @State private var intent = [String: Any]()
   @FocusState var focused: Bool
   private var text: Binding<String> {
     Binding(
       get: { model.drafts[row.draftKey] ?? row.detail }, set: { model.drafts[row.draftKey] = $0 })
   }
+  private var bots: [String] { model.screen?.bots.map(\.id) ?? [] }
+  private func toggle(_ id: String) {
+    if let result = try? clientStep("forms", ["event": "select", "bots": bots, "members": members, "toggle": id]),
+       let ids = result["members"] as? [String] { members = ids }
+  }
+  private var fields: [String: Any] {
+    ["text": text.wrappedValue, "amount": amount, "members": members,
+     "provider": selection.provider.prefix, "model": selection.id]
+  }
+  private var input: [String: Any] {
+    var input = fields
+    input["kind"] = row.kind
+    input["action"] = row.command
+    input["detail"] = row.detail
+    input["busy"] = sending
+    input["attachment"] = model.attachments[row.key] != nil
+    input["recipients"] = row.recipients
+    input["recipient"] = model.drafts["recipient:" + row.key]
+    if row.kind == "group" { input["bots"] = bots }
+    return input
+  }
+  private var ready: Bool { model.formReady(input) }
   private func submit() {
-    guard !sending else { return }
-    var cmd = row.command
-    let value = text.wrappedValue
-    let submittedAmount = amount
-    cmd[row.field] = value
-    if creatingBot {
-      guard let identifier = selection.value else { return }
-      cmd["model"] = identifier
-    }
-    if row.kind == "call" {
-      guard let args = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any] else {
-        model.notice = "Arguments must be a JSON object."
-        return
-      }
-      cmd[row.field] = args
-    }
-    if row.kind == "cost" {
-      guard let cost = Double(submittedAmount), cost.isFinite, cost > 0 else {
-        model.notice = "Enter a positive amount"
-        return
-      }
-      cmd["cost"] = cost
-    }
-    if let type = cmd["type"] as? String, type == "pack.add" || type == "expense.add" {
-      let cost = cmd["cost"] as? Double
-      if intent?.label.utf8.elementsEqual(value.utf8) != true || intent?.cost != cost {
-        intent = (value, cost, UUID().uuidString)
-      }
-      cmd["clientId"] = intent?.id
-    }
-    if row.kind == "group" { cmd["botIds"] = Array(members) }
-    if row.recipients.count > 1 { cmd["botId"] = recipient.wrappedValue }
-    if row.kind == "compose" {
-      guard model.attachments[row.key] != nil || !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    var request = input
+    request["previous"] = intent
+    request["clientId"] = UUID().uuidString
+    guard let (effect, cmd) = model.submitForm(request) else { return }
+    if effect == "send" {
       model.enqueue(cmd, composing: true)
       return
     }
+    if cmd["clientId"] != nil { intent = cmd }
     #if os(iOS)
-      let known = Set((model.screen?.inbox ?? []).map(\.key))
+      let known = (model.screen?.inbox ?? []).map(\.key)
     #endif
+    let submitted = fields
     sending = true
     Task {
-      let sent = await model.sync(cmd, mcp: row.kind == "call")
+      let sent = await model.sync(cmd, mcp: effect == "mcp")
       sending = false
-      guard sent else { return }
-      intent = nil
-      if creatingBot { selection = BotModel() }
-      if model.drafts[row.draftKey] == value && amount == submittedAmount {
+      var completion: [String: Any] = ["event": "complete", "kind": row.kind, "action": row.command,
+        "accepted": sent, "submitted": submitted, "current": fields]
+      completion["clientId"] = cmd["clientId"]
+      completion["currentId"] = intent["clientId"]
+      #if os(iOS)
+        completion["page"] = model.page
+        completion["known"] = known
+        completion["rooms"] = model.screen?.inbox.map(\.key) ?? []
+      #endif
+      guard let done = try? clientStep("forms", completion) else { return }
+      if done["retire"] as? Bool == true { intent = [:] }
+      if done["clear"] as? Bool == true {
         model.drafts[row.draftKey] = nil
         amount = ""
+        members = []
+        selection = BotModel()
       }
-      #if os(iOS)
-        // A new bot or group opens straight into its conversation.
-        if model.page == "new", let room = model.screen?.inbox.first(where: { !known.contains($0.key) }) {
-          model.open("chat", room.key)
-        }
-      #endif
+      if let room = done["open"] as? String, !room.isEmpty { model.open("chat", room) }
     }
   }
   var body: some View {
@@ -687,14 +762,6 @@ struct Editor: View {
     #endif
   }
   #if os(iOS)
-    private var ready: Bool {
-      if sending || (creatingBot && selection.value == nil) { return false }
-      if row.kind == "compose", model.attachments[row.key] != nil { return true }
-      if row.kind == "editor" { return text.wrappedValue != row.detail }
-      if row.kind == "group" && members.isEmpty { return false }
-      if row.kind == "cost" && amount.isEmpty { return false }
-      return !text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
     private func botName(_ id: String) -> String {
       model.screen?.bots.first { $0.id == id }?.name ?? id
     }
@@ -705,7 +772,7 @@ struct Editor: View {
           ForEach(model.screen?.bots ?? []) { bot in
             let on = members.contains(bot.id)
             Button {
-              if on { members.remove(bot.id) } else { members.insert(bot.id) }
+              toggle(bot.id)
             } label: {
               HStack(spacing: 12) {
                 Portrait(name: bot.name, size: 40)
@@ -797,9 +864,7 @@ struct Editor: View {
             bot.name,
             isOn: Binding(
               get: { members.contains(bot.id) },
-              set: { on in
-                if on { members.insert(bot.id) } else { members.remove(bot.id) }
-              }))
+              set: { _ in toggle(bot.id) }))
         }
       }
       if row.recipients.count > 1 {
@@ -825,9 +890,7 @@ struct Editor: View {
         ).padding(.horizontal, 12).padding(.vertical, 6).foregroundStyle(.black)
           .background(.white, in: RoundedRectangle(cornerRadius: 8))
           .opacity(row.kind != "editor" && text.wrappedValue.isEmpty ? 0.55 : 1)
-          .disabled(
-            (creatingBot && selection.value == nil) || (row.kind != "editor"
-              && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+          .disabled(!ready)
       }
     }.padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
   }
@@ -840,10 +903,13 @@ private struct MessageText: View {
   var blocks: [Row.Block]? = nil
   var mine = false
 
-  private func insert(_ value: String) {
-    let key = "compose:" + model.thread
-    let current = model.drafts[key] ?? ""
-    model.drafts[key] = current.isEmpty ? value : current + "\n" + value
+  private func messageValue(_ event: String) -> String? {
+    try? clientStep("messages", ["event": event, "text": text,
+      "draft": model.drafts["compose:" + model.thread] ?? ""])["value"] as? String
+  }
+
+  private func insert(_ event: String) {
+    if let value = messageValue(event) { model.drafts["compose:" + model.thread] = value }
   }
 
   @ViewBuilder private var formatted: some View {
@@ -875,6 +941,7 @@ private struct MessageText: View {
   var body: some View {
     formatted.textSelection(.enabled).contextMenu {
       Button("Copy", systemImage: "doc.on.doc") {
+        guard let text = messageValue("copy") else { return }
         #if os(iOS)
           UIPasteboard.general.string = text
         #else
@@ -882,11 +949,9 @@ private struct MessageText: View {
           NSPasteboard.general.setString(text, forType: .string)
         #endif
       }
-      ShareLink(item: text)
-      Button("Quote", systemImage: "text.quote") {
-        insert("> " + text.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n")
-      }
-      Button("Edit as new", systemImage: "pencil") { insert(text) }
+      if let value = messageValue("share") { ShareLink(item: value) }
+      Button("Quote", systemImage: "text.quote") { insert("quote") }
+      Button("Edit as new", systemImage: "pencil") { insert("edit") }
     }
     .padding(.leading, mine ? 42 : 0)
     .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
@@ -918,6 +983,16 @@ struct Widget: View {
   let model: Model
   let row: Row
   @State private var disconnect = false
+  private func submitAction(mode: String = "", confirmed: Bool = false) {
+    guard let (effect, command) = model.submitForm(["kind": row.kind, "action": row.command,
+      "selected": row.selected, "mode": mode, "confirmed": confirmed]) else { return }
+    switch effect {
+    case "confirm": disconnect = true
+    case "send": model.enqueue(command)
+    case "request", "mcp": Task { await model.sync(command, mcp: effect == "mcp") }
+    default: break
+    }
+  }
   #if os(macOS)
     private static let coast = Bundle.main.url(forResource: "coast", withExtension: "png")
       .flatMap(NSImage.init(contentsOf:)).map(Image.init(nsImage:))
@@ -949,9 +1024,7 @@ struct Widget: View {
         Text(row.title).fontWeight(.medium)
         Spacer()
         Picker(row.title, selection: Binding(get: { row.detail }, set: { mode in
-          var cmd = row.command
-          cmd["mode"] = mode
-          Task { await model.sync(cmd, mcp: true) }
+          submitAction(mode: mode)
         })) {
           Text("Off").tag("off")
           Text("Ask every time").tag("ask")
@@ -1009,7 +1082,7 @@ struct Widget: View {
       }
     } else if let approve = row.command["approve"] as? Bool {
       Button {
-        Task { await model.sync(row.command, mcp: row.kind == "mcp") }
+        submitAction()
       } label: {
         Text(row.title).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 46)
           .foregroundStyle(approve ? Color.black : Color.white)
@@ -1023,20 +1096,10 @@ struct Widget: View {
       }
     } else {
       Button {
-        if row.kind == "thread" {
-          model.open("chat", row.key)
-        } else if row.target == "inspect" {
-          model.open("inspect", row.key, tool: row.kind == "toolEntry" ? row.title : "")
-        } else if !row.target.isEmpty {
-          model.open(row.target)
-        } else if row.kind == "fixture" {
-          Task { await model.sync(["type": "connect", "name": "Demo tools", "target": ["type": "fixture"]], mcp: true) }
-        } else if row.command["type"] as? String == "disconnect" {
-          disconnect = true
-        } else if let type = row.command["type"] as? String, ["run.retry", "message.send"].contains(type) {
-          model.enqueue(row.command)
+        if row.kind == "thread" || !row.target.isEmpty {
+          model.navigate(["event": "link", "kind": row.kind, "target": row.target, "key": row.key, "title": row.title])
         } else {
-          Task { await model.sync(row.command, mcp: row.kind == "mcp") }
+          submitAction()
         }
       } label: {
         HStack(spacing: 10) {
@@ -1060,7 +1123,7 @@ struct Widget: View {
             .white.opacity(row.selected ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 9))
       }.accessibilityAddTraits(row.selected ? .isSelected : [])
         .confirmationDialog("Disconnect this server and remove bot access?", isPresented: $disconnect) {
-          Button("Disconnect", role: .destructive) { Task { await model.sync(row.command, mcp: true) } }
+          Button("Disconnect", role: .destructive) { submitAction(confirmed: true) }
         }
     }
   }
@@ -1083,6 +1146,24 @@ private struct BotProfile: View {
     _selection = State(initialValue: BotModel(bot.model ?? ""))
   }
 
+  private var fields: [String: Any] {
+    ["kind": "profile", "action": ["botId": bot.id], "busy": saving,
+      "text": name, "instructions": instructions, "provider": selection.provider.prefix, "model": selection.id]
+  }
+
+  private func save() {
+    let request = fields
+    guard let (_, cmd) = model.submitForm(request) else { return }
+    saving = true
+    Task {
+      let sent = await model.sync(cmd)
+      saving = false
+      let done = try? clientStep("forms", ["event": "complete", "kind": "profile", "accepted": sent,
+        "submitted": request, "current": fields])
+      if done?["clear"] as? Bool == true { dismiss() }
+    }
+  }
+
   var body: some View {
     NavigationStack {
       Form {
@@ -1096,15 +1177,7 @@ private struct BotProfile: View {
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
-            Button("Save") {
-              guard let identifier = selection.value else { return }
-              saving = true
-              Task {
-                if await model.sync(["type": "bot.update", "botId": bot.id, "name": name,
-                  "instructions": instructions, "model": identifier]) { dismiss() }
-                saving = false
-              }
-            }.disabled(saving || selection.value == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Save", action: save).disabled(!model.formReady(fields))
           }
         }
     }
@@ -1345,7 +1418,7 @@ private struct BotProfile: View {
             Text(title).font(.headline).lineLimit(1).padding(.horizontal, 56)
               .accessibilityAddTraits(.isHeader)
             HStack {
-              Button { model.back() } label: { circle("chevron.left") }.accessibilityLabel("Back")
+              Button { model.navigate(["event": "back"]) } label: { circle("chevron.left") }.accessibilityLabel("Back")
               Spacer()
             }
           }
@@ -1426,10 +1499,12 @@ private struct BotProfile: View {
       VStack(spacing: 10) {
         if model.page == "chat", let screen = model.screen {
           #if RELAY_ACCESS
-            if model.credentials?.connected == false,
+            if let credentials = model.credentials,
               let bot = screen.bots.first(where: { $0.id == model.thread }),
-              BotModel(bot.model ?? "").provider == .chatGPT,
-              !screen.rows.contains(where: { $0.kind == "connectChatGPT" }) {
+              let account = try? clientStep("accounts", ["event": "account", "apple": true,
+                "provider": String(BotModel(bot.model ?? "").provider.prefix.dropLast()),
+                "connected": credentials.connected, "listed": screen.rows.contains(where: { $0.kind == "connectChatGPT" })]),
+              account["showLogin"] as? Bool == true {
               Button { model.connectChatGPT() } label: {
                 Label("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus")
                   .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44).floating(Capsule())
@@ -1472,8 +1547,7 @@ private struct BotProfile: View {
       let on = model.section == section
       let badge = section == "settings" && pending > 0
       return Button {
-        // Messages returns to the open conversation first; tapping it again shows the inbox.
-        model.open(section == "chat" && on ? "inbox" : section)
+        model.navigate(["event": "tab", "target": section])
       } label: {
         VStack(spacing: 3) {
           Image(systemName: symbol).symbolVariant(on ? .fill : .none)
@@ -1494,14 +1568,7 @@ private struct BotProfile: View {
     }
 
     @ViewBuilder private func inbox(_ screen: Screen) -> some View {
-      let matches = model.historyMatches()
-      let rooms = screen.inbox.filter { room in
-        let draft = model.drafts[room.draftKey] ?? ""
-        let preview = room.activity == nil ? "" : room.detail
-        return model.search.isEmpty || matches[room.key] != nil || [room.title, preview, draft].contains {
-          $0.localizedCaseInsensitiveContains(model.search)
-        }
-      }
+      let (rooms, matches, _) = model.filtered(screen)
       if rooms.isEmpty && !model.search.isEmpty { ContentUnavailableView.search(text: model.search) }
       LazyVStack(spacing: 2) {
         ForEach(rooms, id: \.key) { room in
@@ -1660,9 +1727,10 @@ private struct Diagnostics: View {
         .font(.callout).foregroundStyle(.secondary)
       if refreshing { ProgressView("Refreshing server events…") }
       if unavailable { Text("Server events unavailable. Check your connection and refresh.").foregroundStyle(.orange) }
-      let cutoff = Int(Date.now.timeIntervalSince1970 * 1000) - 86_400_000
-      let events = (model.localEvents.map { ("Device", $0) } + server.map { ("Server", $0) })
-        .filter { $0.1.at >= cutoff }.sorted { $0.1.at > $1.1.at }
+      let feed = model.localEvents.map { ("Device", $0) } + server.map { ("Server", $0) }
+      let order = try? clientStep("debug", ["event": "display", "dates": feed.map { $0.1.at },
+        "now": Int(Date.now.timeIntervalSince1970 * 1000)])["indices"] as? [Int]
+      let events = (order ?? []).map { feed[$0] }
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 10) {
           if events.isEmpty && !refreshing { Text("No recent events.").foregroundStyle(.secondary) }
@@ -1708,7 +1776,6 @@ struct Root: View {
   @Environment(\.scenePhase) private var phase
   #if os(macOS)
     @State private var profile: Bot?
-    @State private var appSearch = ""
     @State private var confirmSignOut = false
   #endif
   #if RELAY_ACCESS
@@ -1749,6 +1816,7 @@ struct Root: View {
     VStack(spacing: 0) {
       if !model.notice.isEmpty { Text(model.notice).padding() }
       if let screen = model.screen {
+        let (rooms, _, rows) = model.filtered(screen)
         HStack(spacing: 0) {
           VStack(spacing: 14) {
             HStack(spacing: 14) {
@@ -1756,7 +1824,7 @@ struct Root: View {
               Spacer()
               Button("New chat", systemImage: "square.and.pencil") { model.open("new") }
                 .keyboardShortcut("n").help("New chat")
-              Button("Apps", systemImage: "square.grid.2x2") { appSearch = ""; model.open("apps") }
+              Button("Apps", systemImage: "square.grid.2x2") { model.navigate(["event": "tab", "target": "apps"]) }
                 .help("Apps")
               Menu {
                 Button("Saved facts", systemImage: "bookmark") { model.open("memory") }
@@ -1786,18 +1854,13 @@ struct Root: View {
               }
             }
             ScrollView {
-              let matches = model.historyMatches()
-              ForEach(screen.inbox.filter {
-                model.search.isEmpty || matches[$0.key] != nil
-                  || model.drafts[$0.draftKey]?.localizedStandardContains(model.search) == true
-                  || ($0.title + $0.detail).localizedCaseInsensitiveContains(model.search)
-              }, id: \.key) { row in Widget(model: model, row: row) }
+              ForEach(rooms, id: \.key) { row in Widget(model: model, row: row) }
             }
           }.padding().frame(width: 270).background(.white.opacity(0.025))
           Divider()
           VStack(alignment: .leading, spacing: 16) {
             HStack {
-              if ["trip", "expenses", "pack", "notes", "connections", "inspect", "memory", "approvals"].contains(model.page) {
+              if model.section == "apps" && model.page != "apps" {
                 Button("← Apps") { model.open("apps") }
               }
               Text(screen.title).font(.title.bold())
@@ -1807,7 +1870,7 @@ struct Root: View {
               }
               Spacer()
               if model.page == "apps" {
-                TextField("Find an app", text: $appSearch).frame(maxWidth: 170)
+                TextField("Find an app", text: $model.appSearch).frame(maxWidth: 170)
               }
               if let tool = screen.rows.first(where: { $0.kind == "tool" }) {
                 Button(tool.title) { Task { await model.sync(tool.command) } }.foregroundStyle(
@@ -1820,15 +1883,13 @@ struct Root: View {
                   Text("Each bot uses its facts in direct chats. Other bots only see facts you share.")
                     .foregroundStyle(.secondary)
                 }
-                ForEach(screen.rows.indices, id: \.self) { i in
-                  let row = screen.rows[i]
-                  if !["tool", "compose", "remove", "tile"].contains(row.kind)
-                    && (model.page != "apps" || appSearch.isEmpty || (row.kind == "manage" && row.title.localizedCaseInsensitiveContains(appSearch)))
-                  {
+                ForEach(rows.indices, id: \.self) { i in
+                  let row = rows[i]
+                  if !["tool", "compose", "remove", "tile"].contains(row.kind) {
                     HStack {
                       Widget(model: model, row: row)
-                      if i + 1 < screen.rows.count, screen.rows[i + 1].kind == "remove" {
-                        let remove = screen.rows[i + 1]
+                      if i + 1 < rows.count, rows[i + 1].kind == "remove" {
+                        let remove = rows[i + 1]
                         Button {
                           Task { await model.sync(remove.command) }
                         } label: {
@@ -1841,11 +1902,7 @@ struct Root: View {
                 if model.page == "chat" { Outbox(model: model) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 190))]) {
                   ForEach(
-                    screen.rows.filter {
-                      $0.kind == "tile"
-                        && (model.page != "apps" || appSearch.isEmpty
-                          || $0.title.localizedCaseInsensitiveContains(appSearch))
-                    }, id: \.target
+                    rows.filter { $0.kind == "tile" }, id: \.target
                   ) { row in
                     Widget(model: model, row: row)
                   }

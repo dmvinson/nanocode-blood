@@ -1,4 +1,4 @@
-import { diagnosticHint } from './view.mjs'
+import { clientStep, diagnosticHint } from './view.mjs'
 
 const stages = new Set([
   'auth', 'send', 'retry', 'reassign', 'cancel', 'dispatch', 'claim', 'provider', 'firstDelta',
@@ -39,8 +39,9 @@ function show(server, selected = '') {
     if (!Number.isSafeInteger(at)) continue
     events.push({ at, stage, outcome, ms, run: uuid(run), attempt: uuid(attempt), source: 'Server' })
   }
-  for (const { at, stage, outcome, ms, run, attempt, source } of events.sort((a, b) => b.at - a.at)) {
-    if (at < now - 86400000 || at > now + 60000) continue
+  const { indices } = clientStep('debug', { event: 'display', dates: events.map(e => e.at), now })
+  for (const index of indices) {
+    const { at, stage, outcome, ms, run, attempt, source } = events[index]
     if (run && !filter.namedItem(run)) {
       const option = new Option(`${new Date(at).toLocaleTimeString()} · Run ${run.slice(0, 8)}`, run)
       option.id = run
@@ -79,11 +80,17 @@ function show(server, selected = '') {
 }
 
 filter.onchange = () => {
-  for (const row of list.children) row.hidden = !!filter.value && row.dataset.run !== filter.value
+  const runs = Array.from(list.children, row => row.dataset.run)
+  const visible = new Set(clientStep('debug', { event: 'filter', runs, selected: filter.value }).indices)
+  for (const [i, row] of Array.from(list.children).entries()) row.hidden = !visible.has(i)
   list.scrollTop = 0
 }
 
 async function load() {
+  if (!clientStep) {
+    status.textContent = 'Reload Relay to restart the view.'
+    return
+  }
   const controller = new AbortController()
   pending = controller
   refresh.disabled = true
@@ -91,20 +98,20 @@ async function load() {
   const selected = filter.value
   show([], selected)
   try {
-    const response = await fetch('/api/diagnostics', {
+    const response = await fetch(clientStep('debug', { event: 'refresh' }).path, {
       cache: 'no-store', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
     })
-    if (response.status === 401 || response.status === 403) {
-      if (!controller.signal.aborted) {
-        local.length = 0
-        list.replaceChildren()
-        filter.replaceChildren()
-        filter.hidden = true
-        status.textContent = 'Sign in and reload Relay to see diagnostics.'
-      }
+    const { effect } = clientStep('debug', { event: 'response', status: response.status, cancelled: controller.signal.aborted })
+    if (effect === 'ignore') return
+    if (effect === 'clear') {
+      local.length = 0
+      list.replaceChildren()
+      filter.replaceChildren()
+      filter.hidden = true
+      status.textContent = 'Sign in and reload Relay to see diagnostics.'
       return
     }
-    if (!response.ok) throw Error()
+    if (effect !== 'show') throw Error()
     const { events } = await response.json()
     if (!Array.isArray(events)) throw Error()
     if (controller.signal.aborted) return

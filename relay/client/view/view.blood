@@ -171,31 +171,46 @@ priv fn decide(req: SyncInput) -> Decision {
 @export("relay_sync")
 pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, decide) }
 
-// Commands carry only fixed arguments. Editors bind the named field at submit time.
-@derive(std.Json)
-priv struct Action {
-    @std.Json(rename: "type") op: str = "",
-    @std.Json(omit_empty: true) text: str = "",
-    @std.Json(omit_empty: true) botId: str = "",
-    @std.Json(omit_empty: true) threadId: str = "",
-    @std.Json(omit_empty: true) itemId: str = "",
-    @std.Json(omit_empty: true) expenseId: str = "",
-    @std.Json(omit_empty: true) runId: str = "",
-    @std.Json(omit_empty: true) campId: str = "",
-    @std.Json(omit_empty: true) memoryId: str = "",
-    @std.Json(omit_empty: true) approvalId: str = "",
-    @std.Json(omit_empty: true) connectionId: str = "",
-    @std.Json(omit_empty: true) tool: str = "",
-    @std.Json(omit_empty: true) requestId: str = "",
-    @std.Json(omit_empty: true) done: Option<bool> = Option.None,
-    @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
+// The wire names are also the action inventory for deterministic replay.
+@derive(Copy, Eq, std.Json)
+priv enum RowCommand {
+    @std.Json(rename: "message.send") Send,
+    @std.Json(rename: "run.cancel") Cancel,
+    @std.Json(rename: "run.retry") Retry,
+    @std.Json(rename: "run.reassign") Reassign,
+    @std.Json(rename: "bot.create") CreateBot,
+    @std.Json(rename: "bot.update") UpdateBot,
+    @std.Json(rename: "group.create") CreateGroup,
+    @std.Json(rename: "memory.add") Remember,
+    @std.Json(rename: "memory.share") Share,
+    @std.Json(rename: "memory.revoke") Revoke,
+    @std.Json(rename: "connect") Connect,
+    @std.Json(rename: "disconnect") Disconnect,
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "grant") Grant,
+    @std.Json(rename: "call") Call,
+    @std.Json(rename: "decide") Decide,
+    @std.Json(rename: "executor.read") Read,
+    @std.Json(rename: "trip.select") SelectTrip,
+    @std.Json(rename: "pack.create") Pack,
+    @std.Json(rename: "pack.add") AddItem,
+    @std.Json(rename: "pack.remove") RemoveItem,
+    @std.Json(rename: "pack.toggle") Toggle,
+    @std.Json(rename: "expense.add") AddExpense,
+    @std.Json(rename: "expense.remove") RemoveExpense,
+    @std.Json(rename: "note.edit") Edit,
+    @std.Json(rename: "send.propose") Propose,
+    @std.Json(rename: "approval.decide") Approve,
+    @std.Json(rename: "send.simulate") Simulate,
 }
+
 // No language means prose; an empty language means an unlabelled code block.
 @derive(std.Json)
 priv struct Block { text: str, language: Option<str> }
 @derive(std.Json)
 priv struct Row {
     kind: str, title: str, detail: str = "", target: str = "", key: str = "",
+    @std.Json(omit_empty: true) editorKey: str = "",
     @std.Json(omit_empty: true) blocks: Vec<Block> = Vec.new<Block>(),
     @std.Json(omit_empty: true) summary: str = "",
     @std.Json(omit_empty: true) activity: Option<u64> = Option.None,
@@ -257,8 +272,8 @@ priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
     rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
     rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
     if r.status == "pending" {
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(true) } })
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(false) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
     }
     if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
 }
@@ -323,20 +338,20 @@ priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run) {
         }
     }
     if r.status == "queued" || r.status == "running" {
-        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: "run.cancel", runId: r.id.clone() } })
+        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: .Some(RowCommand.Cancel), runId: r.id.clone() } })
         let dm = direct(room)
         let members = membership(room.botIds)
         for b in s.bots {
             if b.id == r.botId { continue }
             if !dm && !members.contains(b.id) { continue }
             let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
-            rows.push(Row { kind: "button", title: move label, action: Action { op: "run.reassign", runId: r.id.clone(), botId: b.id.clone() } })
+            rows.push(Row { kind: "button", title: move label, action: Action { op: .Some(RowCommand.Reassign), runId: r.id.clone(), botId: b.id.clone() } })
         }
     } else if r.status == "failed" || r.status == "cancelled" {
         if r.code == "connect" {
             rows.push(Row { kind: "connectChatGPT", title: "Connect ChatGPT" })
         }
-        rows.push(Row { kind: "button", title: "Retry", action: Action { op: "run.retry", runId: r.id.clone() } })
+        rows.push(Row { kind: "button", title: "Retry", action: Action { op: .Some(RowCommand.Retry), runId: r.id.clone() } })
     }
 }
 
@@ -433,7 +448,7 @@ priv fn render(req: Request) -> Screen {
         if !demo && room.id == "big-sur" && last == 0 { continue }
         let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
         let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
-        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
+        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), editorKey: "compose:${room.id}", selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
     }
     if page == "apps" {
         v.title = "Apps"
@@ -449,7 +464,7 @@ priv fn render(req: Request) -> Screen {
         if s.mcp.fixtures {
             if s.mcp.connections.is_empty() {
                 v.rows.push(Row { kind: "info", title: "Try a demo server", detail: "Discover weather and post_note. Both run locally with simulated data. No credentials needed." })
-                v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: "connect" } })
+                v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: .Some(RowCommand.Connect) } })
             }
         } else {
             v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
@@ -463,8 +478,8 @@ priv fn render(req: Request) -> Screen {
             v.title = c.name.clone()
             if req.tool == "" {
                 v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
-                v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: "refresh", connectionId: c.id.clone() } })
-                v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: "disconnect", connectionId: c.id.clone() } })
+                v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(RowCommand.Refresh), connectionId: c.id.clone() } })
+                v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(RowCommand.Disconnect), connectionId: c.id.clone() } })
                 for j in 0..c.tools.len() {
                     let t = c.tools[j]
                     v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
@@ -484,10 +499,10 @@ priv fn render(req: Request) -> Screen {
                     for k in 0..s.bots.len() {
                         let b = s.bots[k]
                         let mode = modes.lookup(b.id) ?? "off"
-                        v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: "grant", connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
+                        v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(RowCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
                         if mode != "off" {
                             let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
-                            let call = Action { op: "call", connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
+                            let call = Action { op: .Some(RowCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
                             v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
                         }
                     }
@@ -501,30 +516,30 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
         for i in 0..s.camps.len() {
             let c = s.camps[i]
-            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: "trip.select", campId: c.id.clone() } })
+            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: .Some(RowCommand.SelectTrip), campId: c.id.clone() } })
         }
         for tile in tiles { if tile.target != "trip" { v.rows.push(tile.clone()) } }
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "pack" {
         v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
-        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: "pack.create" } }) }
-        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: "pack.add" } })
+        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: .Some(RowCommand.Pack) } }) }
+        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: .Some(RowCommand.AddItem) } })
         for i in 0..s.pack.len() {
             let item = s.pack[i]
-            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: "pack.toggle", itemId: item.id.clone(), done: Option.Some(!item.done) } })
-            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: "pack.remove", itemId: item.id.clone() } })
+            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: .Some(RowCommand.Toggle), itemId: item.id.clone(), done: Option.Some(!item.done) } })
+            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: .Some(RowCommand.RemoveItem), itemId: item.id.clone() } })
         }
     } else if page == "expenses" {
         v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
-        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: "expense.add" } })
+        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: .Some(RowCommand.AddExpense) } })
         for i in 0..s.expenses.len() {
             let e = s.expenses[i]
             v.rows.push(Row { kind: "amount", title: e.label.clone(), detail: money(e.cost) })
-            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: "expense.remove", expenseId: e.id.clone() } }) }
+            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: .Some(RowCommand.RemoveExpense), expenseId: e.id.clone() } }) }
         }
     } else if page == "notes" {
-        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: "note.edit" } })
-        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: "send.propose" } })
+        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: .Some(RowCommand.Edit) } })
+        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: .Some(RowCommand.Propose) } })
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "approvals" {
         v.title = "Approvals"
@@ -539,23 +554,23 @@ priv fn render(req: Request) -> Screen {
             let a = s.approvals[s.approvals.len() - 1 - i]
             v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
             if a.status == "pending" {
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(true) } })
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: "approval.decide", approvalId: a.id.clone(), approve: Option.Some(false) } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(true) } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(false) } })
             } else if a.status == "approved" {
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: "send.simulate", approvalId: a.id.clone() } })
+                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: .Some(RowCommand.Simulate), approvalId: a.id.clone() } })
             }
         }
         v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
     } else if page == "new" {
         v.title = "New conversation"
-        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: "bot.create" } })
-        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: "group.create" } })
+        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(RowCommand.CreateBot) } })
+        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(RowCommand.CreateGroup) } })
     } else if page == "memory" {
         v.title = "Saved facts"
         for i in 0..s.bots.len() {
             let b = s.bots[i]
             v.rows.push(Row { kind: "heading", title: b.name.clone() })
-            v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: "memory.add", botId: b.id.clone() } })
+            v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: .Some(RowCommand.Remember), botId: b.id.clone() } })
             for j in 0..s.memories.len() {
                 let m = s.memories[j]
                 if m.botId != b.id { continue }
@@ -565,7 +580,7 @@ priv fn render(req: Request) -> Screen {
                     let other = s.bots[k]
                     if other.id == b.id { continue }
                     let shared = readers.contains(other.id)
-                    v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { "memory.revoke" } else { "memory.share" }, memoryId: m.id.clone(), botId: other.id.clone() } })
+                    v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(RowCommand.Revoke) } else { .Some(RowCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } })
                 }
             }
         }
@@ -596,15 +611,22 @@ priv fn render(req: Request) -> Screen {
             if demo && v.rows.is_empty() && tid == "scout" {
                 v.rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
                 let prompt = "Make a packing list for Big Sur"
-                v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: "message.send", text: prompt.clone(), threadId: tid.clone(), botId: tid.clone() } })
+                v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: .Some(RowCommand.Send), text: .Some(prompt.clone()), threadId: tid.clone(), botId: tid.clone() } })
             } else if v.rows.is_empty() {
                 v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
             }
             if demo && direct(room) {
-                v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: "executor.read", threadId: tid.clone() } })
+                v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: .Some(RowCommand.Read), threadId: tid.clone() } })
             }
-            v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: "message.send", threadId: tid.clone(), botId: room.botIds[0].clone() } })
+            v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(RowCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } })
         }
+    }
+    // Two bots can share a display name. Key editors by their bound command,
+    // and keep a chat's draft stable across recipient and profile changes.
+    for i in 0..v.rows.len() {
+        if v.rows[i].field == "" { continue }
+        let editor = if v.rows[i].kind == "compose" { "compose:${tid}" } else { std.json.encode(v.rows[i].action) }
+        v.rows[i].editorKey = move editor
     }
     v
 }

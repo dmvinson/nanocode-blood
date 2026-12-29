@@ -39,7 +39,7 @@ private struct ComposerTools: View {
           ProgressView().frame(width: 44, height: 44).accessibilityLabel("Dictation")
         }
       } else if photo != nil || file != nil {
-        Button { photo = nil; file = nil } label: {
+        Button { apply(["event": "cancelImport"]) } label: {
           ZStack {
             ProgressView().controlSize(.large)
             Image(systemName: "xmark").font(.caption2)
@@ -59,7 +59,7 @@ private struct ComposerTools: View {
       }
       if let attachment = model.attachments[thread] {
         let name = attachment["name"] ?? "Attachment"
-        Button { model.attachments[thread] = nil } label: {
+        Button { apply(["event": "remove"]) } label: {
           HStack(spacing: 4) {
             Image(systemName: attachment["type"] == "text/plain" ? "doc.text" : "photo")
             Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 72)
@@ -73,141 +73,153 @@ private struct ComposerTools: View {
       .fileImporter(isPresented: $showFiles, allowedContentTypes: [.text]) { result in
         switch result {
         case .success(let url): file = url
-        case .failure: model.notice = "Couldn’t open the selected file."
+        case .failure: apply(["event": "importError"])
         }
       }
       .task(id: photo) {
         guard let photo else { return }
-        await attach { try await Attachment.image(photo) }
+        do {
+          var next = try clientStep("media", ["event": "photo"])
+          let source = try await photo.loadTransferable(type: Data.self)
+          while next["effect"] as? String == "encode", let size = next["size"] as? Int,
+            let quality = next["quality"] as? Int, let attempt = next["attempt"] as? Int {
+            try Task.checkCancellation()
+            let data = await Self.jpeg(source, size: size, quality: quality)
+            next = apply(["event": "jpeg", "attempt": attempt, "failed": data == nil,
+              "bytes": data?.count ?? 0], data)
+          }
+        } catch { apply(["event": "importError", "error": error.localizedDescription]) }
         if !Task.isCancelled { self.photo = nil }
       }
       .task(id: file) {
         guard let file else { return }
-        await attach { try await Attachment.text(file) }
+        do {
+          let plan = try clientStep("media", ["event": "read"])
+          guard let limit = plan["limit"] as? Int else { return }
+          let data = try await Self.read(file, limit: limit)
+          apply(["event": "file", "bytes": data.count, "name": file.lastPathComponent,
+            "nul": data.contains(0), "utf8": String(data: data, encoding: .utf8) != nil], data)
+        } catch { apply(["event": "importError", "error": error.localizedDescription]) }
         if !Task.isCancelled { self.file = nil }
       }
-      .onDisappear { voice.leave(); photo = nil; file = nil }
+      .onDisappear { voice.leave(); apply(["event": "cancelImport"]) }
       .onChange(of: phase) { _, phase in
         if phase == .background { voice.leave() }
       }
       .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
-        if voice.listening {
-          voice.cancel()
-          model.notice = "Dictation was interrupted. Please try again."
-        }
+        voice.interrupt()
       }
   }
 
-  private func attach(_ load: () async throws -> [String: String]) async {
+  @discardableResult private func apply(_ event: [String: Any], _ data: Data? = nil) -> [String: Any] {
+    var input = event
+    input["cancelled"] = Task.isCancelled
+    input["attached"] = model.attachments[thread] != nil
     do {
-      let value = try await load()
-      guard !Task.isCancelled, model.attachments[thread] == nil else { return }
-      model.attachments[thread] = value
-    } catch {
-      if !Task.isCancelled { model.notice = error.localizedDescription }
-    }
-  }
-}
-
-private enum Attachment: LocalizedError {
-  case invalidImage, invalidText, tooLarge
-  static let limit = 128 * 1024
-
-  var errorDescription: String? {
-    switch self {
-    case .invalidImage: "Couldn’t prepare this photo. Try another image."
-    case .invalidText: "Choose a nonempty UTF-8 text file."
-    case .tooLarge: "Choose a text file no larger than 128 KiB."
-    }
+      let result = try clientStep("media", input)
+      if let message = result["message"] as? String, !message.isEmpty { model.notice = message }
+      switch result["effect"] as? String {
+      case "clear": photo = nil; file = nil
+      case "remove": model.attachments[thread] = nil
+      case "attach":
+        if let data, let name = result["name"] as? String, let mime = result["mime"] as? String {
+          model.attachments[thread] = ["name": name, "type": mime, "data": data.base64EncodedString()]
+        }
+      default: break
+      }
+      return result
+    } catch { model.notice = error.localizedDescription; return [:] }
   }
 
-  static func text(_ url: URL) async throws -> [String: String] {
+  private nonisolated static func read(_ url: URL, limit: Int) async throws -> Data {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
     var data = Data()
-    while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+    while data.count < limit, let chunk = try handle.read(upToCount: limit - data.count), !chunk.isEmpty {
       data.append(chunk)
-      guard data.count <= limit else { throw Attachment.tooLarge }
     }
-    guard !data.isEmpty, !data.contains(0), String(data: data, encoding: .utf8) != nil else {
-      throw Attachment.invalidText
-    }
-    return ["name": url.lastPathComponent, "type": "text/plain", "data": data.base64EncodedString()]
+    return data
   }
 
-  static func image(_ item: PhotosPickerItem) async throws -> [String: String] {
-    guard let data = try await item.loadTransferable(type: Data.self),
-      let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw Attachment.invalidImage }
-    for size in [1600, 1024, 768, 512, 320] {
-      try Task.checkCancellation()
-      let options: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: size
-      ]
-      guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-        throw Attachment.invalidImage
-      }
-      // Encode only oriented pixels, never copy the source's EXIF or GPS dictionaries.
-      for quality in [0.82, 0.55] {
-        let output = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil)
-        else { throw Attachment.invalidImage }
-        CGImageDestinationAddImage(dest, pixels, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-        if CGImageDestinationFinalize(dest), output.length <= limit {
-          return ["name": "Photo.jpg", "type": "image/jpeg", "data": (output as Data).base64EncodedString()]
-        }
-      }
-    }
-    throw Attachment.invalidImage
+  // Encode only oriented pixels, never copy the source's EXIF or GPS dictionaries.
+  private nonisolated static func jpeg(_ data: Data?, size: Int, quality: Int) async -> Data? {
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: size
+    ]
+    let output = NSMutableData()
+    guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+      let dest = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil)
+    else { return nil }
+    CGImageDestinationAddImage(dest, pixels, [kCGImageDestinationLossyCompressionQuality: Double(quality) / 100] as CFDictionary)
+    return CGImageDestinationFinalize(dest) ? output as Data : Data()
   }
 }
 
 @MainActor @Observable private final class Dictation {
-  private(set) var listening = false
-  private var session: UUID?
-  var active: Bool { session != nil }
+  private var voice: [String: String] = [:]
+  var listening: Bool { voice["phase"] == "listening" }
+  var active: Bool { !(voice["session"] ?? "").isEmpty }
+  private weak var model: Model?
+  private var key = ""
   private var engine: AVAudioEngine?
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var recognition: SFSpeechRecognitionTask?
   private var timeout: Task<Void, Never>?
-  private var transcript = ""
-  private var complete: ((String, String?) -> Void)?
+
+  @discardableResult private func step(_ event: [String: Any]) -> String {
+    var input = event
+    input["voice"] = voice
+    if input["session"] == nil { input["session"] = voice["session"] }
+    input["draft"] = model?.drafts[key] ?? ""
+    do {
+      let result = try clientStep("media", input)
+      voice = result["voice"] as? [String: String] ?? [:]
+      let effect = result["effect"] as? String ?? ""
+      if let message = result["message"] as? String, !message.isEmpty { model?.notice = message }
+      switch effect {
+      case "insert", "release":
+        release()
+        if effect == "insert" { model?.drafts[key] = result["draft"] as? String }
+      case "endAudio":
+        endAudio()
+        if let seconds = result["seconds"] as? Int, let id = voice["session"] {
+          timeout = Task {
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            step(["event": "timeout", "session": id])
+          }
+        }
+      default: break
+      }
+      return effect
+    } catch {
+      voice = [:]
+      release()
+      model?.notice = error.localizedDescription
+      return ""
+    }
+  }
 
   func start(model: Model, thread: String) {
-    guard !active else { return }
-    let id = UUID()
-    session = id
-    complete = { text, error in
-      if let error { model.notice = error }
-      guard !text.isEmpty else { return }
-      // Never replace a draft with partial results or restore a pre-recording snapshot.
-      let key = "compose:" + thread
-      let draft = model.drafts[key] ?? ""
-      let space = draft.last?.isWhitespace == false ? " " : ""
-      model.drafts[key] = draft + space + text
-    }
+    self.model = model
+    key = "compose:" + thread
+    let id = UUID().uuidString
+    let recognizer = SFSpeechRecognizer(locale: .current)
+    guard step(["event": "start", "session": id, "available": recognizer?.supportsOnDeviceRecognition == true]) == "speech",
+      let recognizer else { return }
     Task { [self] in
-      guard session == id else { return }
-      guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.supportsOnDeviceRecognition else {
-        finish("On-device dictation isn’t available for this language.")
-        return
-      }
       let status: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
         SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
       }
-      guard session == id else { return }
-      guard status == .authorized else {
-        finish(status == .restricted ? "Speech recognition is restricted on this device."
-          : "Allow Speech Recognition for Relay in Settings to dictate.")
-        return
-      }
+      guard step(["event": "speech", "session": id, "allowed": status == .authorized,
+        "restricted": status == .restricted]) == "microphone" else { return }
       let allowed = await AVAudioApplication.requestRecordPermission()
-      guard session == id else { return }
-      guard allowed else { finish("Allow microphone access for Relay in Settings to dictate."); return }
-      guard recognizer.isAvailable else { finish("Dictation is currently unavailable."); return }
+      guard step(["event": "microphone", "session": id, "allowed": allowed,
+        "available": recognizer.isAvailable]) == "open" else { return }
       do {
         let audio = AVAudioSession.sharedInstance()
         try audio.setCategory(.record, mode: .measurement)
@@ -216,24 +228,33 @@ private enum Attachment: LocalizedError {
         self.engine = engine
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-          finish("No microphone is available.")
-          return
-        }
+        guard step(["event": "audio", "session": id,
+          "available": format.channelCount > 0 && format.sampleRate > 0]) == "record" else { return }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         self.request = request
         recognition = Self.recognize(recognizer, request, input, format) { [weak self] text, final, failed in
-          guard let self, self.session == id else { return }
-          if let text, !text.isEmpty { self.transcript = text }
-          if final || failed { self.finish() }
+          self?.step(["event": "result", "session": id, "text": text ?? "", "final": final, "failed": failed])
         }
-        listening = true
         engine.prepare()
         try engine.start()
-      } catch { finish("Couldn’t start the microphone. Please try again.") }
+      } catch { step(["event": "audioError", "session": id]) }
     }
+  }
+
+  func stop() { step(["event": "stop"]) }
+  func leave() { step(["event": "leave"]) }
+  func cancel() { step(["event": "cancel"]) }
+  func interrupt() { step(["event": "interrupt"]) }
+
+  private func release() {
+    timeout?.cancel()
+    timeout = nil
+    endAudio()
+    recognition?.cancel()
+    recognition = nil
+    request = nil
   }
 
   // The input tap runs on an audio thread. Only send value snapshots to the UI.
@@ -254,48 +275,9 @@ private enum Attachment: LocalizedError {
   private func endAudio() {
     guard let engine else { return }
     engine.stop()
-    if listening { engine.inputNode.removeTap(onBus: 0) }
-    listening = false
+    if recognition != nil { engine.inputNode.removeTap(onBus: 0) }
     request?.endAudio()
     self.engine = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-  }
-
-  func stop() {
-    guard listening else { return }
-    endAudio()
-    // Allow the final words to arrive, but don't hang if the recognizer never finishes.
-    timeout = Task {
-      try? await Task.sleep(for: .seconds(3))
-      if !Task.isCancelled { finish() }
-    }
-  }
-
-  // Leaving a stopped dictation should keep the text already recognized.
-  func leave() {
-    if timeout != nil && !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      finish()
-    } else {
-      cancel()
-    }
-  }
-
-  private func finish(_ error: String? = nil) {
-    let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-    let insert = complete
-    cancel()
-    insert?(text, error ?? (text.isEmpty ? "No speech recognized. Please try again." : nil))
-  }
-
-  func cancel() {
-    session = nil
-    timeout?.cancel()
-    timeout = nil
-    endAudio()
-    recognition?.cancel()
-    recognition = nil
-    request = nil
-    transcript = ""
-    complete = nil
   }
 }

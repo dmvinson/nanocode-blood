@@ -1,10 +1,17 @@
 export let diagnosticHint
 export let syncDecision
+export let clientStep
+
+// Project only wire fields, never transient outbox flags or other forms.
+export function chatAction({ type, threadId, botId, text, runId }) {
+  if (type === 'run.retry' && typeof runId === 'string') return { type, runId }
+  if (type === 'message.send' && [threadId, botId, text].every((v) => typeof v === 'string'))
+    return { type, threadId, botId, text }
+}
 
 export async function load(bytes) {
-  const {
-    instance: { exports: w },
-  } = await WebAssembly.instantiate(bytes)
+  const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes)
+  const { exports: w } = new WebAssembly.Instance(module)
   w.__wasm_call_ctors()
   function call(render, request) {
     const bytes = new TextEncoder().encode(JSON.stringify(request))
@@ -29,7 +36,12 @@ export async function load(bytes) {
       w.blood_free(input, bytes.length)
     }
   }
+  return bind(w, call)
+}
+
+export function bind(w, call) {
   diagnosticHint = (stage, outcome) => call(w.relay_diagnostic_hint, { stage, outcome, apple: false })
   syncDecision = request => call(w.relay_sync, request)
+  clientStep = (domain, input) => call(w[`relay_${domain}`], input)
   return (request) => call(w.relay_view, request)
 }

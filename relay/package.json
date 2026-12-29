@@ -9,7 +9,7 @@
     "build:schedules": "cd runtime && mkdir -p dist && blood build relay.schedules --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/schedules.wasm",
     "demo": "node demo.mjs",
     "check": "bun run build && bun run check:core && bun run check:cloudflare",
-    "check:core": "bun run verify && bun run test && bun runtime/history.sim.mjs 42 && bun runtime/replay-diagnostics.mjs 42 && bun run campaign --seeds 1000",
+    "check:core": "bun run verify && bun client/coverage.mjs && bun run test && bun runtime/history.sim.mjs 42 && bun runtime/replay-diagnostics.mjs 42 && bun run campaign --seeds 1000",
     "check:cloudflare": "sh isolation/check.sh && node --test provider/*.test.mjs mcp/transport/transport.test.mjs && node acceptance.mjs && bun run simulate:providers",
     "campaign": "bun runtime/campaign.mjs",
     "simulate:providers": "sh provider/scenarios/build.sh && node provider/stream-sim.mjs 42 && node provider/session-sim.mjs 42 && node provider/session-sim.mjs 42 local",

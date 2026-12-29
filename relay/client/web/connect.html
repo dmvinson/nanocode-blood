@@ -43,10 +43,19 @@
   </template>
 </article>
 <script type="module">
+  import { load, clientStep } from './view.mjs'
+  import wasm from 'relay:view'
   const $ = id => document.getElementById(id)
+  try { await load(wasm) } catch (error) {
+    $('status').textContent = 'Can’t load Relay. Reload to try again.'
+    throw error
+  }
   const form = $('login')
-  function credential(path, method, body) {
-    return fetch('/api/credential' + path, {
+  function credential(action, body, provider) {
+    const { effect, path, method } = clientStep('accounts', { event: 'credential', action, provider,
+      present: !!body?.key, active: !form.hidden })
+    if (effect !== 'request') throw Error()
+    return fetch(path, {
       method, redirect: 'error', cache: 'no-store',
       headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     })
@@ -59,101 +68,101 @@
     const status = node.querySelector('span')
     input.ariaLabel = name + ' API key'
     function render() {
-      status.textContent = (connected ? 'Key saved.' : 'No key saved.') + ` ${name} bills API usage separately.`
-      save.textContent = connected ? 'Replace key' : 'Add key'
-      remove.hidden = !connected
+      const plan = clientStep('accounts', { event: 'account', provider, connected })
+      status.textContent = `${plan.message} ${name} bills API usage separately.`
+      save.textContent = plan.label
+      remove.hidden = !plan.showDisconnect
     }
-    async function change(method) {
-      const body = method === 'POST' ? { key: input.value.trim() } : undefined
+    async function change(action) {
+      const body = action === 'save' ? { key: input.value.trim() } : undefined
       node.reset()
       input.disabled = save.disabled = remove.disabled = true
       status.textContent = 'Updating…'
-      try {
-        const response = await credential('/' + provider, method, body)
-        if (!response.ok) throw Error()
-        connected = method === 'POST'
-        render()
-      } catch {
-        status.textContent = 'Couldn’t confirm the change. Reload to check and try again.'
-      } finally {
-        input.disabled = save.disabled = remove.disabled = false
+      let code = 0
+      try { code = (await credential(action, body, provider)).status } catch {}
+      input.disabled = save.disabled = remove.disabled = false
+      const result = clientStep('accounts', { event: 'changed', action, provider, status: code })
+      if (result.effect === 'failed') {
+        status.textContent = result.message
+        return
       }
+      connected = result.connected
+      render()
     }
     node.onsubmit = event => {
       event.preventDefault()
-      change('POST')
+      change('save')
     }
-    remove.onclick = () => change('DELETE')
+    remove.onclick = () => change('remove')
     render()
     $('keyForm').after(fragment)
   }
   let poll
+  function render(plan) {
+    $('status').textContent = plan.message
+    $('native').hidden = $('begin').hidden = !plan.showLogin
+    $('disconnect').hidden = !plan.showDisconnect
+    $('cancel').hidden = !plan.showCancel
+    form.hidden = plan.effect !== 'authorize'
+  }
   function waitForApp() {
-    $('native').hidden = $('begin').hidden = true
-    $('cancel').hidden = false
-    $('status').textContent = 'Waiting for Relay… Open Settings → Workspace accounts on your iPhone or Mac and connect ChatGPT. This page will update automatically.'
-    const expires = Date.now() + 600000
+    const plan = clientStep('accounts', { event: 'wait' })
+    render(plan)
+    const expires = Date.now() + plan.delay
     async function check() {
-      if (Date.now() >= expires) return location.reload()
+      if (clientStep('accounts', { event: 'wait', expires, now: Date.now() }).effect === 'reload') return location.reload()
+      let connected = false
       try {
-        const response = await credential('', 'GET')
-        if (response.ok && (await response.json()).connected) return location.reload()
+        const response = await credential('check')
+        connected = response.ok && !!(await response.json()).connected
       } catch { /* Retry while the owner is signing in. */ }
-      poll = setTimeout(check, 3000)
+      const next = clientStep('accounts', { event: 'wait', expires, now: Date.now(), connected })
+      if (next.effect === 'reload') return location.reload()
+      poll = setTimeout(check, next.delay)
     }
     check()
   }
-  async function update(path = '', method = 'GET', body, tab) {
-    $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = form.hidden = true
-    $('status').textContent = 'Checking connection…'
+  async function update(action = 'check', body, tab) {
     try {
-      const response = await credential(path, method, body)
-      if (!response.ok) {
-        tab?.close()
-        $('status').textContent = path ? 'Sign-in failed. Start again to get a fresh link.' : 'Sign-in is unavailable in this workspace.'
-        $('native').hidden = $('begin').hidden = !path
-        return
-      }
-      const result = await response.json()
-      if (method === 'GET') {
-        $('retention').textContent = result.local
-          ? 'Your local host saves the sign-in on disk across restarts.'
-          : 'Session only. Sign in again after the workspace restarts.'
+      const pending = credential(action, body)
+      $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = form.hidden = true
+      $('status').textContent = 'Checking connection…'
+      const response = await pending
+      const result = response.ok ? await response.json() : {}
+      if (response.ok && action === 'check') {
+        $('retention').textContent = clientStep('accounts', { event: 'settings', status: response.status, local: !!result.local }).retention
         keyForm('anthropic', 'Claude (Anthropic)', result.anthropic)
         keyForm('zen', 'OpenCode Zen', result.zen)
       }
-      if (result.url) {
-        if (new URL(result.url).origin !== 'https://auth.openai.com') throw Error()
+      const url = result.url && new URL(result.url)
+      const plan = clientStep('accounts', { event: 'login', action, status: response.status,
+        present: !!url, secure: url?.protocol === 'https:', trusted: url?.host === 'auth.openai.com',
+        popup: !!tab, connected: !!result.connected, revoked: result.revoked })
+      render(plan)
+      if (plan.effect === 'authorize') {
         if (tab) tab.location.replace(result.url)
         $('authorize').href = result.url
-        $('status').textContent = tab ? 'Finish signing in with OpenAI.' : 'Open the sign-in link below.'
-        $('cancel').hidden = false
-        form.hidden = false
-      } else {
-        $('status').textContent = result.connected ? 'Connected to ChatGPT.' : 'ChatGPT is not connected.'
-        if (result.revoked === false) $('status').textContent = 'Disconnected from Relay. Revocation was not confirmed. Disconnect Relay in ChatGPT Settings.'
-        $('native').hidden = $('begin').hidden = result.connected
-        $('disconnect').hidden = !result.connected
-      }
+      } else tab?.close()
     } catch {
       tab?.close()
-      $('status').textContent = 'Can’t reach Relay. Reload to try again.'
-      $('cancel').hidden = false
+      render(clientStep('accounts', { event: 'login', status: 0 }))
     }
   }
   $('native').onclick = waitForApp
-  $('cancel').onclick = () => location.reload()
+  $('cancel').onclick = () => {
+    if (clientStep('accounts', { event: 'login', action: 'cancel' }).effect === 'reload') location.reload()
+  }
   $('begin').onclick = () => {
     const tab = window.open('about:blank', '_blank')
     if (tab) tab.opener = null
-    update('/login', 'POST', undefined, tab)
+    update('login', undefined, tab)
   }
-  $('disconnect').onclick = () => update('', 'DELETE')
+  $('disconnect').onclick = () => update('remove')
   form.onsubmit = event => {
     event.preventDefault()
     const url = $('callback').value.trim()
     form.reset()
-    update('/callback', 'POST', { url })
+    update('callback', { url })
   }
   window.addEventListener('pagehide', () => {
     clearTimeout(poll)

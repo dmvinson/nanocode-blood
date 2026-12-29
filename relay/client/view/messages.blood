@@ -1,0 +1,32 @@
+namespace relay.view
+
+@derive(Copy, std.Json)
+priv enum MessagesEvent {
+    @std.Json(rename: "quote") Quote,
+    @std.Json(rename: "edit") Edit,
+    @std.Json(rename: "copy") Copy,
+    @std.Json(rename: "share") Share,
+    @std.Json(rename: "clipboard") Clipboard,
+}
+@derive(std.Json)
+priv struct MessageInput { event: MessagesEvent, text: str = "", draft: str = "", ok: bool = false }
+@derive(std.Json)
+priv struct MessageEffect { effect: str, value: str, delay: u64 = 0 }
+
+priv fn message_effect(req: MessageInput) -> MessageEffect {
+    let prefix = if req.draft.is_empty() { "" } else { "${req.draft}\n" }
+    match req.event {
+        .Quote => {
+            let quote = req.text.replace("\n", "\n> ")
+            MessageEffect { effect: "draft", value: "${prefix}> ${quote}\n\n" }
+        },
+        .Edit => MessageEffect { effect: "draft", value: "${prefix}${req.text}" },
+        .Copy => MessageEffect { effect: "clipboard", value: req.text.clone() },
+        .Share => MessageEffect { effect: "share", value: req.text.clone() },
+        .Clipboard => if req.ok { MessageEffect { effect: "label", value: "Copied", delay: 1600 } }
+            else { MessageEffect { effect: "notice", value: "Clipboard unavailable. Select the message text to copy it." } },
+    }
+}
+
+@export("relay_messages")
+pub fn relay_messages(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, message_effect) }

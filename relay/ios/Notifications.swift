@@ -9,55 +9,65 @@ import UserNotifications
   private var update: Task<Void, Never>?
   private let installation = UserDefaults.standard.string(forKey: "pushInstallation") ?? UUID().uuidString
 
-  func restore(model: Model) async {
-    if enabled {
-      self.model = model
-      let settings = await UNUserNotificationCenter.current().notificationSettings()
-      guard self.model === model, enabled else { return }
-      if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
-        UIApplication.shared.registerForRemoteNotifications()
-      } else {
-        await signOut(model: model)
+  @discardableResult private func step(_ event: [String: Any], model: Model?) -> String {
+    var input = event
+    input["enabled"] = enabled
+    input["installed"] = UserDefaults.standard.string(forKey: "pushInstallation") != nil
+    input["current"] = model != nil && self.model === model
+    input["expired"] = model?.access.expired
+    do {
+      let result = try clientStep("media", input)
+      let effect = result["effect"] as? String ?? ""
+      if effect != "none" && effect != "upload" { message = result["message"] as? String ?? "" }
+      switch effect {
+      case "settings", "authorize": self.model = model
+      case "enable":
+        enabled = true
+        UserDefaults.standard.set(true, forKey: "completionAlerts")
+        fallthrough
+      case "register": UIApplication.shared.registerForRemoteNotifications()
+      case "disconnect": self.model = nil
+      case "unregister":
+        self.model = nil
+        enabled = false
+        UserDefaults.standard.set(false, forKey: "completionAlerts")
+        UIApplication.shared.unregisterForRemoteNotifications()
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+      case "upload": UserDefaults.standard.set(installation, forKey: "pushInstallation")
+      case "forget": UserDefaults.standard.removeObject(forKey: "pushInstallation")
+      default: break
       }
-    } else if UserDefaults.standard.string(forKey: "pushInstallation") != nil {
-      await signOut(model: model)
+      return effect
+    } catch { message = error.localizedDescription; return "" }
+  }
+
+  func restore(model: Model) async {
+    var effect = step(["event": "restore"], model: model)
+    if effect == "settings" {
+      let settings = await UNUserNotificationCenter.current().notificationSettings()
+      effect = step(["event": "settings", "allowed": settings.authorizationStatus == .authorized,
+        "provisional": settings.authorizationStatus == .provisional], model: model)
     }
+    if effect == "unregister" { await send(model: model, token: nil).value }
   }
 
   func enable(model: Model) async {
-    self.model = model
-    message = ""
+    guard step(["event": "enable"], model: model) == "authorize" else { return }
     let allowed = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-    guard self.model === model, !model.access.expired else { return }
-    guard allowed == true else {
-      message = "Allow notifications for Relay in iPhone Settings."
-      return
-    }
-    enabled = true
-    UserDefaults.standard.set(true, forKey: "completionAlerts")
-    message = "Registering this iPhone…"
-    UIApplication.shared.registerForRemoteNotifications()
+    step(["event": "authorization", "allowed": allowed == true], model: model)
   }
 
   func signOut(model: Model) async {
-    self.model = nil
-    message = ""
-    guard enabled || UserDefaults.standard.string(forKey: "pushInstallation") != nil else { return }
-    enabled = false
-    UserDefaults.standard.set(false, forKey: "completionAlerts")
-    UIApplication.shared.unregisterForRemoteNotifications()
-    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-    await send(model: model, token: nil).value
+    if step(["event": "disable"], model: model) == "unregister" { await send(model: model, token: nil).value }
   }
 
   func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-    guard enabled, let model else { return }
-    UserDefaults.standard.set(installation, forKey: "pushInstallation")
+    guard let model, step(["event": "token"], model: model) == "upload" else { return }
     _ = send(model: model, token: deviceToken.map { String(format: "%02x", $0) }.joined())
   }
 
   func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-    if enabled { message = "Registration failed. Turn alerts off and on to retry." }
+    step(["event": "registrationError"], model: model)
   }
 
   // Serialize token changes so that disconnect always removes the last registration.
@@ -68,17 +78,14 @@ import UserNotifications
       var request = URLRequest(url: model.access.origin.appending(path: "api/notifications"), timeoutInterval: 10)
       request.httpMethod = "POST"
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      var status = 0
       do {
         let body: [String: String?] = ["installation": installation, "token": token]
         request.httpBody = try JSONEncoder().encode(body)
         let (_, response) = try await model.access.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw URLError(.badServerResponse) }
-        if token == nil && !enabled { UserDefaults.standard.removeObject(forKey: "pushInstallation") }
-        message = ""
-      } catch {
-        message = token == nil ? "Removal pending. Relay will retry at next sign-in."
-          : "Alerts unavailable. Turn alerts off and on to retry."
-      }
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+      } catch { status = 0 }
+      step(["event": "response", "removing": token == nil, "status": status], model: model)
     }
     update = task
     return task
