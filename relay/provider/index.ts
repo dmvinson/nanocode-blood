@@ -1,4 +1,5 @@
 import type { Plugin, ProviderEvent, ProviderInput } from '../contract'
+import type { Args, RequestRecord } from '../mcp/types'
 import type { ProviderEnv } from './credentials'
 export { RelayCredentials, credentialRequest, type ProviderEnv } from './credentials'
 
@@ -18,14 +19,33 @@ async function* events(response: Response) {
   }
 }
 
+type GrantedTool = NonNullable<ProviderInput['tools']>[number]
+type Invoke = (tool: GrantedTool, args: Args) => Promise<Pick<RequestRecord, 'status' | 'result'>>
+
+async function toolReply(invoke: Invoke, tool: GrantedTool, args: Args): Promise<ProviderEvent> {
+  const { status, result } = await invoke(tool, args)
+  const text = status === 'completed' ? result || 'Tool completed.'
+    : status === 'pending' ? `Review ${tool.name} in Approvals before it runs.`
+    : `${tool.name}: ${status}. Check Approvals before retrying.`
+  return { type: 'delta', text: `\n\n${text}` }
+}
+
 interface Provider extends Plugin {
-  stream(input: ProviderInput, env: ProviderEnv, signal: AbortSignal): AsyncIterable<ProviderEvent>
+  stream(input: ProviderInput, env: ProviderEnv, signal: AbortSignal, invoke: Invoke): AsyncIterable<ProviderEvent>
 }
 
 const fixtures: Provider = {
   id: 'fixtures', version: '1.0.0', access: [], commands: ['model.stream'], events: ['delta', 'pack.create'],
-  async *stream(input, _env, signal) {
+  async *stream(input, _env, signal, invoke) {
     signal.throwIfAborted()
+    const match = /^(weather|post note)[: ]+(.+)$/i.exec(input.prompt.trim())
+    if (match) {
+      const name = match[1].toLowerCase().replace(' ', '_')
+      const tool = input.tools?.find(t => t.name === name)
+      if (tool) yield await toolReply(invoke, tool, name === 'weather' ? { city: match[2] } : { text: match[2] })
+      else yield { type: 'delta', text: 'This tool is not enabled in this chat.' }
+      return
+    }
     const pack = /\bpack(?:ing)?\s+list\b/i.test(input.prompt)
     for (const text of pack ? ['Your packing list ', 'is ready.'] : ['I can help ', 'plan your trip.']) {
       await new Promise(resolve => setTimeout(resolve, 80))
@@ -46,10 +66,11 @@ export function providerFor(env: ProviderEnv): Provider {
   return env.RELAY_FIXTURES === '1' ? fixtures : chatgpt
 }
 
-async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: AbortSignal): AsyncIterable<ProviderEvent> {
+async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: AbortSignal, invoke: Invoke): AsyncIterable<ProviderEvent> {
   signal.throwIfAborted()
   const token = await env.CREDENTIALS?.getByName('chatgpt').accessToken()
   if (!token) throw new Error('Connect ChatGPT to continue')
+  const tools = new Map((input.tools ?? []).map((tool, i) => [`mcp_${i}`, tool]))
   const response = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST', signal, redirect: 'manual',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'text/event-stream' },
@@ -60,8 +81,11 @@ async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: Ab
         { role: 'user', content: JSON.stringify({ bot: input.bot, context: input.context }) },
         { role: 'user', content: input.prompt },
       ],
+      parallel_tool_calls: false,
       tools: [{ type: 'function', name: 'create_pack_list', description: 'Create a packing list in Relay.',
-        strict: true, parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] } }],
+        strict: true, parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
+        ...Array.from(tools, ([name, t]) => ({ type: 'function', name, strict: false,
+          description: `${t.connection} / ${t.name}: ${t.description}`, parameters: t.inputSchema }))],
     }),
   })
   if (!response.ok) throw new Error(`ChatGPT request failed (${response.status})`)
@@ -73,15 +97,16 @@ async function* streamChatGPT(input: ProviderInput, env: ProviderEnv, signal: Ab
       yield { type: 'delta', text: event.delta }
     } else if (event.type === 'response.completed') {
       // Do not dispatch a partial call if the stream fails or is cancelled.
-      let pack = false
-      for (const item of event.response.output) {
-        if (item.type !== 'function_call') continue
-        if (item.name !== 'create_pack_list' || !/^\s*\{\s*\}\s*$/.test(item.arguments)) throw new Error('Invalid ChatGPT tool call')
-        pack = true
-      }
-      if (pack) {
+      const calls = event.response.output.filter((item: { type: string }) => item.type === 'function_call')
+      if (calls.length > 1) throw new Error('Unexpected parallel calls')
+      const call = calls[0]
+      if (call?.name === 'create_pack_list' && /^\s*\{\s*\}\s*$/.test(call.arguments)) {
         yield { type: 'pack.create' }
         if (!text) yield { type: 'delta', text: 'Your packing list is ready.' }
+      } else if (call) {
+        const tool = tools.get(call.name)
+        if (!tool) throw new Error('Invalid ChatGPT tool call')
+        yield await toolReply(invoke, tool, JSON.parse(call.arguments))
       } else if (!text) throw new Error('Empty ChatGPT reply')
       return
     } else if (['error', 'response.failed', 'response.incomplete'].includes(event.type)) break

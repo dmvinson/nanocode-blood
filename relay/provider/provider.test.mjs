@@ -18,7 +18,14 @@ const bundle = await build({
       try {
         if (path === '/read') return Response.json(await readExecutor(env))
         const input = { bot: 'Scout', prompt: 'Make a packing list', context: ['coast'] }
-        for await (const event of providerFor(env).stream(input, env, controller.signal)) {
+        if (path === '/mcp') input.tools = ['one', 'two'].map(connection => ({
+          connection, connectionId: connection, name: 'note.post', description: 'Post', inputSchema: { type: 'object' }
+        }))
+        const invoke = async (tool, args) => {
+          events.push({ connection: tool.connectionId, args })
+          return { status: 'pending' }
+        }
+        for await (const event of providerFor(env).stream(input, env, controller.signal, invoke)) {
           events.push(event)
           if (path.endsWith('/abort')) controller.abort()
         }
@@ -71,6 +78,12 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
       assert.equal(body.stream, true)
       assert.equal(body.tools[0].name, 'create_pack_list')
       const item = { type: 'function_call', name: 'create_pack_list', arguments: '{}' }
+      if (body.tools.length > 1) {
+        assert.equal(body.parallel_tool_calls, false)
+        assert.notEqual(body.tools[1].name, body.tools[2].name)
+        item.name = body.tools[2].name
+        item.arguments = JSON.stringify({ text: 'Meet at noon' })
+      }
       const frames = [
         { type: 'response.output_text.delta', delta: 'Ready ' },
         { type: 'response.output_text.delta', delta: '🌲' },
@@ -110,13 +123,16 @@ test('Worker login, one shared refresh, Responses stream, tool dispatch and disc
     { type: 'delta', text: 'Ready ' }, { type: 'delta', text: '🌲' }, { type: 'pack.create' },
   ])
   assert.equal(refreshes, 1)
+  const reply = await (await get('/mcp')).json()
+  assert.deepEqual(reply.at(-2), { connection: 'two', args: { text: 'Meet at noon' } })
+  assert.match(reply.at(-1).text, /Review note.post in Approvals/)
   assert.equal(await (await get('/read')).json(), 'Things: 1 pending Big Sur task.')
   fail = true
   assert.equal((await (await get('/read')).json()).error, 'Executor read failed')
-  const partial = await (await get('/chat')).json()
+  const partial = await (await get('/mcp')).json()
   assert.equal(partial.error, 'Incomplete ChatGPT reply')
   assert.deepEqual(partial.events.map(e => e.type), ['delta', 'delta'])
   await get(credential, 'DELETE')
   assert.equal((await get('/chat')).status, 502)
-  assert.equal(requests, 8)
+  assert.equal(requests, 9)
 })

@@ -6,6 +6,7 @@
     content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
   />
   <title>Relay</title>
+  <meta name="referrer" content="no-referrer" />
   <link rel="preload" as="image" href="/coast.png" />
   <link rel="stylesheet" href="/relay.css" />
   <script type="module" src="/host.mjs"></script>
@@ -46,4 +47,36 @@
       <div id="composer"></div>
     </section>
   </main>
+  <template id="setup">
+    <form class="setup" autocomplete="off">
+      <h2>Connect a server</h2>
+      <label>Name<input name="label" required placeholder="My workspace" /></label>
+      <label
+        >Transport<select name="transport">
+          <option value="http">HTTP</option>
+        </select></label
+      >
+      <fieldset>
+        <label
+          >Server URL<input
+            name="endpoint"
+            type="url"
+            required
+            pattern="https://.+"
+            placeholder="https://example.com/mcp"
+        /></label>
+        <label
+          >Authentication<select name="auth">
+            <option value="none">None</option>
+            <option value="oauth">OAuth</option>
+            <option value="bearer">Bearer token</option>
+            <option value="headers">Custom headers</option>
+          </select></label
+        >
+        <label hidden><span></span><input name="credential" type="password" autocomplete="off" /></label>
+      </fieldset>
+      <label hidden>Local server<select name="server"></select></label>
+      <button class="primary">Connect and discover tools</button>
+    </form>
+  </template>
 </html>

@@ -1,4 +1,7 @@
-// GET /api/state and POST /api/command (JSON Command) return the owner's State.
+import type { McpState, Tool } from './mcp/types'
+
+// MCP secrets and grant records live outside the app reducer and its storage.
+export type OwnerState = State & { mcp: McpState }
 // Only ProviderInput crosses the model boundary. IDs are opaque strings.
 export type App = 'pack' | 'trip' | 'expenses' | 'notes'
 export interface Plugin {
@@ -50,5 +53,6 @@ export interface ProviderInput {
   bot: string
   prompt: string
   context: string[]
+  tools?: (Tool & { connectionId: string; connection: string })[]
 }
 export type ProviderEvent = { type: 'delta'; text: string } | { type: 'pack.create' }

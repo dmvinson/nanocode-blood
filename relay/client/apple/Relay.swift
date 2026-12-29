@@ -35,24 +35,35 @@ struct Screen: Decodable {
 }
 
 @MainActor @Observable final class Model {
+  #if RELAY_ACCESS
+    let access: WorkspaceAccess
+    var base: String { access.origin.absoluteString }
+    init(access: WorkspaceAccess) { self.access = access }
+  #else
+    let base = ProcessInfo.processInfo.environment["RELAY_URL"] ?? "http://localhost:8787"
+  #endif
   private var state: [String: Any] = [:]
   private var busy = false
   var screen: Screen?
   var page = ProcessInfo.processInfo.environment["RELAY_PAGE"] ?? "chat"
   var thread = "scout"
+  var connection = ""
+  var tool = ""
   var drafts: [String: String] = [:]
   var notice = ""
   var search = ""
-  func open(_ route: String, _ id: String? = nil) {
+  func open(_ route: String, _ id: String? = nil, tool: String = "") {
     search = ""
     page = route
-    if let id { thread = id }
+    if route == "chat", let id { thread = id }
+    connection = route == "inspect" ? id ?? "" : ""
+    self.tool = tool
     do { try render() } catch { notice = error.localizedDescription }
   }
   func render() throws {
     guard !state.isEmpty else { return }
     let data = try JSONSerialization.data(withJSONObject: [
-      "state": state, "page": page, "thread": thread,
+      "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
     ])
     var buffer = [UInt8](repeating: 0, count: max(16384, data.count * 2))
     let used = try data.withUnsafeBytes { bytes -> Int in
@@ -66,27 +77,32 @@ struct Screen: Decodable {
     }
     screen = try JSONDecoder().decode(Screen.self, from: Data(buffer.prefix(used)))
   }
-  @discardableResult func sync(_ command: [String: Any]? = nil) async -> Bool {
+  @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false) async -> Bool {
     if busy { return false }
     busy = command != nil
     defer { if command != nil { busy = false } }
-    let env = ProcessInfo.processInfo.environment
-    let base = env["RELAY_URL"] ?? "http://localhost:8787"
     let since = (state["revision"] as? Int).map { "?since=\($0)" } ?? ""
     do {
-      guard let url = URL(string: base + (command == nil ? "/api/state" + since : "/api/command")),
+      let path = mcp ? "/api/mcp" : command == nil ? "/api/state" + since : "/api/command"
+      guard let url = URL(string: base + path),
         url.scheme == "https" || ["localhost", "127.0.0.1"].contains(url.host)
       else { throw URLError(.badURL) }
       var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-      if let token = env["RELAY_TOKEN"] {
-        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-      }
+      #if !RELAY_ACCESS
+        if let token = ProcessInfo.processInfo.environment["RELAY_TOKEN"] {
+          req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+      #endif
       if let command {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: command)
       }
-      let (data, response) = try await URLSession.shared.data(for: req)
+      #if RELAY_ACCESS
+        let (data, response) = try await access.data(for: req)
+      #else
+        let (data, response) = try await URLSession.shared.data(for: req)
+      #endif
       let code = (response as? HTTPURLResponse)?.statusCode
       if code == 204 { return true }
       if code == 401 || (command == nil && code == 403) {
@@ -94,6 +110,14 @@ struct Screen: Decodable {
         screen = nil
         drafts.removeAll()
         throw URLError(.userAuthenticationRequired)
+      }
+      if mcp, let code, (200...299).contains(code) {
+        busy = false
+        notice = ""
+        if command?["type"] as? String == "disconnect" { open("connections") }
+        if command?["type"] as? String == "call" { open("approvals") }
+        await sync()
+        return true
       }
       guard let next = try JSONSerialization.jsonObject(with: data) as? [String: Any],
         let revision = next["revision"] as? Int, code == 200
@@ -163,16 +187,26 @@ struct Editor: View {
         }.onAppear { recipient = row.recipients[0] }
       }
       HStack {
-        if row.kind == "editor" {
+        if row.kind == "call" {
+          TextEditor(text: text).font(.body.monospaced()).frame(height: 72)
+            .accessibilityLabel("JSON arguments · " + row.title)
+        } else if row.kind == "editor" {
           TextEditor(text: text).frame(minHeight: 220).accessibilityLabel(row.title)
         } else {
           TextField(row.title, text: text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain)
         }
         if row.kind == "cost" { TextField("Amount", text: $amount).frame(width: 80) }
-        Button(row.kind == "compose" ? "Send" : row.kind == "editor" ? "Save" : "Add") {
+        Button(row.kind == "call" ? row.title : row.kind == "compose" ? "Send" : row.kind == "editor" ? "Save" : "Add") {
           var cmd = row.command
           let value = text.wrappedValue
           cmd[row.field] = value
+          if row.kind == "call" {
+            guard let args = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any] else {
+              model.notice = "Arguments must be a JSON object."
+              return
+            }
+            cmd[row.field] = args
+          }
           if row.kind == "cost" {
             guard let cost = Double(amount), cost > 0 else {
               model.notice = "Enter a positive amount"
@@ -183,7 +217,7 @@ struct Editor: View {
           if row.kind == "group" { cmd["botIds"] = Array(members) }
           if !recipient.isEmpty { cmd["botId"] = recipient }
           Task {
-            if await model.sync(cmd), model.drafts[row.draftKey] == value {
+            if await model.sync(cmd, mcp: row.kind == "call"), model.drafts[row.draftKey] == value {
               model.drafts[row.draftKey] = nil
               amount = ""
             }
@@ -202,6 +236,7 @@ struct Editor: View {
 struct Widget: View {
   let model: Model
   let row: Row
+  @State private var disconnect = false
   #if os(macOS)
     private static let coast = Bundle.main.url(forResource: "coast", withExtension: "png")
       .flatMap(NSImage.init(contentsOf:)).map(Image.init(nsImage:))
@@ -211,6 +246,27 @@ struct Widget: View {
   var body: some View {
     if !row.field.isEmpty {
       Editor(model: model, row: row).id(row.draftKey)
+    } else if row.kind == "setup" {
+      if let url = URL(string: model.base + "/#connections") {
+        Link("Connect a server in your browser ↗", destination: url)
+      }
+    } else if row.kind == "grant" {
+      Picker(row.title, selection: Binding(get: { row.detail }, set: { mode in
+        var cmd = row.command
+        cmd["mode"] = mode
+        Task { await model.sync(cmd, mcp: true) }
+      })) {
+        Text("Off").tag("off")
+        Text("Ask every time").tag("ask")
+        if row.selected { Text("Run automatically").tag("auto") }
+      }.pickerStyle(.segmented).grayscale(1)
+    } else if row.kind == "info" || row.kind == "code" {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(row.title).font(.headline)
+        Text(verbatim: row.detail).font(row.kind == "code" ? .body.monospaced() : .body)
+          .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+      }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
     } else if row.kind == "mine" {
       Text(row.detail).textSelection(.enabled).padding(12).background(
         .white.opacity(0.1), in: RoundedRectangle(cornerRadius: 14)
@@ -247,10 +303,16 @@ struct Widget: View {
       Button {
         if row.kind == "thread" {
           model.open("chat", row.key)
+        } else if row.target == "inspect" {
+          model.open("inspect", row.key, tool: row.kind == "toolEntry" ? row.title : "")
         } else if !row.target.isEmpty {
           model.open(row.target)
+        } else if row.kind == "fixture" {
+          Task { await model.sync(["type": "connect", "name": "Demo tools", "target": ["type": "fixture"]], mcp: true) }
+        } else if row.command["type"] as? String == "disconnect" {
+          disconnect = true
         } else {
-          Task { await model.sync(row.command) }
+          Task { await model.sync(row.command, mcp: row.kind == "mcp") }
         }
       } label: {
         HStack(spacing: 10) {
@@ -278,12 +340,19 @@ struct Widget: View {
           .background(
             .white.opacity(row.selected ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 9))
       }.accessibilityAddTraits(row.selected ? .isSelected : [])
+        .confirmationDialog("Disconnect this server and remove bot access?", isPresented: $disconnect) {
+          Button("Disconnect", role: .destructive) { Task { await model.sync(row.command, mcp: true) } }
+        }
     }
   }
 }
 
 struct Root: View {
-  @State var model = Model()
+  #if RELAY_ACCESS
+    @State var model: Model
+  #else
+    @State var model = Model()
+  #endif
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 20) {
@@ -322,7 +391,7 @@ struct Root: View {
           #endif
           VStack(alignment: .leading, spacing: 16) {
             HStack {
-              if ["trip", "expenses", "pack", "notes"].contains(model.page) {
+              if ["trip", "expenses", "pack", "notes", "connections", "inspect"].contains(model.page) {
                 Button("← Apps") { model.open("apps") }
               }
               Text(screen.title).font(.title.bold())
@@ -340,7 +409,7 @@ struct Root: View {
                 ForEach(screen.rows.indices, id: \.self) { i in
                   let row = screen.rows[i]
                   if !["tool", "compose", "remove", "tile"].contains(row.kind)
-                    && (model.page != "apps" || model.search.isEmpty)
+                    && (model.page != "apps" || model.search.isEmpty || (row.kind == "manage" && row.title.localizedCaseInsensitiveContains(model.search)))
                   {
                     HStack {
                       Widget(model: model, row: row)
@@ -368,7 +437,7 @@ struct Root: View {
                 }
               }.frame(maxWidth: .infinity, alignment: .leading)
             }.defaultScrollAnchor(model.page == "chat" ? .bottom : .top, for: .initialOffset).id(
-              model.page + model.thread)
+              model.page + model.thread + model.connection + model.tool)
             if let composer = screen.rows.last, composer.kind == "compose" {
               Editor(model: model, row: composer).id(composer.key)
             }
@@ -392,10 +461,14 @@ struct Root: View {
 @main struct Relay: App {
   var body: some Scene {
     WindowGroup {
-      Root()
-        #if os(macOS)
-          .frame(minWidth: 800, minHeight: 560)
-        #endif
+      #if RELAY_ACCESS
+        WorkspaceSetup()
+      #else
+        Root()
+          #if os(macOS)
+            .frame(minWidth: 800, minHeight: 560)
+          #endif
+      #endif
     }
   }
 }

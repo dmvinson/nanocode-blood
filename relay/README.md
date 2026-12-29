@@ -18,6 +18,14 @@ Open the printed loopback URL. The demo uses a disposable workspace, generated l
 2. Share Scout's shortlist with Writer. The budget stays private. Change the Big Sur campsite and compare Expenses and Field Notes.
 3. Propose a simulated send, approve it and edit the note. The prior approval no longer authorizes delivery. No message leaves the demo.
 
+## Connect MCP tools
+
+Open Apps → Connections and add the sample server. Set Scout's `weather` to Auto and `post_note` to Ask. Message Scout `weather Carmel` or `post note Meet at noon`. Review the exact arguments in Approvals. Results appear there after approval. The demo never contacts a real MCP server.
+
+In a live workspace use the web client to add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
+
+Each tool starts off for every bot. Only give Auto to trusted servers: the server supplies its own read-only hint. Other tools require a decision on every call. Refreshing a changed tool removes its grant. Chat can request one tool per turn in a bot's own DM; groups inherit no grants. A tool result is displayed directly, without another model turn. If delivery is uncertain, check the remote service before repeating the action.
+
 ## What the checks cover
 
 `node acceptance.mjs` uses a separate local Wrangler workspace and restarts the Worker against the same SQLite storage. It exercises signed-out access, parallel runs, reconnection, app state, sharing, revocation, editing an approved draft and retrying simulated delivery. Run it after building the client and both Worker modules.

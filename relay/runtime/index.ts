@@ -1,11 +1,12 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { credentialRequest, type ProviderEnv } from '../provider/index'
 import type { Workspace, Run } from './tasks'
+import type { StdioEnv } from '../mcp/stdio/index'
 
 export { Workspace, Run } from './tasks'
 export { RelayCredentials } from '../provider/index'
 
-export interface Env extends ProviderEnv {
+export interface Env extends ProviderEnv, StdioEnv {
   ASSETS: Fetcher
   WORKSPACES: DurableObjectNamespace<Workspace>
   RUNS: DurableObjectNamespace<Run>
@@ -43,6 +44,17 @@ export default {
     const { origin, pathname } = new URL(request.url)
     const reject = (status: number, error: string) => Response.json({ error }, { status })
     if (!await owner(request, env)) return reject(401, 'Owner sign-in required')
+    if (pathname === '/mcp-callback' && request.method === 'GET') {
+      const result = await env.WORKSPACES.getByName('owner').fetch(origin + '/api/mcp', {
+        method: 'POST', body: JSON.stringify({ type: 'oauth.callback', url: request.url }),
+      })
+      if (!result.ok) return new Response('Could not connect. Return to Relay and restart sign-in.', {
+        status: 400, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' },
+      })
+      return new Response(null, { status: 303, headers: {
+        location: '/#connections', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+      } })
+    }
     if (!pathname.startsWith('/api/')) return env.ASSETS.fetch(request)
     const method = request.method
     const source = request.headers.get('Origin')
@@ -54,7 +66,7 @@ export default {
       return credentialRequest(request, env)
     }
     if ((method === 'GET' && (pathname === '/api/state' || pathname === '/api/events')) ||
-        (method === 'POST' && pathname === '/api/command')) {
+        (method === 'POST' && (pathname === '/api/command' || pathname === '/api/mcp'))) {
       return env.WORKSPACES.getByName('owner').fetch(request)
     }
     return reject(404, 'Unknown endpoint')

@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["runtime/**/*.ts", "contract.ts", "plugins/index.ts", "provider/index.ts"]
+  "include": ["runtime/**/*.ts", "mcp/**/*.ts", "contract.ts", "plugins/index.ts", "provider/index.ts"]
 }

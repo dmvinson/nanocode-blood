@@ -7,7 +7,7 @@ const port = Number(process.env.PORT || 3000)
 createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost')
-    const command = req.method === 'POST' && url.pathname === '/api/command'
+    const command = req.method === 'POST' && ['/api/command', '/api/mcp'].includes(url.pathname)
     if (url.origin !== 'http://localhost' || (!command && req.method !== 'GET') ||
         (url.pathname.startsWith('/api/') && !command && url.pathname !== '/api/state')) {
       return res.writeHead(404).end()

@@ -30,5 +30,6 @@ For a local Worker outside the demo, the native host defaults to `http://localho
 1. Use the Scout starter. Type a draft without sending, switch to Apps, find Pack list and check Tent. Return to Messages and check the draft and count on both clients.
 2. In Private memory, share only the shortlist with Writer. Switch sites in Trip planner, compare Expenses and Field notes, then propose the saved note. Approve, edit and save again. The old approval must no longer offer a simulated send.
 3. Inspect a group chat. The recipient picker must offer members only, and Read Executor must be absent. Check a running reply while selecting older text and scrolling away from the end.
+4. Open Apps → Connections (`#connections`), connect the demo server and inspect a tool. Set Scout to Ask every time, leave Writer off, submit JSON and review the exact arguments in Approvals. Approve or reject the request, then turn Scout off. Only read-only tools offer automatic runs. Use the browser for real server credentials and OAuth.
 
 The iPhone target is a chat feasibility preview, not a full inbox or device release. Simulator input and keyboard avoidance do not establish real-device behavior. Check spoken VoiceOver output and native scroll anchoring with a long live reply before release.

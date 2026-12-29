@@ -61,3 +61,62 @@ test('Scout offers a starter command; groups never offer private reads', () => {
   const group = view({ state: empty, page: 'chat', thread: 'trip' })
   assert.ok(!group.rows.some((r) => r.action.type === 'executor.read'))
 })
+
+const server = {
+  id: 'a',
+  name: 'Demo tools',
+  kind: 'fixture',
+  auth: 'none',
+  tools: [
+    { name: 'weather', description: 'Forecast', readOnly: true, inputSchema: { required: ['city'] } },
+    { name: 'post_note', description: 'Write', readOnly: false, inputSchema: { required: ['text'] } },
+  ],
+  grants: [{ botId: 'writer', tool: 'post_note', mode: 'ask' }],
+}
+const mcp = { fixtures: true, connections: [server], requests: [], servers: [] }
+test('access stays scoped to the exact tool and bot, with auto only on reads', () => {
+  const inspect = (tool) =>
+    view({ state: { ...state, mcp }, page: 'inspect', connection: 'a', tool, thread: 'scout' }).rows
+  const write = inspect('post_note')
+  assert.deepEqual(
+    write.filter((r) => r.kind === 'grant').map((r) => [r.title, r.detail, r.selected]),
+    [
+      ['Scout', 'off', false],
+      ['Writer', 'ask', false],
+    ],
+  )
+  assert.deepEqual(
+    write.filter((r) => r.kind === 'call').map((r) => r.action),
+    [{ type: 'call', connectionId: 'a', tool: 'post_note', botId: 'writer' }],
+  )
+  const read = inspect('weather')
+  assert.ok(!read.some((r) => r.kind === 'call'))
+  assert.ok(read.find((r) => r.kind === 'grant').selected)
+  assert.deepEqual(JSON.parse(read.find((r) => r.kind === 'code').detail), { required: ['city'] })
+})
+test('approvals display nested arguments and only bind pending request IDs', () => {
+  const args = { text: '🌲\n"Friday"', subtasks: [false, { qty: 3 }] }
+  const call = {
+    id: 'req-42',
+    connectionId: 'a',
+    botId: 'writer',
+    tool: 'post_note',
+    status: 'pending',
+    args,
+  }
+  const requests = [call, { ...call, id: 'old', status: 'invalidated', args: {} }]
+  const screen = view({
+    state: { ...state, mcp: { ...mcp, requests } },
+    page: 'approvals',
+    thread: 'scout',
+  })
+  assert.equal(screen.pending, 1)
+  assert.ok(screen.rows.some((r) => r.kind === 'code' && r.detail === JSON.stringify(args)))
+  assert.deepEqual(
+    screen.rows.filter((r) => r.action.type === 'decide').map((r) => r.action),
+    [
+      { type: 'decide', requestId: 'req-42', approve: true },
+      { type: 'decide', requestId: 'req-42', approve: false },
+    ],
+  )
+})

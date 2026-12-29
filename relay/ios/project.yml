@@ -1,0 +1,47 @@
+name: Relay
+targets:
+  Relay:
+    type: application
+    platform: iOS
+    deploymentTarget: '18.0'
+    sources:
+      - Workspace.swift
+      - ../client/apple/Relay.swift
+      - Assets.xcassets
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) RELAY_ACCESS'
+        PRODUCT_BUNDLE_IDENTIFIER: com.dmvinson.relay
+        MARKETING_VERSION: '0.1.0'
+        CURRENT_PROJECT_VERSION: '1'
+        TARGETED_DEVICE_FAMILY: '1'
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: $(DERIVED_FILE_DIR)/view.h
+        OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/view.a"'
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    preBuildScripts:
+      - name: Compile Relay view
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/view.h
+          - $(DERIVED_FILE_DIR)/view.a
+        script: |
+          set -eu
+          cd "$SRCROOT/../client"
+          case "$PLATFORM_NAME" in
+            iphoneos) target=ios-arm64 ;;
+            iphonesimulator) target=ios-sim-arm64 ;;
+            *) exit 1 ;;
+          esac
+          "$BLOOD" build relay.view --target "$target" --emit staticlib \
+            --emit-header "$DERIVED_FILE_DIR/view.h" -o "$DERIVED_FILE_DIR/view.a"
+schemes:
+  Relay:
+    build:
+      targets:
+        Relay: all
+    archive:
+      config: Release

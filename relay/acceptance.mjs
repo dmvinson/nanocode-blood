@@ -10,9 +10,9 @@ import { start, token } from './fixture.mjs'
 mkdirSync('.wrangler', { recursive: true })
 const persistTo = mkdtempSync(resolve('.wrangler/acceptance-'))
 let worker
-async function request(command, cookie = false) {
+async function request(command, cookie = false, endpoint = 'command') {
   const headers = cookie ? { cookie: `relay_local=${token}` } : { authorization: `Bearer ${token}` }
-  const response = await worker.fetch(command ? 'http://localhost/api/command' : 'http://localhost/api/state', {
+  const response = await worker.fetch(`http://localhost/api/${command ? endpoint : 'state'}`, {
     headers: { ...headers, 'content-type': 'application/json' },
     method: command ? 'POST' : 'GET', body: JSON.stringify(command),
   })
@@ -80,6 +80,35 @@ try {
   await assert.rejects(request({ type: 'executor.read', threadId: 'big-sur' }), /^Error: 403:/)
   const read = await request({ type: 'executor.read', threadId: 'scout' })
   assert.match(read.messages.at(-1).text, /2 pending Big Sur tasks/)
+  const mcp = command => request(command, true, 'mcp')
+  assert.equal((await worker.fetch('http://localhost/api/mcp', { method: 'POST' })).status, 401)
+  await mcp({ type: 'connect', name: 'Sample', target: { type: 'fixture' } })
+  const connectionId = (await request()).mcp.connections[0].id
+  const grant = { type: 'grant', connectionId, botId: 'scout', tool: 'post_note', mode: 'ask' }
+  await mcp(grant)
+  await mcp({ ...grant, tool: 'weather', mode: 'auto' })
+  async function reply(threadId, text) {
+    const id = (await request({ type: 'message.send', threadId, botId: 'scout', text })).runs.at(-1).id
+    for (let i = 0; i < 100; i++) {
+      await delay(100)
+      const run = (await request()).runs.find(r => r.id === id)
+      if (run.status === 'completed') return run.text
+      assert.notEqual(run.status, 'failed')
+    }
+    assert.fail('No reply')
+  }
+  assert.match(await reply('big-sur', 'weather Carmel'), /not enabled/)
+  assert.equal((await request()).mcp.requests.length, 0)
+  assert.match(await reply('scout', 'weather Carmel'), /Carmel: 63°F/)
+  assert.match(await reply('scout', 'post note Meet at noon'), /Approvals/)
+  const pending = (await request()).mcp.requests.find(r => r.status === 'pending')
+  assert.deepEqual(pending.args, { text: 'Meet at noon' })
+  const decision = { type: 'decide', requestId: pending.id, approve: true }
+  assert.equal((await mcp(decision)).request.result, 'Simulated note: Meet at noon')
+  await assert.rejects(mcp(decision), /400:/)
+  await mcp({ ...grant, mode: 'off' })
+  assert.match(await reply('scout', 'post note Another'), /not enabled/)
+  await mcp({ type: 'disconnect', connectionId })
   console.log('Relay: reconnect, restart, handoff, trip changes and simulated send passed')
   const tests = spawn(process.execPath, ['--test', 'runtime/runtime.test.mjs'], {
     stdio: 'inherit', env: { ...process.env, LOCAL_TOKEN: token, PORT: String(worker.port) },

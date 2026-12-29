@@ -31,11 +31,66 @@ function avatar(name) {
   return icon
 }
 
+// Secrets live only in this form and the direct POST, never in drafts or the Blood view.
+function setup(servers) {
+  const node = $('#setup').content.firstElementChild.cloneNode(true)
+  const { transport, auth, server, credential, label, endpoint } = node.elements
+  if (servers.length) transport.add(new Option('Local process (stdio)', 'stdio'))
+  for (const name of servers) server.add(new Option(name, name))
+  node.onchange = (event) => {
+    if (event.target !== transport && event.target !== auth) return
+    const local = transport.value === 'stdio'
+    const fieldset = node.querySelector('fieldset')
+    fieldset.disabled = fieldset.hidden = local
+    server.parentElement.hidden = !local
+    credential.value = ''
+    credential.required = ['headers', 'bearer'].includes(auth.value)
+    credential.parentElement.hidden = auth.value === 'none'
+    credential.previousElementSibling.textContent =
+      {
+        bearer: 'Bearer token',
+        headers: 'Headers as a JSON object',
+        oauth: 'OAuth client ID (optional)',
+      }[auth.value] ?? ''
+  }
+  node.onsubmit = async (event) => {
+    event.preventDefault()
+    const method = { type: auth.value }
+    const target =
+      transport.value === 'stdio'
+        ? { type: 'stdio', server: server.value }
+        : { type: 'http', url: endpoint.value, auth: method }
+    if (target.type === 'http') {
+      if (method.type === 'oauth' && credential.value) method.clientId = credential.value
+      if (method.type === 'bearer') method.token = credential.value
+      if (method.type === 'headers') {
+        try {
+          const headers = JSON.parse(credential.value)
+          if (
+            !headers ||
+            Array.isArray(headers) ||
+            typeof headers !== 'object' ||
+            Object.values(headers).some((value) => typeof value !== 'string')
+          )
+            throw Error()
+          method.headers = headers
+        } catch {
+          $('#notice').textContent = 'Use a JSON object with text header values.'
+          return
+        }
+      }
+    }
+    credential.value = ''
+    if (await request({ type: 'connect', name: label.value.trim(), target }, true)) node.reset()
+  }
+  return node
+}
+
 function form(row, bots) {
   const { kind, title, field, action } = row
   const key = JSON.stringify(action)
   const node = el('form', kind)
-  const input = el(['compose', 'editor'].includes(kind) ? 'textarea' : 'input', '')
+  const input = el(['compose', 'editor', 'call'].includes(kind) ? 'textarea' : 'input', '')
   input.placeholder = input.ariaLabel = title
   input.value = drafts.get(key) ?? row.detail
   input.oninput = () => drafts.set(key, input.value)
@@ -70,6 +125,11 @@ function form(row, bots) {
     node.append(cost)
   }
   const button = el('button', 'primary', kind === 'compose' ? '↑' : kind === 'editor' ? 'Save' : 'Add')
+  if (kind === 'call') {
+    button.textContent = title
+    input.ariaLabel = `JSON arguments · ${title}`
+    input.spellcheck = false
+  }
   if (kind === 'compose') {
     button.ariaLabel = 'Send'
     input.onkeydown = (e) => {
@@ -84,11 +144,21 @@ function form(row, bots) {
     e.preventDefault()
     if (input.required && !input.value.trim()) return
     const command = { ...action, [field]: input.value }
+    if (kind === 'call') {
+      try {
+        command.args = JSON.parse(input.value)
+        if (!command.args || typeof command.args !== 'object' || Array.isArray(command.args))
+          throw Error()
+      } catch {
+        $('#notice').textContent = 'Arguments must be a JSON object.'
+        return
+      }
+    }
     if (kind === 'group') command.botIds = [...node.querySelectorAll(':checked')].map((x) => x.value)
     if (kind === 'cost') command.cost = node.querySelector('[type=number]').valueAsNumber
     if (row.recipients.length > 1) command.botId = node.querySelector('select').value
     const sent = input.value
-    if ((await request(command)) && drafts.get(key) === sent) {
+    if ((await request(command, kind === 'call')) && drafts.get(key) === sent) {
       drafts.delete(key)
       if (kind !== 'editor') node.reset()
       if (kind === 'compose') input.focus()
@@ -98,12 +168,38 @@ function form(row, bots) {
 }
 
 function widget(r, bots) {
+  if (r.kind === 'setup') return setup(r.recipients)
   if (r.field) return form(r, bots)
   const { kind, title, detail, action, target, selected } = r
+  if (kind === 'grant') {
+    const label = el('label', kind, title)
+    const menu = el('select', '')
+    menu.add(new Option('Off', 'off'))
+    menu.add(new Option('Ask every time', 'ask'))
+    if (selected) menu.add(new Option('Run automatically', 'auto'))
+    menu.value = detail
+    menu.onchange = async () => {
+      const mode = menu.value
+      menu.value = detail
+      await request({ ...action, mode }, true)
+    }
+    label.append(menu)
+    return label
+  }
   const link = kind === 'thread' || target
   const node = el(link ? 'a' : action.type ? 'button' : 'div', kind)
   if (link) node.href = kind === 'thread' ? '#chat/' + encodeURIComponent(r.key) : '#' + target
-  if (action.type) node.onclick = () => request(action)
+  if (target === 'inspect')
+    node.href +=
+      '/' + encodeURIComponent(r.key) + (kind === 'toolEntry' ? '/' + encodeURIComponent(title) : '')
+  if (action.type)
+    node.onclick = () => {
+      if (kind === 'fixture')
+        return request({ ...action, name: 'Demo tools', target: { type: 'fixture' } }, true)
+      if (action.type === 'disconnect' && !confirm('Disconnect this server and remove bot access?'))
+        return
+      return request(action, kind === 'mcp')
+    }
   if (kind === 'thread') node.ariaCurrent = String(selected)
   if (kind === 'choice') node.ariaPressed = String(selected)
   if (kind === 'check') {
@@ -141,7 +237,7 @@ function sync(parent, rows, bots) {
 
 function filter() {
   const q = $('#find').value.toLowerCase()
-  for (const tile of document.querySelectorAll('.tile,.hero'))
+  for (const tile of document.querySelectorAll('.tile,.hero,.manage'))
     tile.hidden =
       page === 'apps' &&
       !!q &&
@@ -152,13 +248,19 @@ function filter() {
 
 function render() {
   if (!state) return
-  let [route, id] = location.hash.slice(1).split('/')
+  let [route, id, tool] = location.hash.slice(1).split('/')
   if (route === 'apps' && id) route = id
   if (route === 'chat' && id) thread = decodeURIComponent(id)
   page = route || 'chat'
   const chat = page === 'chat' || page === 'inbox'
-  const library = ['apps', 'trip', 'expenses', 'pack', 'notes'].includes(page)
-  const screen = view({ state, page, thread })
+  const library = ['apps', 'trip', 'expenses', 'pack', 'notes', 'connections', 'inspect'].includes(page)
+  const screen = view({
+    state,
+    page,
+    thread,
+    connection: decodeURIComponent(id ?? ''),
+    tool: decodeURIComponent(tool ?? ''),
+  })
   const scroll = $('#scroll')
   const changed = lastRoute !== location.hash
   const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
@@ -197,12 +299,16 @@ function render() {
   if (follow) scroll.scrollTop = scroll.scrollHeight
 }
 
-async function request(command) {
+async function request(command, mcp = false) {
   if (command && busy) return false
   if (command) busy = true
   try {
     const response = await fetch(
-      command ? '/api/command' : '/api/state' + (state ? `?since=${state.revision}` : ''),
+      mcp
+        ? '/api/mcp'
+        : command
+          ? '/api/command'
+          : '/api/state' + (state ? `?since=${state.revision}` : ''),
       {
         cache: 'no-store',
         redirect: 'error',
@@ -222,8 +328,25 @@ async function request(command) {
     }
     if (response.status === 204) return true
     const next = await response.json()
-    if (!response.ok) throw Error(next.error || 'Unable to sync')
+    if (!response.ok)
+      throw Error(
+        command?.type === 'connect'
+          ? 'Could not connect. Check your server and authentication.'
+          : next.error || 'Unable to sync',
+      )
     if (command || !state) $('#notice').textContent = ''
+    if (mcp) {
+      if (next.authorizeUrl) {
+        const url = new URL(next.authorizeUrl)
+        if (url.protocol !== 'https:') throw Error('Expected a secure OAuth URL.')
+        location.assign(url.href)
+        return true
+      }
+      if (command.type === 'disconnect') location.hash = 'connections'
+      if (command.type === 'call') location.hash = 'approvals'
+      await request()
+      return true
+    }
     if (!state || next.revision > state.revision) {
       state = next
       render()
@@ -239,13 +362,15 @@ async function request(command) {
 $('#search').oninput = $('#find').oninput = filter
 onhashchange = render
 fetch('/api/credential', { redirect: 'error', cache: 'no-store' })
-  .then(async response => {
+  .then(async (response) => {
     if (!response.ok) return
     const { connected } = await response.json()
     $('#connection').textContent = connected ? 'ChatGPT settings ↗' : 'Connect ChatGPT ↗'
     $('#connection').hidden = false
   })
-  .catch(() => { /* The local demo has no credential service. */ })
+  .catch(() => {
+    /* The local demo has no credential service. */
+  })
 try {
   view = await load(await (await fetch('/view.wasm')).arrayBuffer())
   for (;;) {

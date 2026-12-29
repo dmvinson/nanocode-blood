@@ -1,5 +1,9 @@
 import { DurableObject } from 'cloudflare:workers'
-import type { Command, ProviderInput, State } from '../contract'
+import type { Command, OwnerState, ProviderInput, State } from '../contract'
+import type { Args, McpCommand } from '../mcp/types'
+import { Manager } from '../mcp/manager/index'
+import { transport } from '../mcp/index'
+import { servers } from '../mcp/stdio/index'
 import { applyCommand, contextFor, initialState, plugins } from '../plugins/index'
 import { readExecutor, providerFor } from '../provider/index'
 import type { Env } from './index'
@@ -18,6 +22,16 @@ function next(task: Task | undefined, event: typeof events[number], current = tr
 }
 
 export class Workspace extends DurableObject<Env> {
+  private mcp = new Manager(this.ctx, transport(this.env), {
+    fixtures: this.env.RELAY_FIXTURES === '1', servers: servers(this.env),
+    changed: () => this.save(this.state()),
+  })
+
+  private ownerView(state: State) {
+    return Response.json({ ...state, mcp: this.mcp.snapshot() } satisfies OwnerState,
+      { headers: { 'cache-control': 'no-store' } })
+  }
+
   // SQLite's synchronous KV API keeps each read/modify/write in one input gate.
   private state(): State {
     return this.ctx.storage.kv.get<State>('state') ?? initialState(this.env.RELAY_FIXTURES === '1')
@@ -45,10 +59,21 @@ export class Workspace extends DurableObject<Env> {
       server.send(JSON.stringify({ revision: this.state().revision }))
       return new Response(null, { status: 101, webSocket: client })
     }
+    if (url.pathname === '/api/mcp') {
+      const command = await request.json<McpCommand>().catch(() => null)
+      if (!command || typeof command.type !== 'string') return error(400, 'Invalid command')
+      const bots = this.state().bots.map(b => b.id)
+      try {
+        const reply = await this.mcp.execute(command, bots, url.origin + '/mcp-callback')
+        return Response.json(reply, { headers: { 'cache-control': 'no-store' } })
+      } catch (e) {
+        return error(400, e instanceof Error ? e.message : 'Connection failed')
+      }
+    }
     if (request.method === 'GET') {
       const state = this.state()
       return url.searchParams.get('since') === String(state.revision)
-        ? new Response(null, { status: 204 }) : Response.json(state)
+        ? new Response(null, { status: 204 }) : this.ownerView(state)
     }
     const cmd = await request.json<Command>().catch(() => null)
     if (!cmd || !plugins.some(plugin => plugin.commands.includes(cmd.type))) return error(400, 'Invalid command')
@@ -116,7 +141,7 @@ export class Workspace extends DurableObject<Env> {
     this.save(state)
     if (dispatch) await this.ctx.storage.setAlarm(Date.now())
     if (stop) this.ctx.waitUntil(this.env.RUNS.getByName(stop).cancel())
-    return Response.json(state)
+    return this.ownerView(state)
   }
 
   override async alarm() {
@@ -155,7 +180,21 @@ export class Workspace extends DurableObject<Env> {
     task.text = ''
     this.save(state)
     const bot = state.bots.find(b => b.id === task.botId)!
-    return { bot: bot.name, prompt, context }
+    // A bot's grants are private to its own DM. Group membership isn't a tool grant.
+    const tools = task.threadId === bot.id ? this.mcp.snapshot().connections.flatMap(c =>
+      c.tools.filter(t => c.grants.some(g => g.botId === bot.id && g.tool === t.name))
+        .map(t => ({ ...t, connectionId: c.id, connection: c.name }))) : []
+    return { bot: bot.name, prompt, context, tools }
+  }
+
+  async invoke(a: Assignment, connectionId: string, tool: string, args: Args) {
+    const state = this.state()
+    const task = this.advance(state, a, 'progress')
+    if (!task || task.threadId !== task.botId) throw new Error('Inactive assignment')
+    const { request } = await this.mcp.execute({ type: 'call', connectionId, botId: task.botId, tool, args },
+      state.bots.map(b => b.id), '', a.attempt + ':0')
+    if (!request) throw new Error('Missing tool response')
+    return { status: request.status, result: request.result }
   }
 
   progress(a: Assignment, text: string) {
@@ -211,7 +250,9 @@ export class Run extends DurableObject<Env> {
       let lastUpdate = 0
       try {
         const provider = providerFor(this.env)
-        for await (const event of provider.stream(input, this.env, this.controller.signal)) {
+        const stream = provider.stream(input, this.env, this.controller.signal,
+          (target, args) => workspace.invoke(a, target.connectionId, target.name, args))
+        for await (const event of stream) {
           if (!provider.events.includes(event.type)) throw new Error('Undeclared provider event')
           if (event.type === 'pack.create') output.pack = true
           else output.text += event.text

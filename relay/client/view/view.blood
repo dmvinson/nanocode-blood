@@ -20,13 +20,32 @@ priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
 @derive(std.Json)
 priv struct Approval { id: str, text: str, status: str }
 @derive(std.Json)
+priv struct Tool {
+    name: str, description: str, readOnly: bool,
+    @std.Json(raw: true) inputSchema: str,
+}
+@derive(std.Json)
+priv struct Grant { botId: str, tool: str, mode: str }
+@derive(std.Json)
+priv struct Connection { id: str, name: str, kind: str, auth: str, tools: Vec<Tool>, grants: Vec<Grant> }
+@derive(std.Json)
+priv struct Call {
+    id: str, connectionId: str, botId: str, tool: str, status: str, result: str = "",
+    @std.Json(raw: true) args: str,
+}
+@derive(std.Json)
+priv struct Mcp {
+    connections: Vec<Connection> = Vec.new<Connection>(), requests: Vec<Call> = Vec.new<Call>(),
+    servers: Vec<str> = Vec.new<str>(), fixtures: bool = false,
+}
+@derive(std.Json)
 priv struct State {
     bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
     pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
-    note: str, memories: Vec<Memory>, approvals: Vec<Approval>,
+    note: str, memories: Vec<Memory>, approvals: Vec<Approval>, mcp: Mcp = Mcp {},
 }
 @derive(std.Json)
-priv struct Request { state: State, page: str, thread: str }
+priv struct Request { state: State, page: str, thread: str, connection: str = "", tool: str = "" }
 
 // Commands carry only fixed arguments. Editors bind the named field at submit time.
 @derive(std.Json)
@@ -41,6 +60,9 @@ priv struct Action {
     @std.Json(omit_empty: true) campId: str = "",
     @std.Json(omit_empty: true) memoryId: str = "",
     @std.Json(omit_empty: true) approvalId: str = "",
+    @std.Json(omit_empty: true) connectionId: str = "",
+    @std.Json(omit_empty: true) tool: str = "",
+    @std.Json(omit_empty: true) requestId: str = "",
     @std.Json(omit_empty: true) done: Option<bool> = Option.None,
     @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
 }
@@ -88,6 +110,7 @@ priv fn render(req: Request) -> Screen {
     tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
     tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
     for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
+    for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
     for i in 0..s.threads.len() {
         let room = s.threads[i]
         let preview = "Start a conversation"
@@ -101,6 +124,65 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "hero", title: "Big Sur weekend", detail: "${site} · ${money(total)}", target: "trip" })
         v.rows.push(Row { kind: "heading", title: "Your apps", detail: "4 installed" })
         for i in 0..tiles.len() { v.rows.push(tiles[i].clone()) }
+        v.rows.push(Row { kind: "manage", title: "Connections", detail: "${s.mcp.connections.len()} connected · Manage tools and bot access", target: "connections" })
+    } else if page == "connections" {
+        v.title = "Connections"
+        v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
+        for i in 0..s.mcp.connections.len() {
+            let c = s.mcp.connections[i]
+            v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${c.kind} · ${c.tools.len()} tools · ${c.grants.len()} grants", key: c.id.clone(), target: "inspect" })
+        }
+        if s.mcp.fixtures {
+            if s.mcp.connections.is_empty() {
+                v.rows.push(Row { kind: "info", title: "Try a demo server", detail: "Discover weather and post_note. Both run locally with simulated data. No credentials needed." })
+                v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: "connect" } })
+            }
+        } else {
+            v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
+        }
+    } else if page == "inspect" {
+        v.title = "Tools"
+        v.rows.push(Row { kind: "link", title: "← Connections", target: "connections" })
+        for i in 0..s.mcp.connections.len() {
+            let c = s.mcp.connections[i]
+            if c.id != req.connection { continue }
+            v.title = c.name.clone()
+            if req.tool == "" {
+                v.rows.push(Row { kind: "info", title: "${c.tools.len()} tools", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
+                v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: "refresh", connectionId: c.id.clone() } })
+                v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: "disconnect", connectionId: c.id.clone() } })
+                for j in 0..c.tools.len() {
+                    let t = c.tools[j]
+                    v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: if t.readOnly { "Read only" } else { "May write" }, key: c.id.clone(), target: "inspect" })
+                }
+            } else {
+                v.rows.push(Row { kind: "link", title: "All tools", target: "inspect", key: c.id.clone() })
+                for j in 0..c.tools.len() {
+                    let t = c.tools[j]
+                    if t.name != req.tool { continue }
+                    let access = if t.readOnly { "Read only" } else { "May write" }
+                    v.rows.push(Row { kind: "info", title: "${t.name} · ${access}", detail: t.description.clone() })
+                    v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
+                    v.rows.push(Row { kind: "heading", title: "Bot access" })
+                    for k in 0..s.bots.len() {
+                        let b = s.bots[k]
+                        let mode = "off"
+                        for z in 0..c.grants.len() {
+                            let g = c.grants[z]
+                            if g.botId == b.id && g.tool == t.name { mode = g.mode.clone() }
+                        }
+                        v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: "grant", connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
+                        if mode != "off" {
+                            let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
+                            let call = Action { op: "call", connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
+                            v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
+                        }
+                    }
+                    v.rows.push(Row { kind: "link", title: "Review calls", target: "approvals" })
+                }
+            }
+        }
+        if v.rows.len() <= 2 { v.rows.push(Row { kind: "info", title: "No longer available", detail: "Return to Connections to check for changes." }) }
     } else if page == "trip" {
         v.title = "Big Sur weekend"
         v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
@@ -136,7 +218,23 @@ priv fn render(req: Request) -> Screen {
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "approvals" {
         v.title = "Approvals"
-        v.rows.push(Row { kind: "heading", title: "Simulated sends only", detail: "${v.pending} pending" })
+        v.rows.push(Row { kind: "heading", title: "Requests", detail: "${v.pending} pending" })
+        for i in 0..s.mcp.requests.len() {
+            let r = s.mcp.requests[s.mcp.requests.len() - 1 - i]
+            let server = r.connectionId.clone()
+            for j in 0..s.mcp.connections.len() {
+                let c = s.mcp.connections[j]
+                if c.id == r.connectionId { server = c.name.clone() }
+            }
+            v.rows.push(Row { kind: "info", title: "${r.tool} · ${r.status}", detail: "${name(s, r.botId)} (${r.botId}) → ${server} (${r.connectionId})" })
+            v.rows.push(Row { kind: "code", title: "Exact arguments", detail: r.args.clone() })
+            if r.status == "pending" {
+                v.rows.push(Row { kind: "mcp", title: "Approve and run", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(true) } })
+                v.rows.push(Row { kind: "mcp", title: "Reject", action: Action { op: "decide", requestId: r.id.clone(), approve: Option.Some(false) } })
+            }
+            if r.result != "" { v.rows.push(Row { kind: "code", title: "Result", detail: r.result.clone() }) }
+        }
+        v.rows.push(Row { kind: "heading", title: "Simulated sends" })
         for i in 0..s.approvals.len() {
             let a = s.approvals[s.approvals.len() - 1 - i]
             v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })

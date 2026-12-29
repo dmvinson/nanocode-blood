@@ -300,6 +300,102 @@ textarea {
   grid-template-columns: repeat(4, 1fr);
   gap: 15px;
 }
+.manage,
+.toolEntry,
+.grant {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  grid-column: 1 / -1;
+  padding: 16px 18px;
+  margin-top: 12px;
+  background: #141414;
+  border: 1px solid #303030;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.manage::after,
+.toolEntry::after {
+  content: '→';
+  font-size: 20px;
+}
+.manage::before {
+  content: '⌘';
+  font-size: 24px;
+}
+.info {
+  margin: 24px 0 14px;
+}
+.info b {
+  font-size: 19px;
+  font-weight: 500;
+}
+.info span {
+  white-space: pre-wrap;
+  margin-top: 4px;
+}
+.code {
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: 10px;
+  background: #1a1a1a;
+}
+.code b {
+  font-size: 13px;
+  color: #bbb;
+}
+.code span,
+.call textarea {
+  font: 14px/1.5 monospace;
+  color: white;
+  white-space: pre-wrap;
+}
+.mcp,
+.fixture {
+  margin: 4px 8px 6px 0;
+  border: 1px solid #414141;
+}
+.fixture,
+.code + .mcp {
+  background: white;
+  color: black;
+}
+.fixture:hover,
+.code + .mcp:hover {
+  background: #ddd;
+  color: black;
+}
+.setup,
+.setup fieldset,
+.setup label {
+  display: grid;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+.setup {
+  padding: 22px;
+  border: var(--line);
+  border-radius: 14px;
+}
+.setup label {
+  gap: 4px;
+  color: #ccc;
+  font-size: 14px;
+}
+.setup button {
+  margin-top: 8px;
+}
+form.call {
+  margin: 10px 0 22px;
+  flex-wrap: wrap;
+}
+.call textarea {
+  min-width: min(100%, 250px);
+  min-height: 74px;
+}
 .hero,
 .poster {
   background:
