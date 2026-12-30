@@ -8,49 +8,49 @@ priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
         if c.id == r.connectionId { server = c.name.clone() }
     }
     let bot = name(s, r.botId)
-    rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
-    rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
+    rows.push(component(.Info { key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" }))
+    rows.push(component(.Code { key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() }))
     if r.status == "pending" {
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(relay.protocol.ClientCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(relay.protocol.ClientCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
+        rows.push(component(.Mcp { key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(relay.protocol.ClientCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } }))
+        rows.push(component(.Mcp { key: r.id.clone(), title: "Reject", action: Action { op: .Some(relay.protocol.ClientCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } }))
     }
-    if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
+    if r.result != "" { rows.push(component(.Code { key: r.id.clone(), title: "Result", detail: r.result.clone() })) }
 }
 
 priv fn connections(mut v: Screen, s: State) {
     v.title = "Connections"
-    v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
+    v.rows.push(component(.Heading { title: "MCP servers", detail: "${s.mcp.connections.len()} connected" }))
     for i in 0..s.mcp.connections.len() {
         let c = s.mcp.connections[i]
-        v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${plural(c.tools.len(), "tool")} · ${plural(c.grants.len(), "permission")}", key: c.id.clone(), target: "inspect" })
+        v.rows.push(component(.Manage { title: c.name.clone(), detail: "${plural(c.tools.len(), "tool")} · ${plural(c.grants.len(), "permission")}", key: c.id.clone() }))
     }
-    v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
+    v.rows.push(component(.Setup { title: "Connect a server", recipients: s.mcp.servers.clone() }))
 }
 
 priv fn inspect(mut v: Screen, req: Request) {
     let s = req.state
     v.title = "Tools"
-    v.rows.push(Row { kind: "link", title: "← Connections", target: "connections" })
+    v.rows.push(component(.Link { title: "← Connections", target: .Connections }))
     for i in 0..s.mcp.connections.len() {
         let c = s.mcp.connections[i]
         if c.id != req.connection { continue }
         v.title = c.name.clone()
         if req.tool == "" {
-            v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
-            v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(relay.protocol.ClientCommand.Refresh), connectionId: c.id.clone() } })
-            v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(relay.protocol.ClientCommand.Disconnect), connectionId: c.id.clone() } })
+            v.rows.push(component(.Info { title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" }))
+            v.rows.push(component(.Mcp { title: "Refresh tools", action: Action { op: .Some(relay.protocol.ClientCommand.Refresh), connectionId: c.id.clone() } }))
+            v.rows.push(component(.Mcp { title: "Disconnect", action: Action { op: .Some(relay.protocol.ClientCommand.Disconnect), connectionId: c.id.clone() } }))
             for j in 0..c.tools.len() {
                 let t = c.tools[j]
-                v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
+                v.rows.push(component(.ToolEntry { title: t.name.clone(), detail: access(t), key: c.id.clone() }))
             }
         } else {
-            v.rows.push(Row { kind: "link", title: "All tools", target: "inspect", key: c.id.clone() })
+            v.rows.push(component(.Link { title: "All tools", target: .Inspect, key: c.id.clone() }))
             for j in 0..c.tools.len() {
                 let t = c.tools[j]
                 if t.name != req.tool { continue }
-                v.rows.push(Row { kind: "info", title: "${t.name} · ${access(t)}", detail: t.description.clone() })
-                v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
-                v.rows.push(Row { kind: "heading", title: "Bot access" })
+                v.rows.push(component(.Info { title: "${t.name} · ${access(t)}", detail: t.description.clone() }))
+                v.rows.push(component(.Code { title: "Input schema", detail: t.inputSchema.clone() }))
+                v.rows.push(component(.Heading { title: "Bot access" }))
                 let modes = Map.new<str, str>()
                 for grant in c.grants {
                     if grant.tool == t.name { modes.insert(grant.botId.clone(), grant.mode.clone()) }
@@ -58,23 +58,23 @@ priv fn inspect(mut v: Screen, req: Request) {
                 for k in 0..s.bots.len() {
                     let b = s.bots[k]
                     let mode = modes.lookup(b.id) ?? "off"
-                    v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(relay.protocol.ClientCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
+                    v.rows.push(component(.Grant { title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(relay.protocol.ClientCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } }))
                     if mode != "off" {
                         let call = Action { op: .Some(relay.protocol.ClientCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
-                        v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: "{}", field: "args", key: std.json.encode(call), action: move call })
+                        v.rows.push(component(.Call { title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, key: std.json.encode(call), action: move call }))
                     }
                 }
-                v.rows.push(Row { kind: "link", title: "Review requests", target: "approvals" })
+                v.rows.push(component(.Link { title: "Review requests", target: .Approvals }))
             }
         }
     }
-    if v.rows.len() <= 2 { v.rows.push(Row { kind: "info", title: "No longer available", detail: "Return to Connections to check for changes." }) }
+    if v.rows.len() <= 2 { v.rows.push(component(.Info { title: "No longer available", detail: "Return to Connections to check for changes." })) }
 }
 
 priv fn approvals(mut v: Screen, s: State) {
     v.title = "Approvals"
-    if v.pending == 0 { v.rows.push(Row { kind: "heading", title: "Nothing waiting for approval" }) }
-    if !s.mcp.requests.is_empty() { v.rows.push(Row { kind: "heading", title: "Tool requests" }) }
+    if v.pending == 0 { v.rows.push(component(.Heading { title: "Nothing waiting for approval" })) }
+    if !s.mcp.requests.is_empty() { v.rows.push(component(.Heading { title: "Tool requests" })) }
     for i in 0..s.mcp.requests.len() {
         tool_request(mut v.rows, s, s.mcp.requests[s.mcp.requests.len() - 1 - i])
     }

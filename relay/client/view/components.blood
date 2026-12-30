@@ -1,0 +1,117 @@
+namespace relay.view
+
+// Component props belong to screens. Only this adapter flattens them for the original host ABI.
+@derive(Copy)
+priv enum InputField { Name, Text }
+priv enum Component {
+    Heading { title: str, detail: str = "" },
+    Link { title: str, target: Destination, detail: str = "", key: str = "" },
+    Tile { title: str, detail: str, target: Destination },
+    Thread { title: str, detail: str, key: str, editorKey: str, selected: bool, activity: Option<u64>, recipients: Vec<str> },
+    Mine { title: str, detail: str, key: str },
+    Message { title: str, detail: str, key: str },
+    Button { title: str, action: Action },
+    ConnectChatGPT { title: str },
+    Compose { title: str, key: str, recipients: Vec<str>, action: Action },
+    Input { title: str, field: InputField, action: Action },
+    Group { title: str, action: Action },
+    Info { title: str, detail: str, summary: str = "", key: str = "" },
+    Code { title: str, detail: str, key: str = "" },
+    Mcp { title: str, key: str = "", action: Action },
+    Manage { title: str, detail: str, key: str },
+    ToolEntry { title: str, detail: str, key: str },
+    Setup { title: str, recipients: Vec<str> },
+    Grant { title: str, detail: str, selected: bool, action: Action },
+    Call { title: str, key: str, action: Action },
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum RowKind {
+    @std.Json(rename: "heading") Heading,
+    @std.Json(rename: "link") Link,
+    @std.Json(rename: "tile") Tile,
+    @std.Json(rename: "thread") Thread,
+    @std.Json(rename: "mine") Mine,
+    @std.Json(rename: "message") Message,
+    @std.Json(rename: "button") Button,
+    @std.Json(rename: "connectChatGPT") ConnectChatGPT,
+    @std.Json(rename: "compose") Compose,
+    @std.Json(rename: "input") Input,
+    @std.Json(rename: "group") Group,
+    @std.Json(rename: "info") Info,
+    @std.Json(rename: "code") Code,
+    @std.Json(rename: "mcp") Mcp,
+    @std.Json(rename: "manage") Manage,
+    @std.Json(rename: "toolEntry") ToolEntry,
+    @std.Json(rename: "setup") Setup,
+    @std.Json(rename: "grant") Grant,
+    @std.Json(rename: "call") Call,
+}
+
+@derive(Copy, Eq)
+priv enum Destination {
+    Connections, Approvals, Memory, New, Inspect, Apps, Settings, Chat,
+    Accounts, Notifications, Diagnostics, Signout, Request, Group,
+}
+
+priv fn destination_name(target: Destination) -> str {
+    match target {
+        .Apps => "apps", .Settings => "settings", .Chat => "chat", .Connections => "connections", .Approvals => "approvals",
+        .Memory => "memory", .New => "new", .Inspect => "inspect",
+        .Accounts => "accounts", .Notifications => "notifications", .Diagnostics => "diagnostics",
+        .Signout => "signout", .Request => "request", .Group => "group",
+    }
+}
+
+@derive(std.Json)
+priv struct Row {
+    kind: RowKind, title: str, detail: str = "", target: str = "", key: str = "",
+    @std.Json(omit_empty: true) editorKey: str = "",
+    @std.Json(omit_empty: true) blocks: Vec<Block> = Vec.new<Block>(),
+    @std.Json(omit_empty: true) summary: str = "",
+    @std.Json(omit_empty: true) activity: Option<u64> = Option.None,
+    field: str = "", selected: bool = false, action: Action = Action {}, recipients: Vec<str> = Vec.new<str>(),
+}
+
+priv fn component(move c: Component) -> Row {
+    match move c {
+        .Heading { title, detail } =>
+            Row { kind: .Heading, title: move title, detail: move detail },
+        .Link { title, target, detail, key } =>
+            Row { kind: .Link, title: move title, target: destination_name(target), detail: move detail, key: move key },
+        .Tile { title, detail, target } =>
+            Row { kind: .Tile, title: move title, detail: move detail, target: destination_name(target) },
+        .Thread { title, detail, key, editorKey, selected, activity, recipients } =>
+            Row { kind: .Thread, title: move title, detail: move detail, key: move key, editorKey: move editorKey, selected: selected, activity: activity, recipients: move recipients },
+        .Mine { title, detail, key } =>
+            Row { kind: .Mine, title: move title, detail: move detail, key: move key },
+        .Message { title, detail, key } =>
+            Row { kind: .Message, title: move title, detail: move detail, key: move key },
+        .Button { title, action } =>
+            Row { kind: .Button, title: move title, action: move action },
+        .ConnectChatGPT { title } =>
+            Row { kind: .ConnectChatGPT, title: move title },
+        .Compose { title, key, recipients, action } =>
+            Row { kind: .Compose, title: move title, key: move key, recipients: move recipients, action: move action, field: "text" },
+        .Input { title, field, action } =>
+            Row { kind: .Input, title: move title, field: match field { .Text => "text", .Name => "name" }, action: move action },
+        .Group { title, action } =>
+            Row { kind: .Group, title: move title, action: move action, field: "name" },
+        .Info { title, detail, summary, key } =>
+            Row { kind: .Info, title: move title, detail: move detail, summary: move summary, key: move key },
+        .Code { title, detail, key } =>
+            Row { kind: .Code, title: move title, detail: move detail, key: move key },
+        .Mcp { title, key, action } =>
+            Row { kind: .Mcp, title: move title, key: move key, action: move action },
+        .Manage { title, detail, key } =>
+            Row { kind: .Manage, title: move title, detail: move detail, key: move key, target: destination_name(.Inspect) },
+        .ToolEntry { title, detail, key } =>
+            Row { kind: .ToolEntry, title: move title, detail: move detail, key: move key, target: destination_name(.Inspect) },
+        .Setup { title, recipients } =>
+            Row { kind: .Setup, title: move title, recipients: move recipients },
+        .Grant { title, detail, selected, action } =>
+            Row { kind: .Grant, title: move title, detail: move detail, selected: selected, action: move action },
+        .Call { title, key, action } =>
+            Row { kind: .Call, title: move title, key: move key, action: move action, field: "args", detail: "{}" },
+    }
+}

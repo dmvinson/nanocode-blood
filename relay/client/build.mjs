@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { buildSync } from 'esbuild'
+import { checkDesign } from './design/check.mjs'
 
 process.chdir(import.meta.dirname)
 const mode = process.argv[2]
@@ -10,17 +11,19 @@ function build() {
   mkdirSync('.blood', { recursive: true })
   const stage = mkdtempSync('.blood/web-')
   try {
+    checkDesign()
     execFileSync(process.env.BLOOD || 'blood', ['build', 'relay.view', '--target', 'wasm32-unknown-unknown', '--emit',
       'cdylib', '--opt', 'z', '-o', `${stage}/view.wasm`], { stdio: 'inherit' })
     // One response pins the DOM, styles, modules and WASM even across a rolling deployment.
     const options = {
       absWorkingDir: import.meta.dirname,
       outdir: stage, write: false,
-      alias: { 'relay:view': `./${stage}/view.wasm` }, loader: { '.wasm': 'binary' },
+      alias: { 'relay:view': `./${stage}/view.wasm` }, loader: { '.wasm': 'binary', '.woff2': 'dataurl' },
       bundle: true, format: 'esm', minify: true, logOverride: { 'css-syntax-error': 'error' },
     }
-    const { outputFiles } = buildSync({ ...options, entryPoints: ['web/host.mjs', 'web/relay.css'] })
-    const css = outputFiles.find(file => file.path.endsWith('.css')).text
+    const { outputFiles } = buildSync({ ...options, entryPoints: ['web/host.mjs'],
+      stdin: { contents: '@import "./web/tokens.css"; @import "./web/relay.css";', loader: 'css', resolveDir: import.meta.dirname } })
+    const css = `/* ${readFileSync('design/OFL.txt', 'utf8')} */\n` + outputFiles.find(file => file.path.endsWith('.css')).text
     const js = outputFiles.find(file => file.path.endsWith('.js')).text
     const template = readFileSync('web/index.html', 'utf8')
     if (!template.includes('/* relay.css */') || !template.includes('/* host.mjs */') || !template.includes('RELEASE'))

@@ -10,6 +10,9 @@ targets:
       - ChatExtras.swift
       - Notifications.swift
       - ../client/apple/Relay.swift
+      - ../client/apple/Tokens.swift
+      - ../client/design/Geist.ttf
+      - ../client/design/OFL.txt
       - ../client/web/coast.png
     info:
       path: Relay.xcodeproj/MacInfo.plist
@@ -77,6 +80,9 @@ targets:
       - ChatExtras.swift
       - Notifications.swift
       - ../client/apple/Relay.swift
+      - ../client/apple/Tokens.swift
+      - ../client/design/Geist.ttf
+      - ../client/design/OFL.txt
       - Assets.xcassets
     settings:
       base:

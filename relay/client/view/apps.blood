@@ -27,9 +27,9 @@ priv fn arrange(mut tiles: Vec<Row>, raw: str) {
 priv fn apps(mut v: Screen, s: State) {
     v.title = "Apps"
     let tiles = Vec.new<Row>()
-    tiles.push(Row { kind: "tile", title: "Connections", detail: if s.mcp.connections.is_empty() { "Connect a service" } else { "${s.mcp.connections.len()} connected" }, target: "connections" })
-    tiles.push(Row { kind: "tile", title: "Saved facts", detail: if s.memories.is_empty() { "Add a fact" } else { plural(s.memories.len(), "fact") }, target: "memory" })
-    tiles.push(Row { kind: "tile", title: "Approvals", detail: if v.pending == 0 { "All caught up" } else { "${v.pending} waiting" }, target: "approvals" })
+    tiles.push(component(.Tile { title: "Connections", detail: if s.mcp.connections.is_empty() { "Connect a service" } else { "${s.mcp.connections.len()} connected" }, target: .Connections }))
+    tiles.push(component(.Tile { title: "Saved facts", detail: if s.memories.is_empty() { "Add a fact" } else { plural(s.memories.len(), "fact") }, target: .Memory }))
+    tiles.push(component(.Tile { title: "Approvals", detail: if v.pending == 0 { "All caught up" } else { "${v.pending} waiting" }, target: .Approvals }))
     arrange(mut tiles, s.launcher)
     v.rows = move tiles
 }
@@ -38,18 +38,18 @@ priv fn memories(mut v: Screen, s: State) {
     v.title = "Saved facts"
     for i in 0..s.bots.len() {
         let b = s.bots[i]
-        v.rows.push(Row { kind: "heading", title: b.name.clone() })
-        v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: .Some(relay.protocol.ClientCommand.Remember), botId: b.id.clone() } })
+        v.rows.push(component(.Heading { title: b.name.clone() }))
+        v.rows.push(component(.Input { title: "Remember for ${b.name}", field: .Text, action: Action { op: .Some(relay.protocol.ClientCommand.Remember), botId: b.id.clone() } }))
         for j in 0..s.memories.len() {
             let m = s.memories[j]
             if m.botId != b.id { continue }
-            v.rows.push(Row { kind: "message", title: if m.sharedWith.is_empty() { "Private" } else { "Shared" }, detail: m.text.clone(), key: m.id.clone() })
+            v.rows.push(component(.Message { title: if m.sharedWith.is_empty() { "Private" } else { "Shared" }, detail: m.text.clone(), key: m.id.clone() }))
             let readers = membership(m.sharedWith)
             for k in 0..s.bots.len() {
                 let other = s.bots[k]
                 if other.id == b.id { continue }
                 let shared = readers.contains(other.id)
-                v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(relay.protocol.ClientCommand.Revoke) } else { .Some(relay.protocol.ClientCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } })
+                v.rows.push(component(.Button { title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(relay.protocol.ClientCommand.Revoke) } else { .Some(relay.protocol.ClientCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } }))
             }
         }
     }

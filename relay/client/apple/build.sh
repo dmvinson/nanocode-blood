@@ -20,7 +20,13 @@ else
     output=$app/Contents/MacOS/Relay
 fi
 mode=$1
-set -- apple/Relay.swift ../ios/ChatGPTLogin.swift ../ios/ChatExtras.swift
+if [ "$mode" = sim ]; then
+    cp design/Geist.ttf design/OFL.txt "$app/"
+else
+    mkdir -p "$app/Contents/Resources"
+    cp design/Geist.ttf design/OFL.txt "$app/Contents/Resources/"
+fi
+set -- apple/Relay.swift apple/Tokens.swift ../ios/ChatGPTLogin.swift ../ios/ChatExtras.swift
 if [ "$mode" != sim ]; then
     set -- "$@" ../ios/Notifications.swift
 fi

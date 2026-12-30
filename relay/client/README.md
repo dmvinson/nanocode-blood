@@ -12,6 +12,14 @@ make sim                          # apple/dist/sim/Relay.app
 
 `make web` writes the Worker assets to `dist/`. Only that directory belongs in web deployment. Apple libraries, C headers and ad hoc signed apps stay under `apple/dist/`.
 
+### Components and theme
+
+Project screens with `component(.Link { title: "Memory", target: .Memory })` or another variant in `view/components.blood`. The compiler checks required fields, allowed props, destinations and the exhaustive conversion to `Row`. Only that adapter constructs wire rows. Preserve the JSON names when changing the implementation. `coverage.mjs` reads `RowKind` from Blood and requires the production journeys to exercise every kind on both Wasm and native.
+
+Edit `design/theme.mjs` and run `bun design/theme.mjs --write` to regenerate `web/tokens.css` and `apple/Tokens.swift`. Use `font: var(--type-row)` or `RelayTokens.font(.row)` for a row label. Both hosts bundle [Geist 1.10.0](https://github.com/vercel/geist-font/releases/tag/v1.10.0) with its SIL Open Font License. The web build checks generated files, token references and common style escapes. `web/relay.css`, the accounts stylesheet and `apple/Relay.swift` remain host adapters with platform-specific layout values. These source checks supplement Blood's type checks; they do not type-check arbitrary CSS or SwiftUI.
+
+Run `bun design/check.mjs` to check these boundaries and compile the valid and invalid examples in a disposable copy of the client. CI runs this as `bun run check:design` from `relay/`.
+
 Install the web bundler with `bun install --frozen-lockfile` in `relay/`. Run `bun run dev` there for local Wrangler with client rebuilds, or `bun run watch:web` for just the builder. Both watch `client/web/`, `client/view/`, `protocol/` and `workspace.blood`. A compiler or bundler failure leaves the last successful page available. Restart dev for changes to the Worker’s Blood kernel or plugins.
 
 The main page embeds one release of the scripts, styles and Blood view. Visible tabs check `/release.txt` every minute (every two seconds on loopback) and on return to the tab. Leave an unsent message in the composer, switch to Apps, then change the page title in `web/index.html`. The old title should remain until you return to Messages and clear the draft. The new title should appear once, without changing the route. Active runs, unconfirmed sends and open credential forms also defer reload. The standalone accounts page never interrupts sign-in.

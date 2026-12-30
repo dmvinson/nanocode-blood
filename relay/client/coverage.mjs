@@ -15,7 +15,7 @@ const domains = WebAssembly.Module.exports(module).map(e => e.name)
   .map(name => name.slice(6)).sort()
 const symbols = blood(import.meta.dirname, 'map', 'relay.view', '--kind', 'type', '--all', '--names')
   .filter(t => t.kind === 'enum' && /(?:Event|Action|Capability)$/.test(t.name)).map(t => t.name)
-symbols.push('relay.protocol.ClientCommand')
+symbols.push('relay.protocol.ClientCommand', 'relay.view.RowKind')
 const variants = new Map(blood(import.meta.dirname, 'show', ...symbols).items.map(({ name, text }) =>
   [name.split('.').at(-1), inventory(name, text)]))
 check(variants.size === symbols.length && variants.has('ClientCommand'), 'Incomplete client inventory')
@@ -25,6 +25,8 @@ check(domains.length && isDeepStrictEqual(domains, declared),
   `Client event domains (${declared}) differ from Wasm exports (${domains})`)
 const commands = variants.get('ClientCommand')
 const expected = new Set(commands)
+const rows = variants.get('RowKind')
+for (const kind of rows) expected.add(`row:${kind}`)
 const journeys = new Map()
 for (const kind of ['Action', 'Capability']) {
   for (const name of enums.filter(n => n.endsWith(kind))) {
@@ -53,6 +55,12 @@ async function replay(exports, call) {
     const domain = names.get(render)
     const output = call(render, input)
     digest.update(JSON.stringify([domain, input, output]))
+    if (domain === 'view') {
+      for (const row of [...output.inbox, ...output.rows]) {
+        check(rows.has(row.kind), `Unknown projected row: ${row.kind}`)
+        seen.add(`row:${row.kind}`)
+      }
+    }
     if (domains.includes(domain)) {
       const tags = [input.event]
       if (typeof input.action === 'string') tags.push(`action:${input.action}`)
@@ -154,4 +162,4 @@ try {
   native.close()
 }
 const capabilities = [...expected].filter(key => key.includes(':capability:')).length
-console.log(`Relay client: ${commands.size} commands, ${expected.size - commands.size - capabilities} events/actions and ${capabilities} capabilities replayed on Wasm and native`)
+console.log(`Relay client: ${rows.size} component kinds, ${commands.size} commands, ${expected.size - rows.size - commands.size - capabilities} events/actions and ${capabilities} capabilities replayed on Wasm and native`)

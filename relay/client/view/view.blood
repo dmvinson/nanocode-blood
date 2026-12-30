@@ -10,15 +10,6 @@ priv struct Request {
 @derive(std.Json)
 priv struct Block { text: str, language: Option<str> }
 @derive(std.Json)
-priv struct Row {
-    kind: str, title: str, detail: str = "", target: str = "", key: str = "",
-    @std.Json(omit_empty: true) editorKey: str = "",
-    @std.Json(omit_empty: true) blocks: Vec<Block> = Vec.new<Block>(),
-    @std.Json(omit_empty: true) summary: str = "",
-    @std.Json(omit_empty: true) activity: Option<u64> = Option.None,
-    field: str = "", selected: bool = false, action: Action = Action {}, recipients: Vec<str> = Vec.new<str>(),
-}
-@derive(std.Json)
 priv struct Screen {
     title: str, inbox: Vec<Row>, rows: Vec<Row>, bots: Vec<Bot>, pending: u64,
     idle: bool = true,
@@ -61,14 +52,14 @@ priv fn render(req: Request) -> Screen {
         approvals(mut v, s)
     } else if page == "new" {
         v.title = if s.bots.is_empty() { "Create your first bot" } else { "New conversation" }
-        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateBot) } })
+        v.rows.push(component(.Input { title: "Bot name", field: .Name, action: Action { op: .Some(relay.protocol.ClientCommand.CreateBot) } }))
         if !s.bots.is_empty() {
-            v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateGroup) } })
+            v.rows.push(component(.Group { title: "Group name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateGroup) } }))
         }
     } else if page == "memory" {
         memories(mut v, s)
     } else if s.bots.is_empty() {
-        v.rows.push(Row { kind: "link", title: "Create your first bot", detail: "Choose a name and model to start chatting.", target: "new" })
+        v.rows.push(component(.Link { title: "Create your first bot", detail: "Choose a name and model to start chatting.", target: .New }))
     } else {
         chat(mut v, s, tid, req.chatGPTConnected)
     }
@@ -76,7 +67,7 @@ priv fn render(req: Request) -> Screen {
     // and keep a chat's draft stable across recipient and profile changes.
     for i in 0..v.rows.len() {
         if v.rows[i].field == "" { continue }
-        let editor = if v.rows[i].kind == "compose" { "compose:${tid}" } else { std.json.encode(v.rows[i].action) }
+        let editor = if v.rows[i].kind == .Compose { "compose:${tid}" } else { std.json.encode(v.rows[i].action) }
         v.rows[i].editorKey = move editor
     }
     v
