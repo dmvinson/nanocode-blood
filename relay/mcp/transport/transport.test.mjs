@@ -27,7 +27,6 @@ function worker(t, outboundService) {
     modules: [
       { type: 'ESModule', path: 'runtime/dist/transport.js', contents: bundle.outputFiles[0].text },
       { type: 'CompiledWasm', path: 'runtime/dist/kernel.wasm' },
-      { type: 'CompiledWasm', path: 'plugins/dist/plugins.wasm' },
     ], compatibilityDate: '2026-12-01', outboundService,
   }))
   t.after(() => mf.dispose())

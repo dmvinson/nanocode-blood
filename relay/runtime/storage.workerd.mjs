@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { workerModules } from '../provider/worker-modules.mjs'
+import phase14 from './phase14.json' with { type: 'json' }
 
 // The generated Workspace executes the same submit as storage.sim.mjs. Abort
 // the SQLite actor inside its write batch or after sync, before alarm delivery.
@@ -14,6 +15,13 @@ const modules = await workerModules({
         if (phase === 'inspect') return Response.json({
           rows: Object.fromEntries(storage.kv.list({ prefix: '' })), alarm: await storage.getAlarm(),
         })
+        if (phase === 'phase14') {
+          const rows = await request.json()
+          rows['message:0'].attachment = undefined
+          for (const [key, value] of Object.entries(rows)) storage.kv.put(key, value)
+          await storage.sync()
+          this.ctx.abort('fixture committed')
+        }
         if (!phase) return super.fetch(request)
         const ctx = {
           abort: reason => this.ctx.abort(reason),
@@ -49,10 +57,25 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   durableObjects: { PROBE: { className: 'Probe', useSQLite: true } },
 }))
 try {
-  for (const phase of ['before', 'after', 'message:0', 'run:0', 'state']) {
+  for (const phase of ['phase14', 'before', 'after', 'message:0', 'run:0', 'state']) {
     const request = (mode = '', body) => mf.dispatchFetch(`https://relay.test/api/${body ? 'command' : 'state'}`, {
       method: body ? 'POST' : 'GET', headers: { case: phase, phase: mode }, body: JSON.stringify(body),
     })
+    if (phase === 'phase14') {
+      const { rows } = phase14.current
+      assert.match(await (await request(phase, rows)).text(), /fixture committed/)
+      const restored = await (await request()).json()
+      assert.equal(restored.revision, rows.state.revision)
+      assert.deepEqual(restored.threads, rows.state.threads)
+      assert.deepEqual(restored.messages, [rows['message:0']])
+      assert.deepEqual(restored.runs, [rows['run:0']])
+      const replay = await request('after', { type: 'message.send', clientId: 'phone', threadId: 'scout', botId: 'scout', text: 'Trip' })
+      assert.match(await replay.text(), /after commit/)
+      assert.deepEqual((await (await request('inspect')).json()).rows, rows)
+      assert.deepEqual(await (await request()).json(), restored)
+      console.log('workerd: reopened Phase 14 rows and replayed queued send')
+      continue
+    }
     const initial = await (await request()).json()
     const before = await (await request('inspect')).json()
     const command = { type: 'message.send', clientId: 'storage', threadId: 'scout', botId: 'scout', text: 'storage' }

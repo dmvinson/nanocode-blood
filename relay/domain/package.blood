@@ -1,0 +1,6 @@
+Package {
+    name: "relay.domain"
+    deps: [Dep { name: "relay.protocol", caps: [] }]
+    caps: []
+    test_caps: []
+}

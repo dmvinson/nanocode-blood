@@ -27,7 +27,7 @@ if [ "$mode" != sim ]; then
 fi
 if [ "$mode" = preview ]; then
     set -- "$@" -D RELAY_PREVIEW apple/Preview.swift
-    sources() { find view -name '*.blood' -exec cksum {} +; cksum workspace.blood; }
+    sources() { find view ../protocol -name '*.blood' -exec cksum {} +; cksum ../workspace.blood; }
     previous=$(sources)
 fi
 blood build relay.view --target "$blood_target" --emit staticlib --emit-header "$dir/view.h" -o "$dir/view.a"

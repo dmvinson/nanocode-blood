@@ -6,39 +6,6 @@ priv struct Request {
     chatGPTConnected: bool = false,
 }
 
-// The wire names are also the action inventory for deterministic replay.
-@derive(Copy, Eq, std.Json)
-priv enum RowCommand {
-    @std.Json(rename: "message.send") Send,
-    @std.Json(rename: "run.cancel") Cancel,
-    @std.Json(rename: "run.retry") Retry,
-    @std.Json(rename: "run.reassign") Reassign,
-    @std.Json(rename: "bot.create") CreateBot,
-    @std.Json(rename: "bot.update") UpdateBot,
-    @std.Json(rename: "group.create") CreateGroup,
-    @std.Json(rename: "memory.add") Remember,
-    @std.Json(rename: "memory.share") Share,
-    @std.Json(rename: "memory.revoke") Revoke,
-    @std.Json(rename: "connect") Connect,
-    @std.Json(rename: "disconnect") Disconnect,
-    @std.Json(rename: "refresh") Refresh,
-    @std.Json(rename: "grant") Grant,
-    @std.Json(rename: "call") Call,
-    @std.Json(rename: "decide") Decide,
-    @std.Json(rename: "executor.read") Read,
-    @std.Json(rename: "trip.select") SelectTrip,
-    @std.Json(rename: "pack.create") Pack,
-    @std.Json(rename: "pack.add") AddItem,
-    @std.Json(rename: "pack.remove") RemoveItem,
-    @std.Json(rename: "pack.toggle") Toggle,
-    @std.Json(rename: "expense.add") AddExpense,
-    @std.Json(rename: "expense.remove") RemoveExpense,
-    @std.Json(rename: "note.edit") Edit,
-    @std.Json(rename: "send.propose") Propose,
-    @std.Json(rename: "approval.decide") Approve,
-    @std.Json(rename: "send.simulate") Simulate,
-}
-
 // No language means prose; an empty language means an unlabelled code block.
 @derive(std.Json)
 priv struct Block { text: str, language: Option<str> }
@@ -97,8 +64,8 @@ priv fn render(req: Request) -> Screen {
         approvals(mut v, s)
     } else if page == "new" {
         v.title = "New conversation"
-        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(RowCommand.CreateBot) } })
-        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(RowCommand.CreateGroup) } })
+        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateBot) } })
+        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateGroup) } })
     } else if page == "memory" {
         memories(mut v, s)
     } else {
@@ -114,17 +81,31 @@ priv fn render(req: Request) -> Screen {
     v
 }
 
+// Native replay uses the same codecs and reducers without an FFI buffer.
+// Empty output denotes bad input; a successful projection is always JSON.
+priv fn project_json<I: std.Json, O: std.Json>(raw: str, draw: (I) -> O) -> Option<str> {
+    try { .Some(std.json.encode(draw(std.json.decode<I>(raw)?))) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn view_json(input: str) -> str { project_json(input, render) ?? "" }
+pub fn forms_json(input: str) -> str { project_json(input, forms_step) ?? "" }
+pub fn sync_json(input: str) -> str { project_json(input, decide) ?? "" }
+pub fn drafts_json(input: str) -> str { project_json(input, drafts) ?? "" }
+
 // All client projections share the same size-query ABI on native and Wasm.
 fn project<I: std.Json, O: std.Json>(input: [u8], mut out: [u8], draw: (I) -> O) -> i32 {
-    let raw = std.text.from_utf8_slice(input) ?? ""
-    let json = try { std.json.encode(draw(std.json.decode<I>(raw)?)) } catch {
-        std.json.Bad { .. } => { return -1 },
-    }
+    emit_json(project_json(std.text.from_utf8_slice(input) ?? "", draw) ?? "", mut out)
+}
+
+priv fn emit_json(json: str, mut out: [u8]) -> i32 {
+    if json.is_empty() { return -1 }
     if json.len() <= out.len() { out.copy_from(json) }
     json.len().to_i32()
 }
 
 @export("relay_view")
 pub fn relay_view(input: [u8], mut out: [u8]) -> i32 {
-    project(input, mut out, render)
+    emit_json(view_json(std.text.from_utf8_slice(input) ?? ""), mut out)
 }

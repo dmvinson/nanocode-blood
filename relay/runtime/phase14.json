@@ -1,0 +1,717 @@
+{
+  "steps": [
+    {
+      "name": "create",
+      "status": 200,
+      "revision": 2,
+      "runs": [],
+      "messages": [],
+      "state": "6879efa273a3417e19e20ded019b806a33b5266400e86194ebd2b85d587f42ff",
+      "attempts": [],
+      "result": "snapshot",
+      "frames": [
+        1,
+        2
+      ],
+      "alarms": [
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "restore",
+      "status": null,
+      "revision": 2,
+      "runs": [],
+      "messages": [],
+      "state": "6879efa273a3417e19e20ded019b806a33b5266400e86194ebd2b85d587f42ff",
+      "attempts": [],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "invalid recipient",
+      "status": 400,
+      "revision": 2,
+      "runs": [],
+      "messages": [],
+      "state": "6879efa273a3417e19e20ded019b806a33b5266400e86194ebd2b85d587f42ff",
+      "attempts": [],
+      "result": {
+        "error": "Invalid message or recipient"
+      },
+      "frames": [],
+      "alarms": [
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "send, drop response",
+      "status": null,
+      "revision": 3,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "bbc34fb41d2b00943144e5d19fbf894a73ecfdad241334620fb0443e09b8a037",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000006"
+      ],
+      "result": null,
+      "frames": [
+        3
+      ],
+      "alarms": [
+        1800000000000
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "restart",
+      "status": null,
+      "revision": 3,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "bbc34fb41d2b00943144e5d19fbf894a73ecfdad241334620fb0443e09b8a037",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000006"
+      ],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        1800000000000
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "redeliver",
+      "status": 200,
+      "revision": 3,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "bbc34fb41d2b00943144e5d19fbf894a73ecfdad241334620fb0443e09b8a037",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000006"
+      ],
+      "result": "snapshot",
+      "frames": [],
+      "alarms": [
+        1800000000000
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "conflict",
+      "status": 409,
+      "revision": 3,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "bbc34fb41d2b00943144e5d19fbf894a73ecfdad241334620fb0443e09b8a037",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000006"
+      ],
+      "result": {
+        "error": "clientId already used"
+      },
+      "frames": [],
+      "alarms": [
+        1800000000000
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "cancel",
+      "status": 200,
+      "revision": 4,
+      "runs": [
+        "cancelled"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "9badb6c1438b80a399d17861f4c3e6acb5dffc25543a237501bd912c7e28fbbc",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000006"
+      ],
+      "result": "snapshot",
+      "frames": [
+        4
+      ],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "retry",
+      "status": 200,
+      "revision": 5,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "10f4193d0dd3dc94131ef6473c6a5f8c6880bd1618760779f8086771a81bb6ec",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": "snapshot",
+      "frames": [
+        5
+      ],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "duplicate retry",
+      "status": 200,
+      "revision": 5,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "10f4193d0dd3dc94131ef6473c6a5f8c6880bd1618760779f8086771a81bb6ec",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": "snapshot",
+      "frames": [],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "register push",
+      "status": 204,
+      "revision": 5,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "10f4193d0dd3dc94131ef6473c6a5f8c6880bd1618760779f8086771a81bb6ec",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [],
+      "pushes": 0
+    },
+    {
+      "name": "connect",
+      "status": 200,
+      "revision": 6,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "d706caf4c26925bf90fa426f8c8c76763e2dd8986764fbd319cf1456beef488c",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "frames": [
+        6
+      ],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "ask",
+      "status": 200,
+      "revision": 7,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "615ff0fbceb4859475d9363bf91d2d0e49a9a9d07468386c480cd58bb7e1bc2b",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "frames": [
+        7
+      ],
+      "alarms": [
+        1800000000000,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "dispatch",
+      "status": null,
+      "revision": 7,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "615ff0fbceb4859475d9363bf91d2d0e49a9a9d07468386c480cd58bb7e1bc2b",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": true,
+      "frames": [],
+      "alarms": [
+        1800000005015,
+        null,
+        1800000000015
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "claim",
+      "status": null,
+      "revision": 8,
+      "runs": [
+        "running"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "65cf2dc27c077f8302512029b9a44845d854027adeb3323ba4e048acc86b062a",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": null,
+      "frames": [
+        8
+      ],
+      "alarms": [
+        1800000005015,
+        null,
+        1800000015015
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "obsolete completion",
+      "status": null,
+      "revision": 8,
+      "runs": [
+        "running"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "65cf2dc27c077f8302512029b9a44845d854027adeb3323ba4e048acc86b062a",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        1800000005015,
+        null,
+        1800000015015
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "request approval",
+      "status": null,
+      "revision": 11,
+      "runs": [
+        "waiting"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "6a28bcf1f413c4a470ebc32c2e410723ed2b261aecc0a614a9a128de3a55fb3d",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": true,
+      "frames": [
+        9,
+        10,
+        11
+      ],
+      "alarms": [
+        1800000000020,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "restore approval",
+      "status": null,
+      "revision": 11,
+      "runs": [
+        "waiting"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "6a28bcf1f413c4a470ebc32c2e410723ed2b261aecc0a614a9a128de3a55fb3d",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        1800000000020,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "approve",
+      "status": 200,
+      "revision": 13,
+      "runs": [
+        "waiting"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "7efc35c2d02db677a9db1d9581838ee116af2d3a3f7805136c3e2db2a14ac7d1",
+      "attempts": [
+        "00000000-0000-4000-8000-000000000007"
+      ],
+      "result": "eee79f0b47a1d5fc6a49a58651e3bde05fce0a77a4e3ea928c3cc03b176f1b10",
+      "frames": [
+        12,
+        13
+      ],
+      "alarms": [
+        1800000000035,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model",
+        "initialize",
+        "notifications/initialized",
+        "tools/call"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "resume",
+      "status": null,
+      "revision": 14,
+      "runs": [
+        "queued"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005"
+      ],
+      "state": "0461187689a42330361f05c00652e387ab08e9e6c2729563402c51960b34ed3c",
+      "attempts": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "result": true,
+      "frames": [
+        14
+      ],
+      "alarms": [
+        1800000005035,
+        null,
+        null,
+        1800000000035
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model",
+        "initialize",
+        "notifications/initialized",
+        "tools/call"
+      ],
+      "pushes": 0
+    },
+    {
+      "name": "publish",
+      "status": null,
+      "revision": 17,
+      "runs": [
+        "completed"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005",
+        "00000000-0000-4000-8000-00000000000d"
+      ],
+      "state": "ba489cb2cfee8fcf07712cec9de0c522ba952675175f7368802570ac3292e99c",
+      "attempts": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "result": true,
+      "frames": [
+        15,
+        16,
+        17
+      ],
+      "alarms": [
+        1800000005035,
+        null,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model",
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "model"
+      ],
+      "pushes": 1
+    },
+    {
+      "name": "reopen",
+      "status": null,
+      "revision": 17,
+      "runs": [
+        "completed"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005",
+        "00000000-0000-4000-8000-00000000000d"
+      ],
+      "state": "ba489cb2cfee8fcf07712cec9de0c522ba952675175f7368802570ac3292e99c",
+      "attempts": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "result": null,
+      "frames": [],
+      "alarms": [
+        1800000005035,
+        null,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model",
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "model"
+      ],
+      "pushes": 1
+    },
+    {
+      "name": "drain alarm",
+      "status": null,
+      "revision": 17,
+      "runs": [
+        "completed"
+      ],
+      "messages": [
+        "00000000-0000-4000-8000-000000000005",
+        "00000000-0000-4000-8000-00000000000d"
+      ],
+      "state": "ba489cb2cfee8fcf07712cec9de0c522ba952675175f7368802570ac3292e99c",
+      "attempts": [
+        "00000000-0000-4000-8000-00000000000c"
+      ],
+      "result": true,
+      "frames": [],
+      "alarms": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "calls": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "model",
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "model"
+      ],
+      "pushes": 1
+    }
+  ],
+  "current": {
+    "rows": {
+      "ws:actor:1": "AgICAgABAAEEcnVucwABDHdvcmtzcGFjZS52MRB3b3Jrc3BhY2UuY29tbWl0XHsidXBkYXRlcyI6W3siaW5kZXgiOjAsImFjdGlvbiI6IlN1Ym1pdCIsImF0dGVtcHQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDYifV19AA==",
+      "state": {
+        "revision": 3,
+        "bots": [
+          {
+            "id": "scout",
+            "name": "Scout"
+          },
+          {
+            "id": "writer",
+            "name": "Writer"
+          },
+          {
+            "id": "bot-2",
+            "name": "Guide"
+          }
+        ],
+        "threads": [
+          {
+            "id": "scout",
+            "name": "Scout",
+            "botIds": [
+              "scout"
+            ]
+          },
+          {
+            "id": "writer",
+            "name": "Writer",
+            "botIds": [
+              "writer"
+            ]
+          },
+          {
+            "id": "bot-2",
+            "name": "Guide",
+            "botIds": [
+              "bot-2"
+            ]
+          }
+        ],
+        "pack": [],
+        "approvals": [],
+        "camps": [],
+        "expenses": [],
+        "memories": [],
+        "campId": "",
+        "note": "",
+        "messageCount": 1,
+        "runCount": 1
+      },
+      "launcher": "{\"version\":1,\"tiles\":[{\"target\":\"connections\",\"title\":\"Connections\"},{\"target\":\"memory\",\"title\":\"Saved facts\"},{\"target\":\"approvals\",\"title\":\"Approvals\"}]}",
+      "client:phone": {
+        "runId": "00000000-0000-4000-8000-000000000004",
+        "botId": "scout"
+      },
+      "00000000-0000-4000-8000-000000000004": {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "messageId": "00000000-0000-4000-8000-000000000005",
+        "attempt": "00000000-0000-4000-8000-000000000006"
+      },
+      "message:0": {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "threadId": "scout",
+        "author": "user",
+        "text": "Trip",
+        "createdAt": 1800000000000,
+        "clientId": "phone"
+      },
+      "run:0": {
+        "status": "queued",
+        "text": "",
+        "botId": "scout",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "messageId": "00000000-0000-4000-8000-000000000005",
+        "threadId": "scout"
+      }
+    },
+    "alarm": 1800000000000
+  },
+  "restored": [
+    "bbc34fb41d2b00943144e5d19fbf894a73ecfdad241334620fb0443e09b8a037",
+    "76cbef2365574daa9abf2470cafbdc8ad31c3cf80c2eb155b3708a35f64c049b"
+  ]
+}

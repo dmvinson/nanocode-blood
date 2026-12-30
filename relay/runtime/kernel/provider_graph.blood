@@ -39,24 +39,28 @@ impl tardigrade.Effect<ProviderPhase, ProviderPhase> for ProviderDriver {
 
 // Only the generation receipt must survive a restart: assignment is the
 // initial command, and the existing done marker is the terminal tombstone.
-priv fn run_alarm() -> i32 needs { Values, Clock, Network, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    if yes(kv("done")) { return Schedule.wait_alarm_delete() }
-    let a = kv("assignment")
-    let armed = Schedule.wait_alarm_set(Values.number(now() + 15000.0))
-    if armed < 0 { return armed }
+priv fn restore_run(generated: Option<str>) -> (tardigrade.Graph, tardigrade.State<ProviderPhase, ProviderReceipt>) {
     let graph = tardigrade.Graph.new()
     let state = graph.reduce("run", ProviderPhase.Generate, ProviderDriver {})
     let _ = graph.effect("run", state, ProviderDriver {})
-    let output = kv("output")
-    let recovered = output != 0
-    if recovered {
-        if !is_string(get(output, "text")) { return host_error("Invalid run checkpoint") }
-        let stored = text(kv("provider.receipt"))
+    if generated is .Some(stored) {
         let receipt = decode_checkpoint<tardigrade.EventRecord>(stored)
         if receipt is .Some(record) { graph.replay([record.clone()]) }
         // An output saved by an older worker already completed generation.
         if graph.log_seq() == 0 { let _ = graph.send(state, ProviderReceipt.Generated) }
     }
+    (move graph, state)
+}
+
+priv fn run_alarm() -> i32 needs { Values, Clock, Network, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+    if yes(kv("done")) { return Schedule.wait_alarm_delete() }
+    let a = kv("assignment")
+    let armed = Schedule.wait_alarm_set(Values.number(now() + 15000.0))
+    if armed < 0 { return armed }
+    let output = kv("output")
+    let recovered = output != 0
+    if recovered && !is_string(get(output, "text")) { return host_error("Invalid run checkpoint") }
+    let (graph, state) = restore_run(if recovered { .Some(text(kv("provider.receipt"))) } else { .None })
     while !yes(kv("done")) {
         let pending = graph.pending_effects()
         if pending.len() != 1 { return host_error("Invalid run checkpoint") }

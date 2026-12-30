@@ -1,12 +1,12 @@
 namespace relay.kernel
 
-priv fn ws_resume(request: i32) -> ResumeDecision needs { Values, ActorState } {
-    let status = read_status<ApprovalStatus>(request)
+priv fn ws_resume(request: i32) -> relay.domain.ResumeDecision needs { Values, ActorState } {
+    let status = read_status<relay.domain.ApprovalStatus>(request)
     let id = field(request, "id")
-    resume(status, yes(get(ActorState.sync_local(), "deciding:$id")))
+    relay.domain.resume(status, yes(get(ActorState.sync_local(), "deciding:$id")))
 }
 
-priv fn workspace_alarm() -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
+priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
     let state = workspace_state()
     let runs = get(state, "runs")
     let requests: i32 = 0
@@ -15,7 +15,7 @@ priv fn workspace_alarm() -> i32 needs { Values, Plugins, Clock, Entropy, Socket
     for i in 0..Values.length(runs).to_u64() {
         let task = Values.at(runs, i.to_i32())
         let id = field(task, "id")
-        if read_status<RunStatus>(task) == .Some(.Waiting) {
+        if read_status<relay.domain.RunStatus>(task) == .Some(.Waiting) {
             if requests == 0 { requests = get(mcp_snapshot(), "requests") }
             let request = ws_find(requests, field(task, "requestId"))
             if request == 0 { continue }

@@ -1,0 +1,207 @@
+namespace tardigrade.libraries
+
+/// ExecutionMode controls whether a library method gates InferEffect or runs as a background task.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum ExecutionMode {
+    Foreground,
+    Background,
+}
+
+/// DEFAULT_EXECUTION_MODE is the default execution mode for library methods.
+pub const DEFAULT_EXECUTION_MODE: ExecutionMode = ExecutionMode.Foreground
+
+/// MethodHints carries MCP-compatible behavior hints for a library method.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub struct MethodHints {
+    pub read_only: bool = false,
+    pub destructive: bool = true,
+    pub idempotent: bool = false,
+    pub open_world: bool = true,
+}
+
+/// DEFAULT_METHOD_PARAMETERS_JSON is the default JSON Schema for a method with no explicit parameters.
+pub const DEFAULT_METHOD_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
+
+/// MethodSpec describes one typed method exposed by a Contract.
+@derive(Eq, Show)
+pub struct MethodSpec {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = DEFAULT_METHOD_PARAMETERS_JSON,
+    pub hints: MethodHints = MethodHints {},
+    pub execution: ExecutionMode = DEFAULT_EXECUTION_MODE,
+    pub timeout_ms: Option<u64> = Option.None,
+}
+
+/// Contract bundles a named capability namespace and its method contracts.
+@derive(Eq, Show)
+pub struct Contract {
+    pub name: str,
+    pub description: str = "",
+    pub methods: Vec<MethodSpec>,
+}
+
+/// Error reports dispatch or execution failures from Host.
+@derive(Eq, Show)
+pub enum Error {
+    UnknownLibrary { name: str },
+    UnknownMethod { library: str, method: str },
+    Failed { library: str, method: str, message: str },
+}
+
+/// Host is the shareable service implemented by the runtime to execute library methods.
+pub shareable service Host {
+    fn invoke(library: str, method: str, arg: str) -> str fails { Error }
+}
+
+/// QualifiedMethod pairs a library name with one of its MethodSpecs.
+@derive(Eq, Show)
+pub struct QualifiedMethod {
+    pub library: str,
+    pub spec: MethodSpec,
+}
+
+/// Catalog holds validated Contracts and resolves "<library>.<method>" calls.
+/// Duplicate library names or duplicate method names within a library trap at construction.
+pub struct Catalog {
+    libraries: Vec<Contract>,
+}
+
+priv fn has_duplicate_library(libs: [Contract]) -> bool {
+    for i in 0..libs.len() {
+        if libs[i].name == "" {
+            return true
+        }
+        for j in (i + 1)..libs.len() {
+            if libs[i].name == libs[j].name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_duplicate_method(methods: [MethodSpec]) -> bool {
+    for i in 0..methods.len() {
+        if methods[i].name == "" {
+            return true
+        }
+        for j in (i + 1)..methods.len() {
+            if methods[i].name == methods[j].name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Catalog.new validates and constructs a Catalog from `contracts`.
+/// Empty or duplicate library/method names trap at construction.
+pub fn Catalog.new(contracts: Vec<Contract>) -> Catalog {
+    assert !has_duplicate_library(contracts.view_of())
+    for i in 0..contracts.len() {
+        assert !has_duplicate_method(contracts[i].methods.view_of())
+    }
+    Catalog { libraries: contracts.clone() }
+}
+
+/// Catalog.len returns the number of registered libraries.
+pub fn Catalog.len(catalog: Catalog) -> u64 {
+    catalog.libraries.len()
+}
+
+/// Catalog.methods flattens all library methods into QualifiedMethod entries.
+pub fn Catalog.methods(catalog: Catalog) -> Vec<QualifiedMethod> {
+    let out: Vec<QualifiedMethod> = Vec.new<QualifiedMethod>()
+    for i in 0..catalog.libraries.len() {
+        let lib = catalog.libraries[i]
+        for j in 0..lib.methods.len() {
+            let m = lib.methods[j]
+            let desc: str = if m.description != "" {
+                m.description.clone()
+            } else if lib.description != "" {
+                lib.description.clone()
+            } else {
+                ""
+            }
+            out.push(QualifiedMethod {
+                library: lib.name.clone(),
+                spec: MethodSpec {
+                    name: m.name.clone(),
+                    description: move desc,
+                    parameters_json: m.parameters_json.clone(),
+                    hints: m.hints,
+                    execution: m.execution,
+                    timeout_ms: m.timeout_ms,
+                },
+            })
+        }
+    }
+    out
+}
+
+/// split_qualified splits "<library>.<method>" on the first '.' byte.
+pub fn split_qualified(name: str) -> Option<(str, str)> {
+    let dot: Option<u64> = try {
+        Option.Some(name.find(".")?)
+    } catch {
+        _ => Option.None,
+    }
+    match dot {
+        .Some(idx) => {
+            if idx == 0 || idx + 1 >= name.len() {
+                Option.None
+            } else {
+                Option.Some((name[0..idx].clone(), name[(idx + 1)..name.len()].clone()))
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Catalog.lookup resolves a qualified "<library>.<method>" name to its MethodSpec.
+pub fn Catalog.lookup(catalog: Catalog, qualified_name: str) -> Option<QualifiedMethod> {
+    let parts = split_qualified(qualified_name)
+    let .Some((lib_name, method_name)) = parts else { return Option.None }
+    for i in 0..catalog.libraries.len() {
+        if catalog.libraries[i].name == lib_name {
+            for j in 0..catalog.libraries[i].methods.len() {
+                if catalog.libraries[i].methods[j].name == method_name {
+                    return Option.Some(QualifiedMethod {
+                        library: lib_name.clone(),
+                        spec: catalog.libraries[i].methods[j].clone(),
+                    })
+                }
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Catalog.is_background reports whether `qualified_name` declares ExecutionMode.Background.
+pub fn Catalog.is_background(catalog: Catalog, qualified_name: str) -> bool {
+    match catalog.lookup(qualified_name) {
+        .Some(q) => q.spec.execution is .Background,
+        .None => false,
+    }
+}
+
+/// Catalog.invoke executes a qualified "<library>.<method>" call against Host.
+pub fn Catalog.invoke(
+    catalog: Catalog,
+    qualified_name: str,
+    arg: str,
+) -> str needs { Host } {
+    let found = catalog.lookup(qualified_name)
+    let .Some(q) = found else {
+        return "error: unknown method $qualified_name"
+    }
+    try {
+        Host.invoke(q.library, q.spec.name, arg)?
+    } catch {
+        Error.UnknownLibrary { name } => "error: unknown library $name",
+        Error.UnknownMethod { library, method } => "error: unknown method ${library}.${method}",
+        Error.Failed { library, method, message } => "error: ${library}.${method} failed: $message",
+    }
+}

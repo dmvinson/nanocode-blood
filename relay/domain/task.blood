@@ -1,7 +1,7 @@
-namespace relay.kernel
+namespace relay.domain
 
 @derive(Copy, Eq, std.Json)
-priv enum RunStatus {
+pub enum RunStatus {
     @std.Json(rename: "queued") Queued,
     @std.Json(rename: "running") Running,
     @std.Json(rename: "completed") Completed,
@@ -12,11 +12,11 @@ priv enum RunStatus {
 
 // These names are also the action tags in the workspace.v1 replay tail.
 @derive(Copy, Eq, std.Json)
-priv enum WsAction { Submit, Start, Cancel, Reassign, Progress, Complete, Fail, Wait, Resume, Retry, Revoked }
+pub enum WsAction { Submit, Start, Cancel, Reassign, Progress, Complete, Fail, Wait, Resume, Retry, Revoked }
 
 // None as a source means no run yet. None as a result rejects the event,
 // distinct from an accepted self-loop such as recovering a running attempt.
-priv fn transition(status: Option<RunStatus>, event: WsAction, current: bool) -> Option<RunStatus> {
+pub fn transition(status: Option<RunStatus>, event: WsAction, current: bool) -> Option<RunStatus> {
     if !current { return .None }
     let running = status == .Some(.Running)
     let active = running || status == .Some(.Queued)
@@ -36,9 +36,9 @@ priv fn transition(status: Option<RunStatus>, event: WsAction, current: bool) ->
     }
 }
 
-priv enum Publication { Stale, Rearm, Commit(WsAction, RunStatus) }
+pub enum Publication { Stale, Rearm, Commit(WsAction, RunStatus) }
 
-priv fn publish(status: Option<RunStatus>, current: bool, approval: bool, same_request: bool, failed: bool) -> Publication {
+pub fn publish(status: Option<RunStatus>, current: bool, approval: bool, same_request: bool, failed: bool) -> Publication {
     // Redelivery of a committed wait may repair a lost alarm, never republish.
     if approval && same_request && status == .Some(.Waiting) { return .Rearm }
     let action: WsAction = if approval { .Wait } else if failed { .Fail } else { .Complete }
@@ -49,7 +49,7 @@ priv fn publish(status: Option<RunStatus>, current: bool, approval: bool, same_r
 }
 
 @derive(Copy, Eq, std.Json)
-priv enum ApprovalStatus {
+pub enum ApprovalStatus {
     @std.Json(rename: "pending") Pending,
     @std.Json(rename: "rejected") Rejected,
     @std.Json(rename: "invalidated") Invalidated,
@@ -60,10 +60,10 @@ priv enum ApprovalStatus {
 }
 
 @derive(Copy)
-priv enum ApprovalEvent { Ask, Dispatch, Reject, RevokePreparation, Revoke, ReadFailed, Received }
+pub enum ApprovalEvent { Ask, Dispatch, Reject, RevokePreparation, Revoke, ReadFailed, Received }
 
 // Only live preparation is revocable after the uncertain marker is durable.
-priv fn approval(status: ApprovalStatus, event: ApprovalEvent) -> Option<ApprovalStatus> {
+pub fn approval(status: ApprovalStatus, event: ApprovalEvent) -> Option<ApprovalStatus> {
     match status {
         .Pending => match event {
             .Ask => .Some(.Pending),
@@ -83,9 +83,9 @@ priv fn approval(status: ApprovalStatus, event: ApprovalEvent) -> Option<Approva
 }
 
 @derive(Copy, Eq)
-priv enum ResumeDecision { Rearm, Wait, Resume }
+pub enum ResumeDecision { Rearm, Wait, Resume }
 
-priv fn resume(status: Option<ApprovalStatus>, deciding: bool) -> ResumeDecision {
+pub fn resume(status: Option<ApprovalStatus>, deciding: bool) -> ResumeDecision {
     if deciding { return .Rearm }
     match status {
         .None | .Some(.Pending) | .Some(.Running) => .Wait,
@@ -96,16 +96,16 @@ priv fn resume(status: Option<ApprovalStatus>, deciding: bool) -> ResumeDecision
 priv const MAX_CALLS: i32 = 6
 
 // A pinned account survives bot edits. Legacy continuations are ChatGPT only.
-priv enum ContinuationDecision { Resume, Invalid, InvalidProvider }
-priv fn continuation(pinned: bool, qualified: bool, pending: bool, result: bool, calls: i32) -> ContinuationDecision {
+pub enum ContinuationDecision { Resume, Invalid, InvalidProvider }
+pub fn continuation(pinned: bool, qualified: bool, pending: bool, result: bool, calls: i32) -> ContinuationDecision {
     if !pinned && qualified { return .InvalidProvider }
     if !pending || !result || calls < 0 || calls > MAX_CALLS { return .Invalid }
     .Resume
 }
 
 // A million-turn archive can require nine four-way zooms plus search and paging.
-priv enum ToolDecision { Allow, Limit, Duplicate }
-priv fn tool_call(history: bool, count: i32, duplicate: bool) -> ToolDecision {
+pub enum ToolDecision { Allow, Limit, Duplicate }
+pub fn tool_call(history: bool, count: i32, duplicate: bool) -> ToolDecision {
     let limit: i32 = if history { 12 } else { MAX_CALLS }
     if count < 0 || count >= limit { return .Limit }
     if duplicate { return .Duplicate }

@@ -1,0 +1,23 @@
+namespace relay.protocol
+
+pub struct ModelRoute {
+    pub provider: str,
+    pub model: str,
+}
+
+// Accepts exactly ^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$, the
+// pattern provider_account dispatches on. No prefix means ChatGPT.
+pub fn dispatch_model(raw: str) -> Option<ModelRoute> {
+    let provider = if raw.starts_with("zen:") { "zen" }
+        else if raw.starts_with("anthropic:") { "anthropic" }
+        else { "chatgpt" }
+    let start = if provider == "chatgpt" { 0 } else { provider.len() + 1 }
+    if start == raw.len() { return .None }
+    for i in start..raw.len() {
+        let byte = raw.byte(i)
+        let alphanumeric = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+        if !alphanumeric && (i == start || (byte != '.' && byte != '_' && byte != '-')) { return .None }
+    }
+    .Some(ModelRoute { provider: provider.clone(), model: raw[start..raw.len()].clone() })
+}

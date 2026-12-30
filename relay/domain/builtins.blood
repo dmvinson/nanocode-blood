@@ -1,4 +1,4 @@
-namespace relay.plugins
+namespace relay.domain
 
 @derive(std.Json)
 priv struct Bot {
@@ -21,13 +21,13 @@ priv struct Approval { id: str, text: str, status: str }
 
 // The workspace keeps revisions, transcripts and runs outside the app reducer.
 @derive(std.Json)
-priv struct Records {
+pub struct Records {
     bots: Vec<Bot>, threads: Vec<Thread>, pack: Vec<Item>, camps: Vec<Camp>,
     campId: str, expenses: Vec<Expense>, note: str, memories: Vec<Memory>, approvals: Vec<Approval>,
 }
 
 @derive(std.Json)
-priv struct Command {
+pub struct Command {
     kind: str, name: str, botIds: Vec<str>, itemId: str, done: Option<bool>,
     campId: str, text: str, botId: str, memoryId: str, approvalId: str, approve: Option<bool>,
     label: str, cost: f64, expenseId: str, uid: str,
@@ -47,10 +47,9 @@ priv fn single_line(text: str) -> bool {
     !text.contains("\n") && !text.contains("\r")
 }
 
-@derive(std.Json)
-priv struct Recalled { text: str, @std.Json(omit_empty: true) grantId: str = "" }
+pub struct Recalled { pub text: str, pub grantId: str = "" }
 
-priv fn recall(records: Records, thread: str, bot: str) -> Vec<Recalled> {
+pub fn recall(records: Records, thread: str, bot: str) -> Vec<Recalled> {
     let facts = Vec.new<Recalled>()
     // DM IDs equal bot IDs. Membership in a group never imports DM grants.
     if thread != bot || !known(records, bot) { return move facts }
@@ -90,7 +89,7 @@ priv fn label_key(label: str) -> str {
     bytes.to_str() ?? label.clone()
 }
 
-priv fn apply(mut r: Records, c: Command) -> str {
+pub fn apply(mut r: Records, c: Command) -> str {
     if c.kind == "bot.create" || c.kind == "bot.update" || c.kind == "group.create" {
         let name = c.name.trim()
         if name.is_empty() { return "Name required" }
@@ -238,22 +237,4 @@ priv fn apply(mut r: Records, c: Command) -> str {
         return "Unknown approval"
     }
     "Unknown command"
-}
-
-@derive(std.Json)
-priv struct Input { records: Records, command: Command }
-
-@export("relay_dispatch")
-pub fn dispatch(input: [u8], mut out: [u8]) -> i32 {
-    let json = std.text.from_utf8_slice(input) ?? ""
-    let data: Input = try { std.json.decode<Input>(json)? } catch { std.json.Bad { .. } => return 0 }
-    let result = if data.command.kind == "recall" {
-        std.json.encode(recall(data.records, data.command.name, data.command.botId))
-    } else {
-        let error = apply(mut data.records, data.command)
-        if error.is_empty() { std.json.encode(data.records) } else { std.json.encode(error) }
-    }
-    if result.len() > out.len() { return -1 }
-    for i in 0..result.len() { out[i] = result.byte(i) }
-    result.len().to_i32()
 }

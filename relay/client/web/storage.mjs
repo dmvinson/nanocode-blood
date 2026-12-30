@@ -1,4 +1,4 @@
-import { chatAction, clientStep } from './view.mjs'
+import { clientStep } from './view.mjs'
 
 export const storageKey = 'relay.chat.v1'
 
@@ -34,28 +34,28 @@ export function restoreSnapshot(host, drafts, outbox) {
         entries.push({ key, text, clientId: typeof id === 'string' ? id : '' })
     }
     for (const [raw, clientId, typed, file] of tuples(saved.pending)) {
-      const action = chatAction(raw ?? {})
       // Blood keeps the first valid receipt. Never replace its bytes with a later duplicate.
-      if (!action || typeof clientId !== 'string' || receipts.has(clientId)) continue
-      if (file != null) {
-        if (action.type !== 'message.send' || !valid(file)) continue
-        receipts.set(clientId, file)
-      }
-      pending.push({ ...action, clientId, attached: !!file })
+      if (typeof clientId !== 'string' || receipts.has(clientId)) continue
+      const { type, threadId, botId, text, runId } = raw ?? {}
+      if (type === 'run.retry' && typeof runId === 'string' && file == null) {
+        pending.push({ type, runId, clientId })
+      } else if (type === 'message.send' && [threadId, botId, text].every(v => typeof v === 'string')) {
+        if (file != null && !valid(file)) continue
+        pending.push({ type, threadId, botId, text, clientId, attached: !!file })
+      } else continue
+      if (file != null) receipts.set(clientId, file)
       if (typed === true && !file) composed.push(clientId)
     }
-    const plan = clientStep('drafts', { event: 'restore', composed, entries, outbox: pending, files: [...files.keys()] })
+    const plan = clientStep('drafts', { event: 'restore', tab: true, composed, entries, outbox: pending, files: [...files.keys()] })
     for (const { key, text, clientId } of plan.entries)
       drafts.set(key, key.startsWith('recipient:') ? text : { text, clientId })
     for (const room of plan.files) {
       const key = `compose:${room}`
       drafts.set(key, { ...drafts.get(key), attachment: files.get(room) })
     }
-    for (const item of plan.outbox) {
-      const action = chatAction(item)
-      const draftKey = composed.includes(item.clientId) && action.threadId ? `compose:${action.threadId}` : undefined
-      outbox.set(item.clientId, { action, command: { ...action, clientId: item.clientId }, draftKey,
-        attachment: item.attached ? receipts.get(item.clientId) : undefined, error: plan.error })
+    for (const { command, draftKey, attached } of plan.pending ?? []) {
+      outbox.set(command.clientId, { command, draftKey,
+        attachment: attached ? receipts.get(command.clientId) : undefined, error: plan.error })
     }
   } catch {
     drafts.clear()
@@ -75,14 +75,14 @@ export function saveEnqueue(current, plan, host) {
     ...current, outbox: plan.outbox,
     files: [...files.keys()], media: { files, receipts },
     entries: current.entries.filter(entry => !plan.clear.includes(entry.key)),
-    composed: plan.clear.length && !plan.transfer ? [...current.composed, plan.send] : current.composed,
+    composed: plan.draftKey ? [...current.composed, plan.send] : current.composed,
   }, host)
   return saved || !plan.append
 }
 
 export function saveSnapshot(current, host) {
   try {
-    const plan = clientStep('drafts', { event: 'save', ...current })
+    const plan = clientStep('drafts', { event: 'save', tab: true, ...current })
     if (plan.storage === 'write') {
       const compose = [], recipients = []
       for (const { key, text, clientId } of plan.entries) {
@@ -90,10 +90,11 @@ export function saveSnapshot(current, host) {
         else compose.push([key, text, clientId || null])
       }
       const files = plan.files.map(room => [room, current.media.files.get(room)])
-      const pending = plan.outbox.map(item => {
-        const row = [chatAction(item), item.clientId, current.composed.includes(item.clientId)]
-        if (item.attached) {
-          const file = current.media.receipts.get(item.clientId)
+      const pending = (plan.pending ?? []).map(({ command, draftKey, attached }) => {
+        const { clientId, ...action } = command
+        const row = [action, clientId, !!draftKey]
+        if (attached) {
+          const file = current.media.receipts.get(clientId)
           if (!file) throw Error('Missing pending attachment')
           row.push(file)
         }

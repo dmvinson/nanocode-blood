@@ -1,13 +1,13 @@
 namespace relay.kernel
 
 // The independent matrix uses frozen workspace.v1 codes, not enum ordinals.
-priv fn protocol_states() -> [Option<RunStatus>; 7] {
+priv fn protocol_states() -> [Option<relay.domain.RunStatus>; 7] {
     [.None, .Some(.Queued), .Some(.Running), .Some(.Completed), .Some(.Cancelled), .Some(.Failed), .Some(.Waiting)]
 }
 
 test "run protocol: exhaustive conformance and recoverability" {
     let states = protocol_states()
-    let events: [WsAction; 11] = [.Submit, .Start, .Cancel, .Reassign, .Progress, .Complete, .Fail, .Wait, .Resume, .Retry, .Revoked]
+    let events: [relay.domain.WsAction; 11] = [.Submit, .Start, .Cancel, .Reassign, .Progress, .Complete, .Fail, .Wait, .Resume, .Retry, .Revoked]
     // -1 rejects, distinct from an accepted self-loop such as recovering a running attempt.
     let protocol: [[i32; 11]; 7] = [
         [ 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], // absent
@@ -24,6 +24,8 @@ test "run protocol: exhaustive conformance and recoverability" {
     // inductively covers arbitrary traces, including repeated recovery/retry.
     // Graph indices are status + 1, reserving vertex 0 for absent.
     let path = Vec.filled<bool>(7 * 7, false)
+    let transitions: u64 = 0
+    let publications: u64 = 0
     for source in 0..7 {
         let status = states[source]
         if status is .Some(value) {
@@ -35,9 +37,10 @@ test "run protocol: exhaustive conformance and recoverability" {
         for event in 0..events.len() {
             for current in 0..2 {
                 let expected: i32 = if current == 0 { -1 } else { protocol[source][event] }
-                let actual = transition(status, events[event], current == 1)
+                let actual = relay.domain.transition(status, events[event], current == 1)
                 assert actual == states[(expected + 1).to_u64()]
                 if actual is .Some(dest) { path[source * 7 + (slot_code(dest) + 1).to_u64()] = true }
+                transitions += 1
             }
         }
         // A repeated wait may only repair its own lost alarm, including stale redelivery.
@@ -47,7 +50,7 @@ test "run protocol: exhaustive conformance and recoverability" {
                     for failed in 0..2 {
                         let rearm = source == 6 && wait == 1 && same == 1
                         let commit = source == 2 && current == 1
-                        match publish(status, current == 1, wait == 1, same == 1, failed == 1) {
+                        match relay.domain.publish(status, current == 1, wait == 1, same == 1, failed == 1) {
                             .Stale => { assert !rearm && !commit },
                             .Rearm => { assert rearm },
                             .Commit(action, dest) => {
@@ -57,29 +60,36 @@ test "run protocol: exhaustive conformance and recoverability" {
                                 else { assert action == .Complete && dest == .Completed }
                             },
                         }
+                        publications += 1
                     }
                 }
             }
         }
     }
 
-    let requests: [Option<ApprovalStatus>; 8] = [.None, .Some(.Pending), .Some(.Running), .Some(.Rejected),
+    let requests: [Option<relay.domain.ApprovalStatus>; 8] = [.None, .Some(.Pending), .Some(.Running), .Some(.Rejected),
         .Some(.Invalidated), .Some(.Uncertain), .Some(.Completed), .Some(.Failed)]
+    let resumes: u64 = 0
     for i in 0..requests.len() {
-        assert resume(requests[i], true) == .Rearm
-        assert resume(requests[i], false) == (if i < 3 { ResumeDecision.Wait } else { ResumeDecision.Resume })
+        for deciding in 0..2 {
+            let expected = if deciding == 1 { relay.domain.ResumeDecision.Rearm } else if i < 3 { relay.domain.ResumeDecision.Wait } else { relay.domain.ResumeDecision.Resume }
+            assert relay.domain.resume(requests[i], deciding == 1) == expected
+            resumes += 1
+        }
     }
 
     // Columns are approval events, cells index requests above. Zero rejects.
     // A revoke after dispatch must not make an uncertain write look cancelled.
-    let actions: [ApprovalEvent; 7] = [.Ask, .Dispatch, .Reject, .RevokePreparation, .Revoke, .ReadFailed, .Received]
+    let actions: [relay.domain.ApprovalEvent; 7] = [.Ask, .Dispatch, .Reject, .RevokePreparation, .Revoke, .ReadFailed, .Received]
     let pending: [u64; 7] = [1, 5, 3, 4, 4, 0, 0]
     let uncertain: [u64; 7] = [0, 0, 0, 4, 0, 7, 6]
+    let approvals: u64 = 0
     for i in 1..requests.len() {
         if requests[i] is .Some(source) {
             for j in 0..actions.len() {
                 let dest = if i == 1 { pending[j] } else if i == 5 { uncertain[j] } else { 0 }
-                assert approval(source, actions[j]) == requests[dest]
+                assert relay.domain.approval(source, actions[j]) == requests[dest]
+                approvals += 1
             }
         }
     }
@@ -92,16 +102,19 @@ test "run protocol: exhaustive conformance and recoverability" {
             }
         }
     }
+    let vertices: u64 = 0
     for vertex in 0..7 {
         assert path[vertex] // reachable from absent
         assert path[vertex * 7 + 3] // completion possible, not inevitable
+        vertices += 1
     }
+    let _ = dbg("transitions=$transitions publications=$publications resumes=$resumes approvals=$approvals vertices=$vertices")
 }
 
 // Every command outcome in this finite workspace must respect both the run
 // protocol and the original receipt. A replay may wake but never replace work.
 test "command effects across receipts, membership and invocation locks" {
-    let kinds: [RunKind; 4] = [.Send, .Retry, .Cancel, .Reassign]
+    let kinds: [relay.protocol.RunKind; 4] = [.Send, .Retry, .Cancel, .Reassign]
     let states = protocol_states()
     let checked: u64 = 0
     for op in 0..4 {
@@ -114,7 +127,7 @@ test "command effects across receipts, membership and invocation locks" {
                         members.push("a")
                         if scope == 0 { members.push("b") }
                         let thread = if scope == 2 { "a" } else { "group" }
-                        let command = RunCommand { kind: kinds[op], status: states[source],
+                        let command = relay.domain.RunCommand { kind: kinds[op], status: states[source],
                             members, botId: "b", threadId: thread.clone(), originalThread: thread,
                             invoking: lock == 1, units: 4, blank: false, clientId: "client", runId: "run",
                             receiptId: if key == 0 { "" } else if key == 4 { "other" } else { "run" },
@@ -124,12 +137,12 @@ test "command effects across receipts, membership and invocation locks" {
                         let active = (source == 1 || source == 2) && lock == 0
                         let commit = key == 0 && ((op == 0 && scope == 0) || (op == 1 && (source == 4 || source == 5)) ||
                             (op == 2 && active) || (op == 3 && active && scope != 1))
-                        match decide(command) {
+                        match relay.domain.decide(command) {
                             .Reject(_) => { assert !commit && !replay },
                             .Replay(r) => { assert replay && r.wake == (source == 1) && r.replay == "run" },
                             .Commit(change) => {
                                 assert commit && change.wake == (op != 2) && change.clearResume == (op == 3)
-                                assert change.patch.status == (if op == 2 { RunStatus.Cancelled } else { RunStatus.Queued })
+                                assert change.patch.status == (if op == 2 { relay.domain.RunStatus.Cancelled } else { relay.domain.RunStatus.Queued })
                                 assert change.stop.is_empty() == (op == 0)
                                 assert (change.receipt is .Some(_)) == (op < 2)
                                 if op == 1 || op == 3 {
@@ -145,4 +158,5 @@ test "command effects across receipts, membership and invocation locks" {
         }
     }
     assert checked == 504
+    let _ = dbg("command effects=$checked")
 }

@@ -48,30 +48,30 @@ priv fn demo_apps(mut v: Screen, s: State, page: str) {
         v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
         for i in 0..s.camps.len() {
             let c = s.camps[i]
-            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: .Some(RowCommand.SelectTrip), campId: c.id.clone() } })
+            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: .Some(relay.protocol.RowCommand.SelectTrip), campId: c.id.clone() } })
         }
         for tile in tiles { if tile.target != "trip" { v.rows.push(tile.clone()) } }
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     } else if page == "pack" {
         v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
-        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: .Some(RowCommand.Pack) } }) }
-        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: .Some(RowCommand.AddItem) } })
+        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: .Some(relay.protocol.RowCommand.Pack) } }) }
+        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: .Some(relay.protocol.RowCommand.AddItem) } })
         for i in 0..s.pack.len() {
             let item = s.pack[i]
-            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: .Some(RowCommand.Toggle), itemId: item.id.clone(), done: Option.Some(!item.done) } })
-            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: .Some(RowCommand.RemoveItem), itemId: item.id.clone() } })
+            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: .Some(relay.protocol.RowCommand.Toggle), itemId: item.id.clone(), done: Option.Some(!item.done) } })
+            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: .Some(relay.protocol.RowCommand.RemoveItem), itemId: item.id.clone() } })
         }
     } else if page == "expenses" {
         v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
-        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: .Some(RowCommand.AddExpense) } })
+        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: .Some(relay.protocol.RowCommand.AddExpense) } })
         for i in 0..s.expenses.len() {
             let e = s.expenses[i]
             v.rows.push(Row { kind: "amount", title: e.label.clone(), detail: money(e.cost) })
-            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: .Some(RowCommand.RemoveExpense), expenseId: e.id.clone() } }) }
+            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: .Some(relay.protocol.RowCommand.RemoveExpense), expenseId: e.id.clone() } }) }
         }
     } else if page == "notes" {
-        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: .Some(RowCommand.Edit) } })
-        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: .Some(RowCommand.Propose) } })
+        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: .Some(relay.protocol.RowCommand.Edit) } })
+        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: .Some(relay.protocol.RowCommand.Propose) } })
         v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
     }
 }
@@ -82,10 +82,10 @@ priv fn demo_approvals(mut v: Screen, s: State) {
         let a = s.approvals[s.approvals.len() - 1 - i]
         v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
         if a.status == "pending" {
-            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(true) } })
-            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(false) } })
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: .Some(relay.protocol.RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(true) } })
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: .Some(relay.protocol.RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(false) } })
         } else if a.status == "approved" {
-            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: .Some(RowCommand.Simulate), approvalId: a.id.clone() } })
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: .Some(relay.protocol.RowCommand.Simulate), approvalId: a.id.clone() } })
         }
     }
     v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
@@ -106,6 +106,6 @@ priv fn demo_chat(mut rows: Vec<Row>, room: Room) {
     if rows.is_empty() && tid == "scout" {
         rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
         let prompt = "Make a packing list for Big Sur"
-        rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: .Some(RowCommand.Send), text: .Some(prompt.clone()), threadId: tid.clone(), botId: tid.clone() } })
+        rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: .Some(relay.protocol.RowCommand.Send), text: .Some(prompt.clone()), threadId: tid.clone(), botId: tid.clone() } })
     }
 }

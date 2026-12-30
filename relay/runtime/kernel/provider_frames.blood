@@ -1,173 +1,228 @@
 namespace relay.kernel
 
-// Each adapter returns 0 for another frame, 1 for a validated terminal
-// frame, or a negative error. Only terminal replies can dispatch a tool.
-priv fn provider_chat(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch } {
-    let kind = field(event, "type")
+@derive(Copy)
+priv enum Frame { More, Complete, Invalid, Malformed }
+priv enum ClaudeBlock { Closed, Text, Tool { source: std.json.Value }, Other }
+
+// Keep the source location so a UTF-16 sink can recover an escaped surrogate
+// split across frames. Native consumers always receive valid UTF-8 text.
+priv enum DeltaSource {
+    Chat, Message { item: i32, part: i32, refusal: bool },
+    Claude { initial: bool }, Zen { refusal: bool },
+}
+priv struct ProviderDelta { text: str, source: DeltaSource }
+
+// Keep the original Responses items for replay, including opaque reasoning.
+// Other providers produce the same history shape at the wire boundary.
+priv enum ProviderItem {
+    Original { item: std.json.Value },
+    Text { content: str },
+    Call { id: std.json.Value, name: std.json.Value, args: str },
+}
+
+priv struct ProviderReply {
+    output: Vec<ProviderItem> = [], shown: bool = false, calling: bool = false,
+    block: ClaudeBlock = .Closed, index: i32 = 0, reason: str = "",
+    partial: str = "", reasoning: str = "", id: str = "", name: str = "", args: str = "",
+}
+
+priv fn provider_frame(mut reply: ProviderReply, account: Provider, data: str, mut deltas: Vec<ProviderDelta>) -> Frame {
+    let event = try { std.json.decode<std.json.Value>(data)? }
+        catch { std.json.Bad { .. } => return .Malformed }
+    if !(event is .Object { .. }) { return .Malformed }
+    let result = match account {
+        .Zen => provider_zen(mut reply, event, mut deltas),
+        .Claude => provider_claude(mut reply, event, mut deltas),
+        .ChatGPT => provider_chat(mut reply, event, mut deltas),
+    }
+    if !deltas.is_empty() { reply.shown = true }
+    result
+}
+
+// These wire fields treat absent and null alike. A non-string is distinct
+// from an empty string wherever the provider requires a string.
+priv fn member(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+priv fn string_field(value: std.json.Value, key: str) -> str {
+    member(value, key).as_str() ?? ""
+}
+
+priv fn frame_present(value: std.json.Value) -> bool {
+    match value {
+        .Null => false, .Bool { value: b } => b, .Str { value: s } => !s.is_empty(),
+        .Number { .. } => (value.as_f64() ?? 1.0) != 0.0,
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+// Phase 14 used ECMAScript trim(), which includes BOM and Unicode spaces.
+priv fn provider_blank(value: str) -> bool {
+    for c in value.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+            c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { continue }
+        return false
+    }
+    true
+}
+
+priv fn incomplete_status(item: std.json.Value) -> bool {
+    let status = member(item, "status")
+    frame_present(status) && (status.as_str() ?? "") != "completed"
+}
+
+priv fn provider_chat(mut reply: ProviderReply, event: std.json.Value, mut deltas: Vec<ProviderDelta>) -> Frame {
+    let kind = string_field(event, "type")
     if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
-        let delta = get(event, "delta")
-        if is_string(delta) && yes(delta) {
-            reply.shown = true
-            return provider_delta(mut run, delta)
-        }
+        let delta = string_field(event, "delta")
+        if !delta.is_empty() { deltas.push(ProviderDelta { text: move delta, source: .Chat }) }
     } else if kind == "response.completed" {
-        let res = get(event, "response")
-        let output = get(res, "output")
-        if !is_array(output) || (yes(get(res, "status")) && field(res, "status") != "completed") { return host_error("Incomplete ChatGPT reply") }
-        for i in 0..Values.length(output) {
-            let item = Values.at(output, i)
-            if field(item, "type") == "function_call" && yes(get(item, "status")) && field(item, "status") != "completed" { return host_error("Incomplete ChatGPT reply") }
+        let res = member(event, "response")
+        let output = member(res, "output")
+        let .List { items } = output else { return .Invalid }
+        if incomplete_status(res) { return .Invalid }
+        for i in 0..items.len() {
+            let item = items.get(i)
+            if string_field(item, "type") == "function_call" && incomplete_status(item) { return .Invalid }
+            reply.output.push(.Original { item: item.clone() })
         }
         if !reply.shown {
-            for i in 0..Values.length(output) {
-                let item = Values.at(output, i)
-                let content = get(item, "content")
-                if field(item, "type") != "message" || !is_array(content) { continue }
-                for j in 0..Values.length(content) {
-                    let part = Values.at(content, j)
-                    let value = get(part, if field(part, "type") == "refusal" { "refusal" } else { "text" })
-                    if is_string(value) && yes(value) {
-                        reply.shown = true
-                        let result = provider_delta(mut run, value)
-                        if result < 0 { return result }
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if string_field(item, "type") != "message" { continue }
+                let content = member(item, "content")
+                let .List { items: parts } = content else { continue }
+                for j in 0..parts.len() {
+                    let part = parts.get(j)
+                    let refusal = string_field(part, "type") == "refusal"
+                    let value = string_field(part, if refusal { "refusal" } else { "text" })
+                    if !value.is_empty() {
+                        deltas.push(ProviderDelta { text: move value, source: .Message { item: i.to_i32(), part: j.to_i32(), refusal } })
                     }
                 }
             }
         }
-        reply.output = output
-        return 1
-    } else if kind == "error" || kind == "response.failed" || kind == "response.incomplete" { return host_error("Incomplete ChatGPT reply") }
-    0
+        return .Complete
+    } else if kind == "error" || kind == "response.failed" || kind == "response.incomplete" { return .Invalid }
+    .More
 }
 
-priv fn provider_output(output: i32, content: i32) needs { Values } {
-    let item = provider_message("assistant", provider_args(provider_part("output_text", content)))
-    setstr(item, "type", "message")
-    Values.push(output, item)
-}
-
-priv fn provider_call(id: i32, name: i32, args: i32) -> i32 needs { Values } {
-    let call = provider_typed("function_call")
-    put(call, "call_id", id)
-    put(call, "name", name)
-    put(call, "arguments", args)
-    call
-}
-
-priv fn provider_claude(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch } {
-    let kind = field(event, "type")
-    let delta = get(event, "delta")
-    let invalid = "Incomplete Claude reply"
-    if kind == "error" { return host_error(invalid) }
+priv fn provider_claude(mut reply: ProviderReply, event: std.json.Value, mut deltas: Vec<ProviderDelta>) -> Frame {
+    let kind = string_field(event, "type")
+    let delta = member(event, "delta")
+    if kind == "error" { return .Invalid }
     if kind == "content_block_start" || kind == "content_block_delta" || kind == "content_block_stop" {
-        if !yes(Values.sync_same(get(event, "index"), int(reply.index))) { return host_error(invalid) }
+        if (member(event, "index").as_f64() ?? -1.0) != reply.index.to_f64() { return .Invalid }
         if kind == "content_block_start" {
-            if !reply.reason.is_empty() || reply.block != 0 { return host_error(invalid) }
-            reply.block = get(event, "content_block")
-            if !yes(reply.block) { return host_error(invalid) }
-            reply.partial = arr()
-            if field(reply.block, "type") == "text" {
-                let initial = get(reply.block, "text")
-                if is_string(initial) && yes(initial) {
-                    Values.push(reply.partial, initial)
-                    reply.shown = true
-                    return provider_delta(mut run, initial)
+            if !reply.reason.is_empty() || !(reply.block is .Closed) { return .Invalid }
+            let block = member(event, "content_block")
+            if !frame_present(block) { return .Invalid }
+            reply.partial = ""
+            reply.block = match string_field(block, "type") {
+                "text" => {
+                    reply.partial = string_field(block, "text")
+                    if !reply.partial.is_empty() { deltas.push(ProviderDelta { text: reply.partial.clone(), source: .Claude { initial: true } }) }
+                    ClaudeBlock.Text
+                }
+                "tool_use" => ClaudeBlock.Tool { source: move block },
+                _ => ClaudeBlock.Other,
+            }
+            return .More
+        }
+        let stopping = kind == "content_block_stop"
+        match reply.block {
+            .Closed => { return .Invalid }
+            .Other => {}
+            .Text => {
+                if stopping {
+                    if !provider_blank(reply.partial) { reply.output.push(.Text { content: reply.partial.clone() }) }
+                } else {
+                    if string_field(delta, "type") != "text_delta" { return .Invalid }
+                    let .Some(part) = member(delta, "text").as_str() else { return .Invalid }
+                    if !part.is_empty() {
+                        reply.partial.push(part)
+                        deltas.push(ProviderDelta { text: part.clone(), source: .Claude { initial: false } })
+                    }
                 }
             }
-            return 0
-        }
-        if reply.block == 0 { return host_error(invalid) }
-        let block = field(reply.block, "type")
-        if kind == "content_block_delta" {
-            if block == "text" {
-                if field(delta, "type") != "text_delta" || !is_string(get(delta, "text")) { return host_error(invalid) }
-                let part = get(delta, "text")
-                if yes(part) {
-                    Values.push(reply.partial, part)
-                    reply.shown = true
-                    return provider_delta(mut run, part)
+            .Tool { source } => {
+                if stopping {
+                    let args = if reply.partial.is_empty() { member(source, "input") } else {
+                        try { std.json.decode<std.json.Value>(reply.partial)? } catch { std.json.Bad { .. } => return .Invalid }
+                    }
+                    if !(args is .Object { .. }) { return .Invalid }
+                    reply.output.push(.Call { id: member(source, "id"), name: member(source, "name"), args: std.json.encode(args) })
+                    reply.calling = true
+                } else {
+                    if string_field(delta, "type") != "input_json_delta" { return .Invalid }
+                    let .Some(part) = member(delta, "partial_json").as_str() else { return .Invalid }
+                    reply.partial.push(part)
                 }
-            } else if block == "tool_use" {
-                if field(delta, "type") != "input_json_delta" || !is_string(get(delta, "partial_json")) { return host_error(invalid) }
-                Values.push(reply.partial, get(delta, "partial_json"))
             }
-        } else {
-            let partial = Values.sync_join(reply.partial, js(""))
-            if block == "text" && yes(Values.sync_trim(partial)) { provider_output(reply.output, partial) }
-            else if block == "tool_use" {
-                let args = if !yes(partial) { get(reply.block, "input") } else { Values.sync_parse(partial) }
-                if !is_object(args) { return host_error(invalid) }
-                Values.push(reply.output, provider_call(get(reply.block, "id"), get(reply.block, "name"), Values.sync_stringify(args)))
-                reply.calling = true
-            }
-            reply.block = 0
-            reply.index += 1
         }
+        if stopping { reply.block = .Closed; reply.index += 1 }
     } else if kind == "message_delta" {
-        if reply.block != 0 { return host_error(invalid) }
-        if get(delta, "stop_reason") > 1 { reply.reason = field(delta, "stop_reason") }
+        if !(reply.block is .Closed) { return .Invalid }
+        let reason = member(delta, "stop_reason")
+        if !reason.is_null() { reply.reason = reason.as_str() ?? "" }
     } else if kind == "message_stop" {
-        if reply.block != 0 { return host_error(invalid) }
-        if reply.calling && reply.reason == "tool_use" { return 1 }
-        if !reply.calling && (reply.reason == "end_turn" || reply.reason == "stop_sequence") { return 1 }
-        return host_error(invalid)
+        if !(reply.block is .Closed) { return .Invalid }
+        if reply.calling && reply.reason == "tool_use" { return .Complete }
+        if !reply.calling && (reply.reason == "end_turn" || reply.reason == "stop_sequence") { return .Complete }
+        return .Invalid
     }
-    0
+    .More
 }
 
-priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch, Streams } {
-    let choices = get(event, "choices")
-    let invalid = "Incomplete OpenCode Zen reply"
-    if yes(get(event, "error")) || !is_array(choices) { return host_error(invalid) }
-    if Values.length(choices) == 0 { return 0 }
-    let choice = Values.at(choices, 0)
-    let index = get(choice, "index")
-    if Values.length(choices) != 1 || (index > 1 && !yes(Values.sync_same(index, int(0)))) { return host_error(invalid) }
-    let delta = get(choice, "delta")
+priv fn append_fragment(mut target: str, value: std.json.Value) -> bool {
+    if value.is_null() { return true }
+    let .Some(part) = value.as_str() else { return false }
+    target.push(part)
+    true
+}
+
+priv fn provider_zen(mut reply: ProviderReply, event: std.json.Value, mut deltas: Vec<ProviderDelta>) -> Frame {
+    if frame_present(member(event, "error")) { return .Invalid }
+    let choices = member(event, "choices")
+    let .List { items } = choices else { return .Invalid }
+    if items.len() == 0 { return .More }
+    let choice = items.get(0)
+    let index = member(choice, "index")
+    if items.len() != 1 || (!index.is_null() && (index.as_f64() ?? -1.0) != 0.0) { return .Invalid }
+    let delta = member(choice, "delta")
     for i in 0..2 {
-        let value = get(delta, if i == 0 { "content" } else { "refusal" })
-        if value <= 1 { continue }
-        if !is_string(value) { return host_error(invalid) }
-        if !yes(value) { continue }
-        Values.push(reply.partial, value)
-        reply.shown = true
-        let result = provider_delta(mut run, value)
-        if result < 0 { return result }
-        if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
+        let value = member(delta, if i == 0 { "content" } else { "refusal" })
+        if value.is_null() { continue }
+        let .Some(part) = value.as_str() else { return .Invalid }
+        if !part.is_empty() {
+            reply.partial.push(part)
+            deltas.push(ProviderDelta { text: part.clone(), source: .Zen { refusal: i == 1 } })
+        }
     }
-    let reasoning = get(delta, "reasoning_content")
-    if is_string(reasoning) { Values.push(reply.reasoning, reasoning) }
-    let calls = get(delta, "tool_calls")
-    if calls > 1 && !is_array(calls) { return host_error(invalid) }
-    for i in 0..Values.length(calls) {
-        let call = Values.at(calls, i)
-        if !yes(Values.sync_same(get(call, "index"), int(0))) || (get(call, "type") > 1 && field(call, "type") != "function") { return host_error(invalid) }
-        reply.calling = true
-        let function = get(call, "function")
-        let id = get(call, "id")
-        let name = get(function, "name")
-        let args = get(function, "arguments")
-        if (id > 1 && !is_string(id)) || (name > 1 && !is_string(name)) || (args > 1 && !is_string(args)) { return host_error(invalid) }
-        Values.push(reply.id, id)
-        Values.push(reply.name, name)
-        Values.push(reply.args, args)
-    }
-    if get(choice, "finish_reason") <= 1 { return 0 }
-    let reason = field(choice, "finish_reason")
-    let content = Values.sync_join(reply.partial, js(""))
+    reply.reasoning.push(string_field(delta, "reasoning_content"))
+    let calls = member(delta, "tool_calls")
+    if calls is .List { items: fragments } {
+        for i in 0..fragments.len() {
+            let call = fragments.get(i)
+            let kind = member(call, "type")
+            if (member(call, "index").as_f64() ?? -1.0) != 0.0 || (!kind.is_null() && (kind.as_str() ?? "") != "function") { return .Invalid }
+            reply.calling = true
+            let function = member(call, "function")
+            if !append_fragment(mut reply.id, member(call, "id")) || !append_fragment(mut reply.name, member(function, "name")) ||
+                !append_fragment(mut reply.args, member(function, "arguments")) { return .Invalid }
+        }
+    } else if !calls.is_null() { return .Invalid }
+    let finish = member(choice, "finish_reason")
+    if finish.is_null() { return .More }
+    let reason = finish.as_str() ?? ""
     if reply.calling {
-        let id = Values.sync_join(reply.id, js(""))
-        let name = Values.sync_join(reply.name, js(""))
-        let args = Values.sync_join(reply.args, js(""))
-        let thought = Values.sync_join(reply.reasoning, js(""))
-        if reason != "tool_calls" || !yes(Values.sync_trim(id)) || !yes(Values.sync_trim(name)) || Values.sync_parse(args) < 0 { return host_error(invalid) }
-        let call = provider_call(id, name, args)
-        put(call, "content", if yes(content) { content } else { 1 })
-        if yes(thought) { put(call, "reasoning_content", thought) }
-        Values.push(reply.output, call)
+        if reason != "tool_calls" || provider_blank(reply.id) || provider_blank(reply.name) { return .Invalid }
+        let _ = try { std.json.decode<std.json.Value>(reply.args)? } catch { std.json.Bad { .. } => return .Invalid }
+        reply.output.push(.Call { id: .Str(reply.id.clone()), name: .Str(reply.name.clone()), args: reply.args.clone() })
     } else {
-        if reason != "stop" { return host_error(invalid) }
-        provider_output(reply.output, content)
+        if reason != "stop" { return .Invalid }
+        reply.output.push(.Text { content: reply.partial.clone() })
     }
-    1
+    .Complete
 }

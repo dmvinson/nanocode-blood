@@ -1,0 +1,6 @@
+Workspace {
+    members: ["protocol", "domain", "client/view", "runtime/kernel", "runtime/schedules",
+        "vendor/tardigrade/atoms", "vendor/tardigrade/core", "vendor/tardigrade/agent",
+        "vendor/tardigrade/libraries", "vendor/tardigrade/model"]
+    toolchain: "0.0.26"
+}

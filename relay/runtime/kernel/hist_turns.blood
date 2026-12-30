@@ -10,29 +10,57 @@ priv fn hist_readable(required: Vec<str>, grants: Vec<str>, claimed: Option<Vec<
     true
 }
 
+priv struct HistoryHeader { row: i32, id: str, parent: str, required: Vec<str> }
+priv struct HistoryTurn { rows: Vec<u64> }
+priv struct HistorySource { messages: i32, headers: Vec<HistoryHeader>, turns: Vec<HistoryTurn> }
+
+priv fn hist_message(source: HistorySource, index: u64) -> i32 needs { Values } {
+    Values.at(source.messages, source.headers[index].row)
+}
+
+// Keep source positions, never host handles or message bodies, in the projection.
 // Only roots before the prompt qualify. Later replies still belong to those roots.
-priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i32) -> i32 needs { Values } {
-    let turns = arr()
-    if !yes(get(context, "member")) { return turns }
-    let roots = obj()
-    let messages = get(state, "messages")
-    let grants = text_list(get(context, "grants"))
-    let claimed: Option<Vec<str>> = if task == 0 { .None } else { .Some(text_list(get(task, "memoryIds"))) }
-    for i in 0..Values.length(messages) {
-        let m = Values.at(messages, i)
-        if field(m, "threadId") != threadId || !hist_readable(text_list(get(m, "memoryIds")), grants, claimed) { continue }
-        let parent = field(m, "replyTo")
-        if !parent.is_empty() {
-            let turn = get(roots, parent)
-            if turn != 0 { Values.push(turn, m) }
-        } else if i < origin {
-            let turn = arr()
-            Values.push(turn, m)
-            Values.push(turns, turn)
-            put(roots, field(m, "id"), turn)
+priv fn visible_turns(headers: Vec<HistoryHeader>, origin: i32,
+    grants: Vec<str>, claimed: Option<Vec<str>>) -> Vec<HistoryTurn> {
+    let turns = Vec.new<HistoryTurn>()
+    let roots = Map.new<str, u64>()
+    for i in 0..headers.len() {
+        let m = headers[i]
+        if !hist_readable(m.required, grants, claimed) { continue }
+        if !m.parent.is_empty() {
+            if roots.lookup(m.parent) is .Some(index) { turns[index].rows.push(i) }
+        } else if m.row < origin {
+            roots.insert(m.id.clone(), turns.len())
+            let rows = Vec.new<u64>()
+            rows.push(i)
+            turns.push(HistoryTurn { rows })
         }
     }
-    turns
+    move turns
+}
+
+priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i32) -> HistorySource needs { Values } {
+    let messages = get(state, "messages")
+    let headers = Vec.new<HistoryHeader>()
+    let boundary = origin
+    let prompt = if task != 0 { field(task, "messageId") } else { "" }
+    if yes(get(context, "member")) {
+        for i in 0..Values.length(messages) {
+            let m = Values.at(messages, i)
+            // Phase 14 finds the first prompt in the global transcript.
+            let here = field(m, "threadId") == threadId
+            if !here && boundary >= 0 { continue }
+            let id = field(m, "id")
+            if task != 0 && boundary < 0 && id == prompt { boundary = i }
+            if !here { continue }
+            headers.push(HistoryHeader { row: i, id,
+                parent: field(m, "replyTo"), required: text_list(get(m, "memoryIds")) })
+        }
+    }
+    let grants = text_list(get(context, "grants"))
+    let claimed: Option<Vec<str>> = if task == 0 { .None } else { .Some(text_list(get(task, "memoryIds"))) }
+    let turns = visible_turns(headers, boundary, grants, claimed)
+    HistorySource { messages, headers, turns }
 }
 
 priv fn hist_stamp(message: i32) -> i32 needs { Values } {
@@ -41,15 +69,14 @@ priv fn hist_stamp(message: i32) -> i32 needs { Values } {
     Values.sync_iso(at)
 }
 
-priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Values } {
-    let input = Vec.new<u8>()
+priv fn hist_summary(source: HistorySource, start: i32, end: i32) -> str needs { Values } {
+    let lines = Vec.new<str>()
     for i in start..end {
-        if i > start { input.push(0) }
-        let turn = Values.at(turns, i)
+        let turn = source.turns[i.to_u64()]
         let parts = arr()
-        for j in 0..Values.length(turn) {
+        for j in 0..turn.rows.len() {
             if j > 0 { Values.push(parts, js(" ")) }
-            let m = Values.at(turn, j)
+            let m = hist_message(source, turn.rows[j])
             Values.push(parts, get(m, "author"))
             Values.push(parts, js(": "))
             Values.push(parts, get(m, "text"))
@@ -62,44 +89,57 @@ priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Values } {
             let right = text(Values.sync_slice(line, int(-512), 0))
             "${left}${right}"
         } else { text(line) }
-        for k in 0..value.len() {
-            let b = value.byte(k)
-            input.push(if b < 32 { 32 } else { b })
-        }
+        lines.push(move value)
     }
-    let out = Vec.filled<u8>(512, 0)
-    let size = compact(input, mut out)
-    let excerpt = std.text.from_utf8_slice(out[..size.to_u64()]) ?? ""
-    let first = Values.at(Values.at(turns, start), 0)
-    let last = Values.at(Values.at(turns, end - 1), 0)
+    let first = hist_message(source, source.turns[start.to_u64()].rows[0])
+    let last = hist_message(source, source.turns[(end - 1).to_u64()].rows[0])
     let dates = if get(first, "createdAt") <= 1 || get(last, "createdAt") <= 1 { "" } else {
         " ${text(hist_stamp(first))} to ${text(hist_stamp(last))}"
     }
-    "[${end - start} turns${dates}; history_zoom id=${field(first, "id")}:${field(last, "id")}]\n${excerpt}"
+    "[${end - start} turns${dates}; history_zoom id=${field(first, "id")}:${field(last, "id")}]\n${compact(lines)}"
 }
 
-priv fn hist_cost(value: i32) -> i32 needs { Values } { num(Values.sync_utf8Length(Values.sync_stringify(value))) }
+priv const HISTORY_BYTES: i32 = 48000
+
+@derive(Copy)
+priv struct HistoryWindow { end: i32, units: i32 = 0, bytes: i32 = 0 }
+
+// UTF-16 units bound the candidate window. An oversized turn must be
+// summarized even if it is the newest, which Tardigrade always retains.
+priv fn extend_window(window: HistoryWindow, units: i32, bytes: i32) -> Option<HistoryWindow> {
+    if bytes > HISTORY_BYTES { return .None }
+    .Some(HistoryWindow { end: window.end - 1, units: window.units + units, bytes: window.bytes + bytes })
+}
+
+// Only materialize events on overflow: the selector drops at least one
+// turn when a later boundary exists. Price each authorized turn as a unit.
+priv fn history_overflow(wires: Vec<str>) -> i32 {
+    let records = Vec.new<tardigrade.EventRecord>()
+    for index in 0..wires.len() {
+        let event = tardigrade.agent.Event.MessageReceived { text: wires[wires.len() - index - 1].clone() }
+        records.push(tardigrade.EventRecord {
+            port: "messages", name: "MessageReceived", payload: std.json.encode(event), settles: .None,
+        })
+    }
+    let split = tardigrade.agent.select_compaction_boundary(records.view_of(), 0, HISTORY_BYTES.to_u64())
+    split.up_to.to_i32()
+}
 
 priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32 needs { Values } {
-    let turns = hist_turns(state, context, threadId, origin, 0)
+    let source = hist_turns(state, context, threadId, origin, 0)
     let names = obj()
     let bots = get(state, "bots")
     for i in 0..Values.length(bots) {
         let bot = Values.at(bots, i)
         put(names, field(bot, "id"), get(bot, "name"))
     }
-    // UTF-16 length is a lower bound on serialized UTF-8 bytes. Limit the
-    // candidate window before materializing agent events for long transcripts.
-    let budget: i32 = 48000
+    let window = HistoryWindow { end: source.turns.len().to_i32() }
     let tail = Vec.new<(i32, i32)>()
-    let bytes: i32 = 0
-    let units: i32 = 0
-    let end = Values.length(turns)
-    while end > 0 && units < budget {
-        let turn = Values.at(turns, end - 1)
+    while window.end > 0 && window.units < HISTORY_BYTES {
+        let turn = source.turns[(window.end - 1).to_u64()]
         let rows = arr()
-        for j in 0..Values.length(turn) {
-            let m = Values.at(turn, j)
+        for index in turn.rows {
+            let m = hist_message(source, index)
             let row = obj()
             let author = field(m, "author")
             if author == "user" { setstr(row, "role", "user") } else {
@@ -111,30 +151,17 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
             Values.push(rows, row)
         }
         let wire = Values.sync_stringify(rows)
-        // Tardigrade always retains its newest turn. Relay must summarize
-        // even that turn if it alone would exceed the hard byte ceiling.
-        let cost = num(Values.sync_utf8Length(wire))
-        if cost > budget { break }
-        bytes += cost
-        units += Values.length(wire)
-        tail.push((rows, wire))
-        end -= 1
-    }
-    // The selector assumes compaction is needed and always drops at least
-    // one turn when a later boundary exists.
-    if bytes > budget {
-        // Price each prompt and its authorized replies as one message. Never
-        // persist this projection: revoked grants must also leave the budget.
-        let records = Vec.new<tardigrade.EventRecord>()
-        for index in 0..tail.len() {
-            let wire = tail[tail.len() - index - 1].1
-            let event = tardigrade.agent.Event.MessageReceived { text: text(wire) }
-            records.push(tardigrade.EventRecord {
-                port: "messages", name: "MessageReceived", payload: std.json.encode(event), settles: .None,
-            })
+        window = match extend_window(window, Values.length(wire), num(Values.sync_utf8Length(wire))) {
+            .Some(next) => next,
+            .None => break,
         }
-        let split = tardigrade.agent.select_compaction_boundary(records.view_of(), 0, budget.to_u64())
-        end += split.up_to.to_i32()
+        tail.push((rows, wire))
+    }
+    let end = window.end
+    if window.bytes > HISTORY_BYTES {
+        let wires = Vec.new<str>()
+        for candidate in tail { wires.push(text(candidate.1)) }
+        end += history_overflow(wires)
     }
     let history = arr()
     let start: i32 = 0
@@ -146,12 +173,12 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
         let row = obj()
         setstr(row, "role", "assistant")
         setstr(row, "bot", "Relay history")
-        setstr(row, "text", hist_summary(turns, start, stop))
+        setstr(row, "text", hist_summary(source, start, stop))
         Values.push(history, row)
         start = stop
         slots -= 1
     }
-    let i = Values.length(turns) - end
+    let i = source.turns.len().to_i32() - end
     while i > 0 {
         i -= 1
         let rows = tail[i.to_u64()].0

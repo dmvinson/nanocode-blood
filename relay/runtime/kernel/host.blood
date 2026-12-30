@@ -30,6 +30,7 @@ extern service Values {
     fn sync_equal(a: i32, b: i32) -> i32 = "cf_sync_equal"
     fn sync_error(a: i32) -> i32 = "cf_sync_error"
     fn sync_fatalDecoder() -> i32 = "cf_sync_fatalDecoder"
+    fn sync_fromEntries(entries: i32) -> i32 = "cf_sync_fromEntries"
     fn sync_header(a: i32, b: i32) -> i32 = "cf_sync_header"
     fn sync_indexOf(a: i32, b: i32) -> i32 = "cf_sync_indexOf"
     fn sync_isArray(a: i32) -> i32 = "cf_sync_isArray"
@@ -64,10 +65,6 @@ extern service Values {
     fn sync_words(a: i32) -> i32 = "cf_sync_words"
     fn wait_sha256Url(a: i32) -> i32 = "cf_wait_sha256Url"
     fn wait_sha256hex(a: i32) -> i32 = "cf_wait_sha256hex"
-}
-
-extern service Plugins {
-    fn sync_plugin(a: i32) -> i32 = "cf_sync_plugin"
 }
 
 extern service Clock {

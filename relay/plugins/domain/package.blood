@@ -1,7 +1,0 @@
-Package {
-    name: "relay.plugins"
-    entry: "relay.plugins.dispatch"
-    caps: []
-    test_caps: []
-    ffi: Ffi { symbols: ["relay_dispatch"] }
-}

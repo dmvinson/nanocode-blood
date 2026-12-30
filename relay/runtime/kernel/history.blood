@@ -1,6 +1,51 @@
 namespace relay.kernel
 
+@derive(Copy)
 priv struct HistoryCursor { index: i32, offset: i32 }
+
+@derive(Copy)
+priv struct HistoryRange { begin: i32, stop: i32, width: i32 }
+@derive(Copy)
+priv enum HistoryPlan { Invalid, Unavailable, Timestamp(u64), Original(u64), Range(HistoryRange), Search, Day }
+@derive(Copy)
+priv struct HistoryHit { row: u64, offset: i32 = 0 }
+
+// A direct id may name a reply. Range endpoints must both be visible roots.
+priv fn history_plan(headers: Vec<HistoryHeader>, turns: Vec<HistoryTurn>, name: str,
+    keys: Vec<str>, ids: Vec<str>, validDay: bool, validQuery: bool, cursor: Option<HistoryCursor>) -> HistoryPlan {
+    let date = name == "history_date"
+    let search = name == "history_search"
+    if !date && !search && name != "history_zoom" { return .Invalid }
+    for key in keys {
+        if key == "cursor" && cursor is .Some(_) { continue }
+        if key == "id" && !search { continue }
+        if key == "date" && date { continue }
+        if key == "query" && search { continue }
+        return .Invalid
+    }
+    if search { return if validQuery { .Search } else { .Invalid } }
+    if date && !keys.contains("id") { return if validDay { .Day } else { .Invalid } }
+    if ids.is_empty() || (date && (ids.len() != 1 || keys.len() != 1)) { return .Invalid }
+    if ids.len() == 1 {
+        for turn in turns {
+            for row in turn.rows {
+                if headers[row].id == ids[0] { return if date { .Timestamp(row) } else { .Original(row) } }
+            }
+        }
+        return .Unavailable
+    }
+    let first: i32 = -1
+    let last: i32 = -1
+    for i in 0..turns.len() {
+        let root = headers[turns[i].rows[0]].id
+        if root == ids[0] { first = i.to_i32() }
+        if root == ids[1] { last = i.to_i32() }
+    }
+    if first < 0 || last < first { return .Unavailable }
+    let width = span(last + 1 - first, 4)
+    if width > 1 && cursor is .Some(_) { return .Invalid }
+    .Range(HistoryRange { begin: first, stop: last + 1, width })
+}
 
 // Two canonical decimal fields, each bounded to nine digits before arithmetic.
 priv fn hist_cursor(raw: str) -> Option<HistoryCursor> {

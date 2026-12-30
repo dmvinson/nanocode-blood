@@ -16,18 +16,14 @@ priv fn excerpt(text: [u8], limit: u64, mut out: Vec<u8>) {
     out.push_bytes(text[right..])
 }
 
-// The host sends one NUL-separated, permission-filtered span. Fold adjacent
-// turns four at a time, preserving the same partitions used by zoom.
-priv fn compact(input: [u8], mut out: [u8]) -> i32 {
+// Fold adjacent authorized turns four at a time, using the zoom partitions.
+priv fn compact(lines: Vec<str>) -> str {
     let nodes = Vec.new<Vec<u8>>()
-    let start: u64 = 0
-    for i in 0..=input.len() {
-        if i == input.len() || input[i] == 0 {
-            let leaf = Vec.new<u8>()
-            excerpt(input[start..i], 512, mut leaf)
-            nodes.push(move leaf)
-            start = i + 1
-        }
+    for line in lines {
+        let leaf = Vec.new<u8>()
+        excerpt(line, 512, mut leaf)
+        for i in 0..leaf.len() { if leaf[i] < 32 { leaf[i] = 32 } }
+        nodes.push(move leaf)
     }
     while nodes.len() > 1 {
         let parents = Vec.new<Vec<u8>>()
@@ -44,7 +40,5 @@ priv fn compact(input: [u8], mut out: [u8]) -> i32 {
         }
         nodes = move parents
     }
-    if nodes[0].len() > out.len() { return -1 }
-    for i in 0..nodes[0].len() { out[i] = nodes[0][i] }
-    nodes[0].len().to_i32()
+    std.text.from_utf8_slice(nodes[0]) ?? ""
 }

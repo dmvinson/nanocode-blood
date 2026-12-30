@@ -1,6 +1,6 @@
 namespace relay.kernel
 
-priv fn ws_status_name(status: RunStatus) -> str {
+priv fn ws_status_name(status: relay.domain.RunStatus) -> str {
     match status {
         .Queued => "queued", .Running => "running", .Completed => "completed",
         .Cancelled => "cancelled", .Failed => "failed", .Waiting => "waiting",
@@ -30,15 +30,13 @@ priv fn ws_message(state: i32, id: str, thread: i32, author: i32, body: i32) -> 
     message
 }
 
-priv fn ws_plan(state: i32, cmd: i32, kind: RunKind, receipt: i32, task: i32, prior: i32) -> Decision needs { Values, Entropy, StorageRead } {
+priv fn ws_plan(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, task: i32, prior: i32) -> relay.domain.Decision needs { Values, Entropy, StorageRead } {
     let send = kind == .Send
     let create = send && receipt == 0
     let client = if send || kind == .Retry { field(cmd, "clientId") } else { "" }
     let thread = ws_find(get(state, "threads"), field(if send { cmd } else { task }, "threadId"))
     let bot = if send || kind == .Reassign { ws_find(get(state, "bots"), field(cmd, "botId")) } else { 0 }
-    let ids = get(thread, "botIds")
-    let members = Vec.new<str>()
-    for i in 0..Values.length(ids).to_u64() { members.push(text(Values.at(ids, i.to_i32()))) }
+    let members = text_list(get(thread, "botIds"))
     let original = if send && receipt > 1 { ws_find(get(state, "messages"), client, "clientId") } else { 0 }
     let file = if send { get(cmd, "attachment") } else { 0 }
     let old = get(original, "attachment")
@@ -54,16 +52,16 @@ priv fn ws_plan(state: i32, cmd: i32, kind: RunKind, receipt: i32, task: i32, pr
     let message = if create { uuid() } else { field(prior, "messageId") }
     let fresh = if receipt == 0 && kind != .Cancel { uuid() } else { "" }
     let step = get(prior, "step")
-    decide(RunCommand { kind, clientId: client, members, threadId: field(thread, "id"), botId: field(bot, "id"),
+    relay.domain.decide(relay.domain.RunCommand { kind, clientId: client, members, threadId: field(thread, "id"), botId: field(bot, "id"),
         units: if string_body { Values.length(body) } else { -1 }, blank: !string_body || !yes(Values.sync_trim(body)),
         attached: yes(file), validFile: ws_attachment(file), receiptId: field(receipt, "runId"),
         receiptBot: field(receipt, "botId"), originalThread: field(original, "threadId"), samePayload: same,
-        status: read_status<RunStatus>(task), invoking: prior > 1 && yes(kv("invoking:$id")), attempt: field(prior, "attempt"),
+        status: read_status<relay.domain.RunStatus>(task), invoking: prior > 1 && yes(kv("invoking:$id")), attempt: field(prior, "attempt"),
         ledger: field(prior, "ledger"), step: if step > 1 { .Some(num(step).to_u64()) } else { .None },
         runId: id, messageId: message, fresh })
 }
 
-priv fn ws_run(state: i32, cmd: i32, kind: RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
+priv fn ws_run(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
     let send = kind == .Send
     let stage = match kind { .Send => "send", .Retry => "retry", .Cancel => "cancel", .Reassign => "reassign" }
     let id = if receipt > 1 { field(receipt, "runId") } else if send { "" } else { field(cmd, "runId") }
@@ -83,7 +81,7 @@ priv fn ws_run(state: i32, cmd: i32, kind: RunKind, receipt: i32, request: i32, 
             let patch = parse(std.json.encode(change.patch))
             let client = field(cmd, "clientId")
             if send {
-                let mid = field(a, "messageId")
+                let mid = change.assignment.messageId
                 let thread = get(cmd, "threadId")
                 let message = ws_message(state, mid, thread, js("user"), get(cmd, "text"))
                 put(message, "clientId", get(cmd, "clientId"))
@@ -96,9 +94,6 @@ priv fn ws_run(state: i32, cmd: i32, kind: RunKind, receipt: i32, request: i32, 
                     setstr(meta, "data", "")
                     put(message, "attachment", meta)
                 } else { put(message, "attachment", 0) }
-                put(patch, "id", get(a, "id"))
-                put(patch, "messageId", get(a, "messageId"))
-                put(patch, "threadId", thread)
                 Values.push(get(state, "runs"), patch)
             } else {
                 if task <= 1 || prior <= 1 { return host_error("Missing run assignment") }
@@ -111,27 +106,27 @@ priv fn ws_run(state: i32, cmd: i32, kind: RunKind, receipt: i32, request: i32, 
                 .Some(value) => save("client:$client", parse(std.json.encode(value))),
                 .None => {},
             }
-            if change.wake { save(field(a, "id"), a) }
+            if change.wake { save(change.assignment.id, a) }
             let auth = Values.sync_header(request, js("X-Relay-Auth-Ms"))
             if auth > 1 { record("auth", "ok", a, Values.numeric(auth), started) }
             record(stage, ws_status_name(change.patch.status), a)
             if change.patch.status == .Cancelled { checkpoint() }
-            ws_run_commit(state, field(a, "id"), run_action(kind), field(a, "attempt"))
+            ws_run_commit(state, change.assignment.id, relay.domain.run_action(kind), change.assignment.attempt)
             ws_reply(state, change.wake, change.stop)
         },
     }
 }
 
-priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let cmd = Streams.wait_json(request)
     if cmd <= 1 { return problem(400, "Invalid command") }
     let kind = field(cmd, "type")
-    if !allowed(kind, ws_fixtures()) { return problem(400, "Invalid command") }
+    let .Some(tag) = allowed(kind, ws_fixtures()) else { return problem(400, "Invalid command") }
     let state = workspace_state()
-    let add = kind == "pack.add" || kind == "expense.add"
+    let add = tag == .AddItem || tag == .AddExpense
     let client = get(cmd, "clientId")
     let receipt: i32 = 0
-    if kind == "run.retry" || ((kind == "message.send" || add) && client != 0) {
+    if tag == .Retry || ((tag == .Send || add) && client != 0) {
         if !is_string(client) || !yes(Values.sync_trim(client)) || Values.length(client) > 200 || !yes(Values.sync_wellFormed(client)) {
             return problem(400, "Invalid clientId")
         }
@@ -142,15 +137,11 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Plugins, C
             return problem(409, "clientId already used")
         }
     }
-    let run: Option<RunKind> = match kind {
-        "message.send" => .Some(.Send), "run.retry" => .Some(.Retry),
-        "run.cancel" => .Some(.Cancel), "run.reassign" => .Some(.Reassign), _ => .None,
-    }
-    if run is .Some(op) {
+    if relay.protocol.run_kind(tag) is .Some(op) {
         return ws_run(state, cmd, op, receipt, request, started)
     }
     let wake = false
-    if kind == "executor.read" {
+    if tag == .Read {
         let thread = ws_find(get(state, "threads"), field(cmd, "threadId"))
         let ids = get(thread, "botIds")
         if thread <= 1 || Values.length(ids) != 1 || field(thread, "id") != text(Values.at(ids, 0)) { return problem(403, "Select a private conversation") }

@@ -1,14 +1,14 @@
 namespace relay.kernel
 
-priv fn allowed(kind: str, fixtures: bool) -> bool {
-    for command in ["bot.create", "bot.update", "group.create", "message.send", "run.cancel", "run.reassign", "run.retry",
-        "memory.add", "memory.share", "memory.revoke"] { if command == kind { return true } }
-    if !fixtures { return false }
-    for command in ["executor.read", "pack.create", "pack.add", "pack.remove", "pack.toggle", "trip.select",
-        "expense.add", "expense.remove", "note.edit", "send.propose", "approval.decide", "send.simulate"] {
-        if command == kind { return true }
+priv fn allowed(kind: str, fixtures: bool) -> Option<relay.protocol.RowCommand> {
+    let .Some(tag) = relay.protocol.command_tag(kind) else { return .None }
+    match tag {
+        .CreateBot | .UpdateBot | .CreateGroup | .Send | .Cancel | .Reassign | .Retry |
+        .Remember | .Share | .Revoke => .Some(tag),
+        .Connect | .Disconnect | .Refresh | .Grant | .Call | .Decide => .None,
+        .Read | .Pack | .AddItem | .RemoveItem | .Toggle | .SelectTrip | .AddExpense |
+        .RemoveExpense | .Edit | .Propose | .Approve | .Simulate => if fixtures { .Some(tag) } else { .None },
     }
-    false
 }
 
 priv fn launcher(fixtures: bool) -> i32 needs { Values } {
@@ -23,7 +23,7 @@ priv fn launcher(fixtures: bool) -> i32 needs { Values } {
     result
 }
 
-priv fn initial_state(fixtures: bool) -> i32 needs { Values, Plugins, Entropy } {
+priv fn initial_state(fixtures: bool) -> i32 needs { Values, Entropy } {
     let state = obj()
     put(state, "revision", int(0))
     put(state, "bots", parse("[{\"id\":\"scout\",\"name\":\"Scout\"},{\"id\":\"writer\",\"name\":\"Writer\"}]"))
@@ -42,10 +42,23 @@ priv fn initial_state(fixtures: bool) -> i32 needs { Values, Plugins, Entropy } 
     state
 }
 
-priv fn hist_dispatch(state: i32, cmd: i32, uid: str = "") -> i32 needs { Values, Plugins } {
+@derive(std.Json)
+priv struct AppInput { records: relay.domain.Records, command: relay.domain.Command }
+
+priv fn app_records(state: i32) -> i32 needs { Values } {
     let records = Values.sync_assign(obj(), state)
     for key in ["revision", "messages", "runs"] { Values.remove(records, key) }
+    records
+}
+
+priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Values, Entropy } {
     let kind = field(cmd, "type")
+    if kind == "note.edit" && !is_string(get(cmd, "text")) { return host_error("Missing note") }
+    if kind == "bot.update" && (!is_string(get(cmd, "instructions")) || !is_string(get(cmd, "model"))) {
+        return host_error("Missing bot settings")
+    }
+    let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
+    let records = app_records(state)
     let command = obj()
     for key in ["name", "itemId", "campId", "text", "botId", "memoryId", "approvalId", "label", "expenseId"] {
         setstr(command, key, "")
@@ -55,7 +68,7 @@ priv fn hist_dispatch(state: i32, cmd: i32, uid: str = "") -> i32 needs { Values
     let _ = Values.sync_assign(command, cmd)
     Values.remove(command, "type")
     put(command, "kind", get(cmd, "type"))
-    setstr(command, "uid", uid)
+    setstr(command, "uid", if creates { uuid() } else { "" })
     if kind == "pack.add" {
         if !is_string(get(cmd, "label")) { return host_error("Invalid packing list") }
         put(command, "label", Values.sync_trim(get(cmd, "label")))
@@ -81,23 +94,16 @@ priv fn hist_dispatch(state: i32, cmd: i32, uid: str = "") -> i32 needs { Values
     let input = obj()
     put(input, "records", records)
     put(input, "command", command)
-    let result = Plugins.sync_plugin(input)
-    if result < 0 { return result }
-    if is_string(result) { return -Values.sync_error(result) }
-    result
-}
-
-priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Values, Plugins, Entropy } {
-    let kind = field(cmd, "type")
-    if kind == "note.edit" && !is_string(get(cmd, "text")) { return host_error("Missing note") }
-    if kind == "bot.update" && (!is_string(get(cmd, "instructions")) || !is_string(get(cmd, "model"))) {
-        return host_error("Missing bot settings")
+    let raw = json(input)
+    let data = try { std.json.decode<AppInput>(raw)? } catch {
+        std.json.Bad { .. } => return host_error("Invalid plugin response")
     }
-    let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
-    let result = hist_dispatch(state, cmd, if creates { uuid() } else { "" })
-    if result < 0 { return result }
-    if is_array(result) { return host_error("Unknown command") }
-    Values.sync_assign(state, result)
+    let error = relay.domain.apply(mut data.records, data.command)
+    if !error.is_empty() { return host_error(error) }
+    let result = std.json.encode(data.records)
+    // Keep the former dispatcher’s byte limit for legacy responses.
+    if result.len() > 10240 + 2 * raw.len() { return host_error("Invalid plugin response") }
+    Values.sync_assign(state, parse(result))
 }
 
 priv fn hist_has(values: i32, id: str) -> bool needs { Values } {
@@ -107,7 +113,7 @@ priv fn hist_has(values: i32, id: str) -> bool needs { Values } {
     false
 }
 
-priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values, Plugins } {
+priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values } {
     let context = obj()
     let memories = arr()
     let grants = arr()
@@ -119,18 +125,12 @@ priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values
         let room = Values.at(threads, i)
         if field(room, "id") == threadId && hist_has(get(room, "botIds"), botId) {
             put(context, "member", flag(true))
-            let cmd = obj()
-            setstr(cmd, "type", "recall")
-            setstr(cmd, "name", threadId)
-            setstr(cmd, "botId", botId)
-            let facts = hist_dispatch(state, cmd)
-            if facts < 0 { return facts }
-            if !is_array(facts) { return host_error("Invalid memory result") }
-            for j in 0..Values.length(facts) {
-                let fact = Values.at(facts, j)
-                Values.push(memories, get(fact, "text"))
-                let grant = field(fact, "grantId")
-                if !grant.is_empty() && !hist_has(grants, grant) { Values.push(grants, get(fact, "grantId")) }
+            let records = try { std.json.decode<relay.domain.Records>(json(app_records(state)))? } catch {
+                std.json.Bad { .. } => return host_error("Invalid plugin response")
+            }
+            for fact in relay.domain.recall(records, threadId, botId) {
+                Values.push(memories, js(fact.text))
+                if !fact.grantId.is_empty() && !hist_has(grants, fact.grantId) { Values.push(grants, js(fact.grantId)) }
             }
             break
         }

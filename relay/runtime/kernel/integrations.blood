@@ -1,7 +1,7 @@
 namespace relay.kernel
 
 @export("relay_mcp_execute")
-pub fn handle_mcp(cmd: i32, bots: i32, redirect: i32, key: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+pub fn handle_mcp(cmd: i32, bots: i32, redirect: i32, key: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     mcp_execute(cmd, bots, text(redirect), text(key), 0)
 }
 
@@ -20,12 +20,12 @@ pub fn handle_begin(target: i32, redirect: i32) -> i32 needs { Values, Clock, En
 pub fn handle_complete(pending: i32, callbackUrl: i32) -> i32 needs { Values, Clock, Network, Streams } { mcp_complete(pending, text(callbackUrl)) }
 
 @export("relay_app_apply")
-pub fn handle_apply(state: i32, cmd: i32) -> i32 needs { Values, Plugins, Entropy } { app_apply(state, cmd) }
+pub fn handle_apply(state: i32, cmd: i32) -> i32 needs { Values, Entropy } { app_apply(state, cmd) }
 @export("relay_allowed")
-pub fn handle_allowed(kind: i32, fixtures: i32) -> i32 needs { Values } { flag(allowed(text(kind), yes(fixtures))) }
+pub fn handle_allowed(kind: i32, fixtures: i32) -> i32 needs { Values } { flag(allowed(text(kind), yes(fixtures)) is .Some(_)) }
 
 @export("relay_history_search")
-pub fn handle_search(state: i32, thread: i32, bot: i32, args: i32) -> i32 needs { Values, Plugins } {
+pub fn handle_search(state: i32, thread: i32, bot: i32, args: i32) -> i32 needs { Values } {
     let context = context_for(state, text(thread), text(bot))
     if context < 0 { return context }
     let turns = hist_turns(state, context, text(thread), Values.length(get(state, "messages")), 0)

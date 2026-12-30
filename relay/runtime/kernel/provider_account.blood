@@ -1,7 +1,21 @@
 namespace relay.kernel
 
-priv fn provider_key(tool: i32) -> str needs { Values } {
-    json(provider_args(get(tool, "connectionId"), get(tool, "name")))
+priv struct ProviderGrant {
+    key: str, history: bool, name: str, connection: str, description: str, schema: str,
+}
+
+// A resume keeps the original slot numbers but can only bind current grants.
+priv fn provider_tools(aliases: Vec<str>, grants: Vec<ProviderGrant>) -> Map<str, u64> {
+    let tools = Map.new<str, u64>()
+    for i in 0..aliases.len() {
+        for j in 0..grants.len() {
+            if grants[j].key != aliases[i] { continue }
+            let alias = if grants[j].history { grants[j].name.clone() } else { "mcp_${i}" }
+            tools.insert(move alias, j)
+            break
+        }
+    }
+    move tools
 }
 
 // Only object keys are sorted. Arrays retain their order, including nested arrays.
@@ -26,13 +40,62 @@ priv fn provider_result(history: i32, id: i32, value: i32) needs { Values } {
     Values.push(history, parse(tardigrade.model.openai_responses_encode_message(result)))
 }
 
+priv enum Proposal { Answer, Invoke { call: tardigrade.agent.ToolCall }, Reject { message: str } }
+
+// Parallel calls take precedence over errors in either individual call.
+priv fn provider_proposal(reply: ProviderReply, label: str, prior: Vec<str>) -> Proposal {
+    let selected: Option<u64> = .None
+    for i in 0..reply.output.len() {
+        let calling = match reply.output[i] {
+            .Original { item } => string_field(item, "type") == "function_call",
+            .Text { .. } => false,
+            .Call { .. } => true,
+        }
+        if calling {
+            if selected.is_some() { return .Reject { message: "Unexpected parallel calls" } }
+            selected = .Some(i)
+        }
+    }
+    let .Some(index) = selected else {
+        if !reply.shown { return .Reject { message: "Empty ${label} reply" } }
+        return .Answer
+    }
+    let invalid = "Invalid ${label} tool call"
+    let call = match reply.output[index] {
+        .Original { item } => {
+            let scope = member(item, "namespace")
+            if !scope.is_null() && (scope.as_str() ?? "") != "relay" { return .Reject { message: "Unknown tool namespace" } }
+            let .Some(name) = member(item, "name").as_str() else { return .Reject { message: move invalid } }
+            let .Some(arg) = member(item, "arguments").as_str() else { return .Reject { message: move invalid } }
+            tardigrade.agent.ToolCall { id: string_field(item, "call_id"), name: name.clone(), arg: arg.clone() }
+        }
+        .Call { id, name, args } => {
+            let .Some(alias) = name.as_str() else { return .Reject { message: move invalid } }
+            tardigrade.agent.ToolCall { id: id.as_str() ?? "", name: alias.clone(), arg: args.clone() }
+        }
+        .Text { .. } => return .Answer,
+    }
+    if provider_blank(call.id) { return .Reject { message: move invalid } }
+    if prior.contains(call.id) { return .Reject { message: "Duplicate call ID" } }
+    .Invoke { call: move call }
+}
+
 priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
     let granted = get(input, "tools")
+    let grants = Vec.new<ProviderGrant>()
+    for i in 0..Values.length(granted) {
+        let tool = Values.at(granted, i)
+        grants.push(ProviderGrant {
+            key: json(provider_args(get(tool, "connectionId"), get(tool, "name"))),
+            history: field(tool, "connectionId") == "relay:history", name: field(tool, "name"),
+            connection: field(tool, "connection"), description: field(tool, "description"), schema: json(get(tool, "inputSchema")),
+        })
+    }
     let model = if yes(get(input, "model")) { field(input, "model") } else { "gpt-6.3-astra" }
     let turn = obj()
     if get(input, "continuation") == 0 {
         let aliases = arr()
-        for i in 0..Values.length(granted) { Values.push(aliases, js(provider_key(Values.at(granted, i)))) }
+        for i in 0..grants.len() { Values.push(aliases, js(grants[i].key)) }
         setstr(turn, "model", model)
         put(turn, "aliases", aliases)
         put(turn, "history", arr())
@@ -41,7 +104,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
         turn = parse(field(input, "continuation"))
         if !is_array(get(turn, "history")) || !is_array(get(turn, "aliases")) || !is_array(get(turn, "seen")) { return host_error("Invalid resume") }
         let pinned = get(turn, "model") > 1
-        match continuation(pinned, model.contains(":"), yes(get(turn, "pending")),
+        match relay.domain.continuation(pinned, model.contains(":"), yes(get(turn, "pending")),
             is_string(get(input, "toolResult")), Values.length(get(turn, "seen"))) {
             .Invalid => { return host_error("Invalid resume") }
             .InvalidProvider => { return host_error("Invalid provider or model") }
@@ -51,31 +114,22 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
         provider_result(get(turn, "history"), get(turn, "pending"), get(input, "toolResult"))
         Values.remove(turn, "pending")
     }
-    let parts = Values.sync_match(js(model), js("^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$"), 0)
-    if !yes(parts) { return host_error("Invalid provider or model") }
-    let account = match text(Values.at(parts, 1)) {
-        "zen" => Provider.Zen, "anthropic" => Provider.Claude, "" => Provider.ChatGPT,
+    let .Some(route) = relay.protocol.dispatch_model(model) else { return host_error("Invalid provider or model") }
+    let account = match route.provider {
+        "zen" => Provider.Zen, "anthropic" => Provider.Claude, "chatgpt" => Provider.ChatGPT,
         _ => { return host_error("Invalid provider or model") }
     }
     let label = provider_label(account)
-    let tools = obj()
-    let aliases = get(turn, "aliases")
-    for i in 0..Values.length(aliases) {
-        let key = text(Values.at(aliases, i))
-        for j in 0..Values.length(granted) {
-            let tool = Values.at(granted, j)
-            if provider_key(tool) != key { continue }
-            let name = if field(tool, "connectionId") == "relay:history" { field(tool, "name") } else { "mcp_${i}" }
-            put(tools, name, tool)
-            break
-        }
-    }
+    let tools = provider_tools(text_list(get(turn, "aliases")), grants)
     let history = get(turn, "history")
+    let prior = Vec.new<str>()
+    for i in 0..Values.length(history) { prior.push(field(Values.at(history, i), "call_id")) }
     let messages = provider_messages(input)
     if messages < 0 { return messages }
     if !yes(Environment.sync_bound(js("CREDENTIALS"))) { return provider_reconnect(mut run, account) }
     let graph = tardigrade.Graph.new()
-    let agent = tardigrade.agent.build_agent(mut graph, provider_program(input, tools))
+    let program = provider_program(field(input, "bot"), field(input, "instructions"), tools, grants)
+    let agent = tardigrade.agent.build_agent(mut graph, program)
     let _ = graph.send(agent.messages, tardigrade.agent.Event.MessageReceived { text: field(input, "prompt") })
     while true {
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
@@ -87,38 +141,23 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
             else { rpc("CREDENTIALS", "chatgpt", "apiKey", provider_args(js(provider_id(account)))) }
         if token < 0 { return token }
         if !yes(token) { return provider_reconnect(mut run, account) }
-        let body = provider_body(account, Values.at(parts, 2), inference, messages, history)
+        let body = provider_body(account, js(route.model), inference, messages, history)
         if body < 0 { return body }
-        let reply = ProviderReply { output: arr(), partial: arr(), reasoning: arr(), id: arr(), name: arr(), args: arr() }
+        let reply = ProviderReply {}
         let start = Values.length(run.fragments)
         let result = provider_step(mut run, mut reply, account, token, body)
         if result < 0 { return result }
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
-        let output = reply.output
-        let call: i32 = 0
-        for i in 0..Values.length(output) {
-            let item = Values.at(output, i)
-            if field(item, "type") == "function_call" {
-                if call != 0 { return host_error("Unexpected parallel calls") }
-                call = item
-            }
-        }
         let content = text(Values.sync_join(Values.sync_slice(run.fragments, int(start), 0), js("")))
-        if call == 0 {
-            if !reply.shown { return host_error("Empty ${label} reply") }
-            let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned { text: move content, tool_calls: [] })
-            return 0
+        let proposed = match provider_proposal(reply, label, prior) {
+            .Reject { message } => return host_error(message),
+            .Answer => {
+                let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned { text: move content, tool_calls: [] })
+                return 0
+            }
+            .Invoke { call } => call.clone(),
         }
-        if get(call, "namespace") > 1 && field(call, "namespace") != "relay" { return host_error("Unknown tool namespace") }
-        let id = get(call, "call_id")
-        let raw = get(call, "arguments")
-        if !is_string(id) || !yes(Values.sync_trim(id)) || !is_string(get(call, "name")) || !is_string(raw) {
-            return host_error("Invalid ${label} tool call")
-        }
-        for i in 0..Values.length(history) {
-            if field(Values.at(history, i), "call_id") == text(id) { return host_error("Duplicate call ID") }
-        }
-        let proposed = tardigrade.agent.ToolCall { id: text(id), name: field(call, "name"), arg: text(raw) }
+        let id = js(proposed.id)
         let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned {
             text: move content, tool_calls: [move proposed],
         })
@@ -128,21 +167,19 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
             catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid tool request") }
         let args = parse(dispatch.call.arg)
         if !is_object(args) { return host_error("Invalid tool arguments") }
-        let tool = get(tools, dispatch.call.name)
-        if tool <= 1 { return host_error("Invalid ${label} tool call") }
-        let read = field(tool, "connectionId") == "relay:history"
+        let .Some(slot) = tools.lookup(dispatch.call.name) else { return host_error("Invalid ${label} tool call") }
+        let tool = Values.at(granted, slot.to_i32())
+        let read = grants[slot].history
         if read && get(turn, "reads") <= 1 { put(turn, "reads", arr()) }
         let seen = get(turn, if read { "reads" } else { "seen" })
-        let key = json(provider_args(js(provider_key(tool)), provider_sorted(args)))
-        let duplicate = false
-        for i in 0..Values.length(seen) { if text(Values.at(seen, i)) == key { duplicate = true } }
-        match tool_call(read, Values.length(seen), duplicate) {
+        let key = json(provider_args(js(grants[slot].key), provider_sorted(args)))
+        match relay.domain.tool_call(read, Values.length(seen), text_list(seen).contains(key)) {
             .Limit => { return host_error("Tool call limit reached") }
             .Duplicate => { return host_error("Duplicate tool call") }
             .Allow => {}
         }
         Values.push(seen, js(key))
-        for i in 0..Values.length(output) { Values.push(history, Values.at(output, i)) }
+        provider_history(history, reply, account, dispatch.call, args, mut prior)
         let request = provider_invoke(mut run, tool, args)
         if request < 0 { return request }
         if field(request, "status") == "pending" {

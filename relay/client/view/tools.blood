@@ -11,8 +11,8 @@ priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
     rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
     rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
     if r.status == "pending" {
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(relay.protocol.RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(relay.protocol.RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
     }
     if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
 }
@@ -27,7 +27,7 @@ priv fn connections(mut v: Screen, s: State) {
     if s.mcp.fixtures {
         if s.mcp.connections.is_empty() {
             v.rows.push(Row { kind: "info", title: "Try a demo server", detail: "Discover weather and post_note. Both run locally with simulated data. No credentials needed." })
-            v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: .Some(RowCommand.Connect) } })
+            v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: .Some(relay.protocol.RowCommand.Connect) } })
         }
     } else {
         v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
@@ -44,8 +44,8 @@ priv fn inspect(mut v: Screen, req: Request) {
         v.title = c.name.clone()
         if req.tool == "" {
             v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
-            v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(RowCommand.Refresh), connectionId: c.id.clone() } })
-            v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(RowCommand.Disconnect), connectionId: c.id.clone() } })
+            v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(relay.protocol.RowCommand.Refresh), connectionId: c.id.clone() } })
+            v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(relay.protocol.RowCommand.Disconnect), connectionId: c.id.clone() } })
             for j in 0..c.tools.len() {
                 let t = c.tools[j]
                 v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
@@ -65,10 +65,10 @@ priv fn inspect(mut v: Screen, req: Request) {
                 for k in 0..s.bots.len() {
                     let b = s.bots[k]
                     let mode = modes.lookup(b.id) ?? "off"
-                    v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(RowCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
+                    v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(relay.protocol.RowCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
                     if mode != "off" {
                         let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
-                        let call = Action { op: .Some(RowCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
+                        let call = Action { op: .Some(relay.protocol.RowCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
                         v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
                     }
                 }

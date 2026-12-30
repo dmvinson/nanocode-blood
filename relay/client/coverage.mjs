@@ -12,9 +12,10 @@ const domains = WebAssembly.Module.exports(module).map(e => e.name)
   .filter(name => name.startsWith('relay_') && !['relay_view', 'relay_sync', 'relay_diagnostic_hint'].includes(name))
   .map(name => name.slice(6)).sort()
 const symbols = blood(import.meta.dirname, 'map', 'relay.view', '--kind', 'type', '--all', '--names')
-  .filter(t => t.kind === 'enum' && /(?:\.RowCommand|Event|Action|Capability)$/.test(t.name)).map(t => t.name)
+  .filter(t => t.kind === 'enum' && /(?:Event|Action|Capability)$/.test(t.name)).map(t => t.name)
+symbols.push('relay.protocol.RowCommand')
 const variants = new Map(blood(import.meta.dirname, 'show', ...symbols).items.map(({ name, text }) =>
-  [name.slice('relay.view.'.length), inventory(name, text)]))
+  [name.split('.').at(-1), inventory(name, text)]))
 check(variants.size === symbols.length && variants.has('RowCommand'), 'Incomplete client inventory')
 const enums = [...variants.keys()]
 const declared = enums.filter(name => name.endsWith('Event')).map(name => name.slice(0, -5).toLowerCase()).sort()

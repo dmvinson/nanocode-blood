@@ -1,0 +1,198 @@
+namespace relay.kernel
+
+// The simulated devices exchange only the public wire projection. Durable
+// storage retains the encoded image, never the live graph or a borrowed row.
+@derive(std.Json)
+priv struct Submitted { @std.Json(rename: "type") tag: relay.protocol.RowCommand, threadId: str, botId: str, text: str, clientId: str = "" }
+@derive(std.Json)
+priv struct Bound { command: Submitted }
+@derive(std.Json)
+priv struct Enqueued { send: str, outbox: Vec<Submitted>, command: Option<Submitted> }
+@derive(std.Json)
+priv struct DeviceAction { @std.Json(rename: "type") tag: relay.protocol.RowCommand, runId: str = "", requestId: str = "", approve: bool = false }
+@derive(std.Json)
+priv struct DeviceReply { command: DeviceAction }
+@derive(std.Json)
+priv struct Seen { apply: bool, accepted: bool, confirmed: Vec<str> }
+@derive(std.Json)
+priv struct NativeControl { title: str, @std.Json(raw: true) action: str }
+@derive(std.Json)
+priv struct NativeScreen { rows: Vec<NativeControl> }
+
+priv fn tap(snapshot: str, page: str, title: str) -> str {
+    let screen = relay.view.view_json("{\"state\":$snapshot,\"page\":\"$page\",\"thread\":\"scout\"}")
+    let controls = try { std.json.decode<NativeScreen>(screen)? } catch { std.json.Bad { .. } => return "" }
+    for row in controls.rows {
+        if row.title == title { return relay.view.forms_json("{\"event\":\"submit\",\"action\":${row.action}}") }
+    }
+    ""
+}
+
+priv fn native_snapshot(revision: u64, row: relay.domain.RunPatch, sent: Submitted, requests: str = "[]", answer: str = "") -> str {
+    let snapshot = r#"{"bots":[{"id":"scout","name":"Scout"}],"threads":[{"id":"scout","name":"Scout","botIds":["scout"]}],"pack":[],"expenses":[],"campId":"","camps":[],"memories":[],"approvals":[],"note":"","runs":["#
+    snapshot.push(std.json.encode(row))
+    snapshot.push("],\"revision\":$revision,\"mcp\":{\"requests\":$requests},\"messages\":[")
+    snapshot.push(r#"{"author":"user","threadId":"scout","id":"prompt","text":"#)
+    snapshot.push(std.json.encode(sent.text))
+    snapshot.push(",\"clientId\":")
+    snapshot.push(std.json.encode(sent.clientId))
+    if !answer.is_empty() {
+        snapshot.push(r#"},{"author":"scout","threadId":"scout","id":"answer","replyTo":"prompt","text":"#)
+        snapshot.push(std.json.encode(answer))
+    }
+    snapshot.push("}]}")
+    move snapshot
+}
+
+priv fn restart_after(actor: WsActor, action: relay.domain.WsAction, attempt: str = "") -> WsActor {
+    let live = actor.clone()
+    let image = advance_workspace(mut live, [WsMove { index: 0, action, attempt: attempt.clone() }])
+    restore_workspace(WsControl { revision: 0, slots: [] }, .Some(ws_encode(image)))
+}
+
+priv fn native_status(actor: WsActor, revision: u64) -> relay.domain.RunStatus needs { std.test.Asserts } {
+    let .Some(control) = ws_control(actor) else { std.test.fail_msg("missing workspace"); return .Failed }
+    assert control.revision == revision && control.slots.len() == 1
+    slot_status(control.slots[0])
+}
+
+test "two devices resume a conversation after lost delivery" (seed: u64, mut tape: std.Tape) {
+    let device = if tape.bool() { "phone" } else { "web" }
+    let id = "$device-$seed"
+    let raw = r#"{"event":"submit","kind":"compose","action":{"type":"message.send","threadId":"scout"},"recipients":["scout"],"text":"Survey"}"#
+    let bound = std.json.decode<Bound>(relay.view.forms_json(raw))?
+    let cmd = bound.command.clone()
+    cmd.clientId = id.clone()
+    let intent = std.json.encode(cmd)
+    let apple = device == "phone"
+    let enqueue = relay.view.drafts_json("{\"event\":\"enqueue\",\"apple\":$apple,\"intent\":$intent}")
+    let queue = std.json.decode<Enqueued>(enqueue)?
+    assert queue.send == id && queue.outbox.len() == 1
+    let .Some(sent) = queue.command else { std.test.fail_msg("missing wire command"); return }
+    assert std.json.encode(sent) == intent
+    let .Some(kind) = relay.protocol.run_kind(cmd.tag) else { std.test.fail_msg("invalid command"); return }
+    let facts = relay.domain.RunCommand { kind, clientId: queue.send.clone(), threadId: cmd.threadId.clone(),
+        botId: cmd.botId.clone(), members: ["scout"], units: cmd.text.len().to_i32(), blank: cmd.text.is_empty(),
+        runId: "run", messageId: "prompt", fresh: "first", status: .None, step: .None, invoking: false }
+    let .Commit(change) = relay.domain.decide(facts) else { std.test.fail_msg("send rejected"); return }
+    let .Some(receipt) = change.receipt else { std.test.fail_msg("missing receipt"); return }
+    let initial = restore_workspace(WsControl { revision: 0, slots: [] }, .None)
+    let actor = restart_after(initial, relay.domain.run_action(kind), change.assignment.attempt)
+    assert native_status(actor, 1) == .Queued
+    assert actor.graph.pending_effects()[0].pos.port == "first"
+
+    // Lose the acknowledgement, restore the outbox and retry before or after claim.
+    let outbox = std.json.encode(queue.outbox)
+    let lost = std.json.decode<Seen>(relay.view.sync_json("{\"status\":0,\"chat\":true,\"clientId\":\"$id\",\"outbox\":$outbox}"))?
+    assert !lost.apply && !lost.accepted && lost.confirmed.is_empty()
+    let restored = std.json.decode<Enqueued>(relay.view.drafts_json("{\"event\":\"restore\",\"apple\":$apple,\"outbox\":$outbox}"))?
+    let saved = std.json.encode(restored.outbox)
+    let retry = std.json.decode<Enqueued>(relay.view.drafts_json("{\"event\":\"enqueue\",\"apple\":$apple,\"retry\":true,\"intent\":$intent,\"outbox\":$saved}"))?
+    assert retry.send == id && retry.outbox.len() == 1
+    let .Some(resent) = retry.command else { std.test.fail_msg("missing retry"); return }
+    assert std.json.encode(resent) == intent
+    let early = tape.bool()
+    if !early { actor = restart_after(actor, .Start) }
+    facts.receiptId = receipt.runId.clone()
+    facts.receiptBot = receipt.botId.clone()
+    facts.originalThread = change.patch.threadId.clone()
+    facts.samePayload = restored.outbox[0].text == cmd.text
+    facts.status = .Some(native_status(actor, if early { 1 } else { 2 }))
+    let .Replay(replay) = relay.domain.decide(facts) else { std.test.fail_msg("duplicate commit"); return }
+    assert replay.wake == early && replay.replay == change.assignment.id
+    if early { actor = restart_after(actor, .Start) }
+    assert native_status(actor, 2) == .Running
+
+    // Fork at claim: the other device cancels while generation is in flight.
+    let row = change.patch.clone()
+    row.status = native_status(actor, 2)
+    let running = native_snapshot(2, row, sent)
+    let cancel = std.json.decode<DeviceReply>(tap(running, "chat", "Cancel"))?
+    let .Some(cancelKind) = relay.protocol.run_kind(cancel.command.tag) else { std.test.fail_msg("missing cancellation"); return }
+    let stop = relay.domain.RunCommand { kind: cancelKind, runId: cancel.command.runId.clone(), members: [],
+        status: .Some(native_status(actor, 2)), invoking: false, attempt: change.assignment.attempt.clone(), step: .None }
+    let .Commit(cancelled) = relay.domain.decide(stop) else { std.test.fail_msg("cancel rejected"); return }
+    assert cancelled.stop == "first" && cancelled.assignment.id == change.assignment.id
+    let stopped = restart_after(actor, relay.domain.run_action(cancelKind))
+    assert native_status(stopped, 3) == .Cancelled && stopped.graph.pending_effects().is_empty()
+    assert relay.domain.publish(.Some(native_status(stopped, 3)), true, false, false, false) is .Stale
+
+    let script = std.json.decode<relay.schedules.LlmRequest>(r#"{"cursor":0,"script":[{"prompt":"Survey","tool":"post","id":"call"},{"callId":"call","result":"sent","chunks":["Recorded"]}],"tools":[{"name":"post"}]}"#)?
+    script.prompt = .Some(cmd.text.clone())
+    let call = relay.schedules.respond(script)
+    assert call.tool == "post" && call.next == 1
+    let .Commit(wait, _) = relay.domain.publish(.Some(native_status(actor, 2)), true, true, false, false) else { std.test.fail_msg("expected approval"); return }
+    actor = restart_after(actor, wait)
+    assert native_status(actor, 3) == .Waiting
+    assert relay.domain.resume(.Some(.Pending), false) == .Wait
+    row.status = native_status(actor, 3)
+    let requests = "[{\"id\":\"${call.id}\",\"connectionId\":\"notes\",\"botId\":\"scout\",\"tool\":\"${call.tool}\",\"args\":${call.args},\"status\":\"pending\"}]"
+    let waiting = native_snapshot(3, row, sent, requests)
+    let consent = std.json.decode<DeviceReply>(tap(waiting, "approvals", "Approve and run"))?
+    assert consent.command.tag == .Decide && consent.command.approve && consent.command.requestId == call.id
+    let access = McpAccess { knownBot: true, tool: .Writable, current: .Some(.Ask) }
+    let revoke = McpAccess { knownBot: true, tool: .Writable, current: .None }
+    let approve = Option.Some(consent.command.approve)
+    assert mcp_admit(revoke, .Some(.Pending), approve) is .Denied
+    let .Accept(marker) = mcp_admit(access, .Some(.Pending), approve) else { std.test.fail_msg("dispatch rejected"); return }
+    assert mcp_admit(access, .Some(marker), approve) is .NotPending
+    let completed = relay.domain.approval(marker, .Received)
+    assert relay.domain.resume(completed, false) == .Resume
+    actor = restart_after(actor, .Resume, "second")
+    assert native_status(actor, 4) == .Queued && actor.graph.pending_effects()[0].pos.port == "second"
+    actor = restart_after(actor, .Start)
+    assert relay.domain.publish(.Some(native_status(actor, 5)), false, false, false, false) is .Stale
+    script.cursor = call.next
+    script.callId = .Some(call.id.clone())
+    script.previousId = .Some(call.id.clone())
+    script.result = .Some("sent")
+    let (run, state) = restore_run(.None)
+    let pending = run.pending_effects()
+    assert pending[0].pos.port == "generate"
+    let reply = relay.schedules.respond(script)
+    assert reply.next == 2 && reply.chunks.len() == 1
+    // Pass the scripted reply through the production stream reducer. Only a
+    // terminal frame can settle generation, even when text is already visible.
+    let part = std.json.encode(reply.chunks[0])
+    let account: Provider = if tape.bool() { .ChatGPT } else if tape.bool() { .Zen } else { .Claude }
+    let frames: Vec<str> = match account {
+        .ChatGPT => ["{\"type\":\"response.output_text.delta\",\"delta\":$part}",
+            r#"{"type":"response.completed","response":{"output":[]}}"#],
+        .Zen => ["{\"choices\":[{\"delta\":{\"content\":$part}}]}",
+            r#"{"choices":[{"finish_reason":"stop"}]}"#],
+        .Claude => [r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":$part}}",
+            r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#],
+    }
+    let stream = ProviderReply {}
+    let deltas = Vec.new<ProviderDelta>()
+    for i in 0..frames.len() {
+        let frame = provider_frame(mut stream, account, frames[i], mut deltas)
+        if i + 1 == frames.len() { assert frame is .Complete } else { assert frame is .More }
+    }
+    assert deltas.len() == 1 && deltas[0].text == "Recorded"
+    let record = run.settle(pending[0].pos, state, ProviderReceipt.Generated)
+    let packed = atoms.pack(record)
+    let (recovered, port) = restore_run(.Some(std.enc.base64_str(packed.view_of(), std.enc.Base64.Standard)))
+    let publication = recovered.pending_effects()
+    assert publication.len() == 1 && publication[0].pos.port == "publish"
+    let .Commit(done, _) = relay.domain.publish(.Some(native_status(actor, 5)), true, false, false, false) else { std.test.fail_msg("lost publication"); return }
+    actor = restart_after(actor, done)
+    let _ = recovered.settle(publication[0].pos, port, ProviderReceipt.Published)
+    assert recovered.pending_effects().is_empty() && actor.graph.pending_effects().is_empty()
+    row.status = native_status(actor, 6)
+    assert row.status == .Completed && relay.domain.publish(.Some(row.status), true, false, false, false) is .Stale
+
+    let snapshot = native_snapshot(6, row, sent, "[]", deltas[0].text)
+    let delayed = std.json.decode<Seen>(relay.view.sync_json("{\"current\":6,\"status\":200,\"state\":$waiting}"))?
+    assert !delayed.apply
+    for box in [saved.clone(), "[]"] {
+        let seen = std.json.decode<Seen>(relay.view.sync_json("{\"status\":200,\"state\":$snapshot,\"outbox\":$box}"))?
+        assert seen.apply && seen.confirmed.len() == (if box == "[]" { 0 } else { 1 })
+        if box != "[]" { assert seen.confirmed[0] == id }
+        let screen = relay.view.view_json("{\"state\":$snapshot,\"page\":\"chat\",\"thread\":\"scout\"}")
+        assert screen.contains("Survey") && screen.contains("Recorded")
+    }
+    let _ = dbg("native conversation complete")
+}

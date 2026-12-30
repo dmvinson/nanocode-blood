@@ -52,7 +52,14 @@ async function exercise({ account, fault, width, delay, skew }) {
     }
     // Preserve the proposal. Damage only the final event or its delimiter,
     // so dispatching a tool before the terminal frame is observable.
-    const wire = await response.text()
+    let wire = await response.text()
+    if (fault === 'Backpressure') {
+      // A provider can split a UTF-16 pair between JSON events, independently
+      // of where the transport splits the encoded bytes. Keep an intact control.
+      const frame = wire.split('\n\n').find(line => line.includes('🌲'))
+      assert.ok(frame)
+      wire = wire.replace(frame, [frame, frame.replace('🌲', ' \\ud83c'), frame.replace('🌲', '\\udf32')].join('\n\n'))
+    }
     const terminal = wire.lastIndexOf('data:')
     const body = fault === 'Malformed' ? wire.slice(0, terminal) + 'data: {\n\n'
       : partial ? wire.slice(0, -1) : wire
@@ -127,7 +134,7 @@ async function exercise({ account, fault, width, delay, skew }) {
     } else {
       assert.ok(after < pulls)
       assert.equal(result.failed, false)
-      assert.equal(result.text, 'Trip 🌲')
+      assert.equal(result.text, 'Trip 🌲 🌲')
     }
   }
   const connect = `Connect ${label} to continue`

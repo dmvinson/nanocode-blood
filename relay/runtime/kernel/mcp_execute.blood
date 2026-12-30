@@ -7,7 +7,7 @@ priv fn mcp_reply(request: i32) -> i32 needs { Values } {
     reply
 }
 
-priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let memories = get(task, "memoryIds")
     if memories <= 1 { memories = arr() }
     if Values.length(memories) > 0 {
@@ -38,14 +38,15 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
     if c <= 1 { return host_error("Connection not found") }
     let grants = get(c, "grants")
     let index = mcp_grant(grants, bot, tool)
-    let auto = index >= 0 && field(Values.at(grants, index), "mode") == "auto"
     let spec = mcp_tool(get(c, "tools"), tool)
-    let event: ApprovalEvent = if deciding { if yes(get(cmd, "approve")) { .Dispatch } else { .Reject } }
-        else if auto { .Dispatch } else { .Ask }
-    if !mcp_step(request, event) { return host_error("Not a pending request") }
-    if !mcp_contains(bots, bot) || index < 0 || spec == 0 || (auto && !yes(get(spec, "readOnly"))) {
-        return host_error("Tool access denied")
+    let access = mcp_access(bots, bot, spec, grants, index)
+    let approve: Option<bool> = if deciding { .Some(yes(get(cmd, "approve"))) } else { .None }
+    let status = match mcp_admit(access, read_status<relay.domain.ApprovalStatus>(request), approve) {
+        .NotPending => { return host_error("Not a pending request") },
+        .Denied => { return host_error("Tool access denied") },
+        .Accept(next) => next,
     }
+    put(request, "status", parse(std.json.encode(status)))
     let ledger = "mcp:invocation:${invocationKey}"
     if !invocationKey.is_empty() {
         let prior = text(kv(ledger))
@@ -70,7 +71,7 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
     }
     if !invocationKey.is_empty() { save(ledger, get(request, "id")) }
     let key = "mcp:request:${field(request, "id")}"
-    if field(request, "status") == "uncertain" {
+    if status == .Uncertain {
         // Commit the no-replay marker before dispatch. Only live HTTP setup is revocable.
         save(key, request)
         mcp_changed()
@@ -81,14 +82,14 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
         if result >= 0 {
             put(request, "result", result)
             let _ = mcp_step(request, .Received)
-        } else if yes(get(spec, "readOnly")) { let _ = mcp_step(request, .ReadFailed) }
+        } else if access.tool == .ReadOnly { let _ = mcp_step(request, .ReadFailed) }
     }
     save(key, request)
     mcp_changed()
     mcp_reply(request)
 }
 
-priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, task: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, task: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let kind = field(cmd, "type")
     if kind == "connect" || kind == "oauth.callback" {
         let result = mcp_connect(cmd, redirectUri)

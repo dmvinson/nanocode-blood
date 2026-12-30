@@ -1,50 +1,50 @@
-namespace relay.kernel
+namespace relay.domain
 
-@derive(Copy, Eq)
-priv enum RunKind { Send, Retry, Cancel, Reassign }
-
-priv fn run_action(kind: RunKind) -> WsAction {
+pub fn run_action(kind: relay.protocol.RunKind) -> WsAction {
     match kind { .Send => .Submit, .Retry => .Retry, .Cancel => .Cancel, .Reassign => .Reassign }
 }
 
 // The host reads one run, one receipt and one thread. Text, binary data and
 // provider checkpoints stay in storage; equality is exact, not a digest.
-priv struct RunCommand {
-    kind: RunKind, runId: str = "", botId: str = "", threadId: str = "", members: Vec<str>,
+pub struct RunCommand {
+    kind: relay.protocol.RunKind, runId: str = "", botId: str = "", threadId: str = "", members: Vec<str>,
     units: i32 = -1, blank: bool = true, attached: bool = false, validFile: bool = true,
     receiptId: str = "", receiptBot: str = "", originalThread: str = "", samePayload: bool = false,
     status: Option<RunStatus>, invoking: bool, attempt: str = "", ledger: str = "", step: Option<u64>,
     clientId: str = "", messageId: str = "", fresh: str = "",
 }
 
-priv struct Rejection { status: i32, error: str }
-priv struct Replay { replay: str, wake: bool }
+pub struct Rejection { status: i32, error: str }
+pub struct Replay { replay: str, wake: bool }
 @derive(std.Json)
-priv struct RunPatch {
+pub struct RunPatch {
     status: RunStatus, text: str = "",
     @std.Json(omit_empty: true) botId: str = "",
     @std.Json(omit_empty: true) retryClientId: str = "",
+    @std.Json(omit_empty: true) id: str = "",
+    @std.Json(omit_empty: true) messageId: str = "",
+    @std.Json(omit_empty: true) threadId: str = "",
 }
 @derive(std.Json)
-priv struct Assignment {
+pub struct Assignment {
     id: str, messageId: str, attempt: str,
     @std.Json(omit_empty: true) ledger: str = "",
     @std.Json(omit_empty: true) step: Option<u64>,
 }
 @derive(std.Json)
-priv struct Receipt { runId: str, @std.Json(omit_empty: true) botId: str = "" }
-priv struct Change {
+pub struct Receipt { runId: str, @std.Json(omit_empty: true) botId: str = "" }
+pub struct Change {
     patch: RunPatch, assignment: Assignment, receipt: Option<Receipt>,
     wake: bool, stop: str = "", clearResume: bool = false,
 }
 
-priv enum Decision { Reject(Rejection), Replay(Replay), Commit(Change) }
+pub enum Decision { Reject(Rejection), Replay(Replay), Commit(Change) }
 
 priv fn reject(status: i32, error: str) -> Decision {
     .Reject(Rejection { status, error: error.clone() })
 }
 
-priv fn decide(c: RunCommand) -> Decision {
+pub fn decide(c: RunCommand) -> Decision {
     let send = c.kind == .Send
     let retry = c.kind == .Retry
     if !c.receiptId.is_empty() {
@@ -63,7 +63,8 @@ priv fn decide(c: RunCommand) -> Decision {
         let receipt: Option<Receipt> = if c.clientId.is_empty() { .None } else {
             .Some(Receipt { runId: c.runId.clone(), botId: c.botId.clone() })
         }
-        return .Commit(Change { patch: RunPatch { status: .Queued, botId: c.botId.clone() },
+        return .Commit(Change { patch: RunPatch { status: .Queued, botId: c.botId.clone(),
+            id: c.runId.clone(), messageId: c.messageId.clone(), threadId: c.threadId.clone() },
             wake: true, assignment, receipt })
     }
     if c.status is .None { return reject(404, "Unknown run") }

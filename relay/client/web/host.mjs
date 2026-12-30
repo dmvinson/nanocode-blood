@@ -276,7 +276,7 @@ function form(row, bots) {
 function widget(r, bots) {
   if (r.kind === 'profile') return profile(r.bot)
   if (r.kind === 'pending') {
-    const { command, error, action } = r.entry
+    const { command, error } = r.entry
     const bubble = command.text ? widget({ kind: 'mine', detail: command.text, action: {} }, bots)
       : el('div', 'mine', command.text ?? 'Retry run')
     bubble.classList.add('pending')
@@ -284,7 +284,7 @@ function widget(r, bots) {
     bubble.append(el('small', '', error || 'Sending…'))
     if (error) {
       const retry = el('button', '', 'Retry send')
-      retry.onclick = () => send(action, undefined, command.clientId)
+      retry.onclick = () => send(command, undefined, command.clientId)
       const dismiss = el('button', '', 'Dismiss')
       dismiss.onclick = () => {
         const plan = clientStep('drafts', { event: 'discard', ...draftState(), clientId: r.key })
@@ -587,9 +587,9 @@ async function send(action, input, retryId) {
     $('#notice').textContent = 'Not sent. Enable browser storage or free up space, then try again.'
     return
   }
-  const entry = outbox.get(key) ?? { action, command: { ...action, clientId: key }, attachment: current.media.files.get(queued.transfer) }
+  const entry = outbox.get(key) ?? { command: queued.command, attachment: current.media.files.get(queued.transfer) }
+  if (queued.draftKey) entry.draftKey = queued.draftKey
   for (const cleared of clear) {
-    if (!queued.transfer) entry.draftKey = cleared
     input.value = ''
     drafts.delete(cleared)
     input.form.refreshMedia()
@@ -601,7 +601,7 @@ async function send(action, input, retryId) {
   if (action.type === 'message.send') $('#scroll').scrollTop = $('#scroll').scrollHeight
   const start = performance.now()
   entry.trace ??= { run: uuid(entry.command.runId) }
-  const ok = await request({ ...entry.command, attachment: entry.attachment }, false, entry.trace)
+  const ok = await request({ ...queued.command, attachment: entry.attachment }, false, entry.trace)
   if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
   const visible = action.threadId === thread && !!$('.compose')
   const plan = clientStep('drafts', { event: 'complete', ...draftState(), clientId: key,

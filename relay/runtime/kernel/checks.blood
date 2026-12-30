@@ -3,7 +3,7 @@ namespace relay.kernel
 // Carry the invocation-local snapshot across the verification host's edit
 // boundary without adding it to the workspace or its stored representation.
 @export("relay_workspace_load")
-pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let state = workspace_state()
     let _ = Values.sync_assign(snapshot, Values.sync_metadata(state))
     state
@@ -21,10 +21,10 @@ pub fn workspace_save_handle(state: i32, snapshot: i32, commit: i32) -> i32 need
 }
 
 @export("relay_initial_state")
-pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values, Plugins, Entropy } { initial_state(yes(fixtures)) }
+pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values, Entropy } { initial_state(yes(fixtures)) }
 
 @export("relay_history_context")
-pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Values, Plugins } {
+pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Values } {
     let context = context_for(state, text(thread), text(bot))
     if context < 0 { return context }
     let history = history_for(state, context, text(thread), Values.length(get(state, "messages")))

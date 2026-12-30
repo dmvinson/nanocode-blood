@@ -111,6 +111,7 @@ const mappings = {
   same: op('===', 'a', 'b'),
   equal: call('deepCompareStrict', 'a', 'b'),
   keys: call('Object.keys', 'a'),
+  fromEntries: call('Object.fromEntries', 'a'),
   isArray: call('Array.isArray', 'a'),
   clone: call('structuredClone', 'a'),
   assign: call('Object.assign', 'a', 'b'),
@@ -142,7 +143,6 @@ const mappings = {
     bind('validator', construct('Validator', 'a', literal('2020-12'))),
     result(op('||', op('===', 'b', 'undefined'), prop(call('validator.validate', 'b'), 'valid'))),
   ),
-  plugin: call('dispatch', 'a'),
   'kv.get': call('actor.ctx.storage.kv.get', 'a'),
   'kv.put': call('actor.ctx.storage.kv.put', 'a', 'b'),
   'kv.delete': call('actor.ctx.storage.kv.delete', 'a'),
@@ -408,24 +408,6 @@ const invoke = fn(
   true,
 )
 
-const dispatch = fn(
-  ['input'],
-  block(
-    bind('e', prop(construct('WebAssembly.Instance', 'plugins'), 'exports')),
-    call('e.__wasm_call_ctors'),
-    bind('raw', call('encode', call('JSON.stringify', 'input'))),
-    bind('cap', op('+', 10240, op('*', 2, 'raw.length'))),
-    bind('p', call('e.blood_alloc', 'raw.length', 16)),
-    bind('out', call('e.blood_alloc', 'cap', 16)),
-    method(bytes('e', 'p', 'raw.length'), 'set', 'raw'),
-    bind('size', call('e.relay_dispatch', 'p', 'raw.length', 'out', 'cap')),
-    guard(
-      op('||', op('<=', 'size', 0), op('>', 'size', 'cap')),
-      fail(construct('Error', literal('Invalid plugin response'))),
-    ),
-    result(call('JSON.parse', call('decoder.decode', bytes('e', 'out', 'size')))),
-  ),
-)
 const verify = fn(
   ['token', 'url', 'options', 'refresh'],
   block(
@@ -456,7 +438,6 @@ const verify = fn(
 emit(
   'bridge.mjs',
   from('./kernel.wasm', [], 'kernel'),
-  from('../../plugins/dist/plugins.wasm', [], 'plugins'),
   from('@cfworker/json-schema', ['Validator', 'deepCompareStrict']),
   from('jose', ['base64url', 'jwtVerify', 'createRemoteJWKSet', 'decodeProtectedHeader', 'importPKCS8', 'SignJWT']),
   bind('encoder', construct('TextEncoder')),
@@ -474,7 +455,6 @@ emit(
   ),
   bind('resolvers', construct('Map')),
   bind('verify', verify),
-  bind('dispatch', dispatch),
   named(bind('makeInvoke', fn(['host'], block(bind('invoke', invoke), result('invoke'))))),
   named(bind('invoke', call('makeInvoke'))),
 )

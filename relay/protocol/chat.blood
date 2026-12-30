@@ -1,0 +1,50 @@
+namespace relay.protocol
+
+@derive(Copy, Eq)
+pub enum RunKind { Send, Retry, Cancel, Reassign }
+
+pub fn command_tag(tag: str) -> Option<RowCommand> {
+    try { .Some(std.json.decode<RowCommand>(std.json.encode(tag))?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn run_kind(tag: RowCommand) -> Option<RunKind> {
+    match tag {
+        .Send => .Some(.Send), .Retry => .Some(.Retry),
+        .Cancel => .Some(.Cancel), .Reassign => .Some(.Reassign), _ => .None,
+    }
+}
+
+// The wire names are also the action inventory for deterministic replay.
+@derive(Copy, Eq, std.Json)
+pub enum RowCommand {
+    @std.Json(rename: "message.send") Send,
+    @std.Json(rename: "run.cancel") Cancel,
+    @std.Json(rename: "run.retry") Retry,
+    @std.Json(rename: "run.reassign") Reassign,
+    @std.Json(rename: "bot.create") CreateBot,
+    @std.Json(rename: "bot.update") UpdateBot,
+    @std.Json(rename: "group.create") CreateGroup,
+    @std.Json(rename: "memory.add") Remember,
+    @std.Json(rename: "memory.share") Share,
+    @std.Json(rename: "memory.revoke") Revoke,
+    @std.Json(rename: "connect") Connect,
+    @std.Json(rename: "disconnect") Disconnect,
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "grant") Grant,
+    @std.Json(rename: "call") Call,
+    @std.Json(rename: "decide") Decide,
+    @std.Json(rename: "executor.read") Read,
+    @std.Json(rename: "trip.select") SelectTrip,
+    @std.Json(rename: "pack.create") Pack,
+    @std.Json(rename: "pack.add") AddItem,
+    @std.Json(rename: "pack.remove") RemoveItem,
+    @std.Json(rename: "pack.toggle") Toggle,
+    @std.Json(rename: "expense.add") AddExpense,
+    @std.Json(rename: "expense.remove") RemoveExpense,
+    @std.Json(rename: "note.edit") Edit,
+    @std.Json(rename: "send.propose") Propose,
+    @std.Json(rename: "approval.decide") Approve,
+    @std.Json(rename: "send.simulate") Simulate,
+}

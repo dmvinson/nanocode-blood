@@ -106,4 +106,4 @@ priv fn decide(req: SyncInput) -> Decision {
 }
 
 @export("relay_sync")
-pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, decide) }
+pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { emit_json(sync_json(std.text.from_utf8_slice(input) ?? ""), mut out) }

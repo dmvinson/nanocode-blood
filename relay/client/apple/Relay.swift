@@ -18,12 +18,6 @@ struct Outgoing: Codable, Identifiable {
     fields["attached"] = attachment != nil
     return fields
   }
-  var command: [String: Any] {
-    var result: [String: Any] = action
-    result["clientId"] = id
-    result["attachment"] = attachment
-    return result
-  }
 }
 enum Argument: Decodable {
   case text(String)
@@ -286,6 +280,7 @@ private struct Diagnostic: Decodable {
     guard let plan = try? clientStep("drafts", ["event": "enqueue", "apple": true, "signedOut": signedOut,
       "intent": intent, "composing": composing, "retry": retryID != nil, "outbox": pendingDrafts]),
       let id = plan["send"] as? String, !id.isEmpty, let transfer = plan["transfer"] as? String,
+      var wire = plan["command"] as? [String: Any],
       let clear = plan["clear"] as? [String] else { return }
     if plan["append"] as? Bool == true {
       var nextAttachments = attachments
@@ -310,9 +305,10 @@ private struct Diagnostic: Decodable {
       changingDrafts = false
     }
     guard let item = outbox.first(where: { $0.id == id }) else { return }
+    wire["attachment"] = item.attachment
     sending.insert(id)
     Task {
-      let accepted = await sync(item.command)
+      let accepted = await sync(wire)
       sending.remove(id)
       let result = try? clientStep("drafts", ["event": "complete", "apple": true,
         "clientId": id, "accepted": accepted, "signedOut": signedOut])

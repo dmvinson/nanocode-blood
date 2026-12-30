@@ -1,11 +1,5 @@
 namespace relay.kernel
 
-priv struct ProviderReply {
-    output: i32, shown: bool = false, calling: bool = false,
-    block: i32 = 0, index: i32 = 0, reason: str = "",
-    partial: i32, reasoning: i32, id: i32, name: i32, args: i32,
-}
-
 priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, body: i32) -> i32 needs { Values, Clock, Network, Dispatch, Streams } {
     let label = provider_label(account)
     let timeout = Clock.sync_timeout(int(120000))
@@ -101,14 +95,33 @@ priv fn provider_sse(mut run: ProviderRun, mut reply: ProviderReply, account: Pr
             for j in 0..frames.len() {
                 if frames[j].data.is_empty() { continue }
                 if frames[j].data == "[DONE]" { return 0 }
-                let event = parse(frames[j].data)
-                if !is_object(event) { return host_error("Invalid event data") }
-                let result = match account {
-                    .Zen => provider_zen(mut run, mut reply, event),
-                    .Claude => provider_claude(mut run, mut reply, event),
-                    .ChatGPT => provider_chat(mut run, mut reply, event),
+                let deltas = Vec.new<ProviderDelta>()
+                let result = provider_frame(mut reply, account, frames[j].data, mut deltas)
+                let raw: i32 = 0
+                for k in 0..deltas.len() {
+                    let delta = deltas[k]
+                    let value = if !delta.text.contains("�") { js(delta.text) } else {
+                        if raw == 0 { raw = parse(frames[j].data) }
+                        match delta.source {
+                            .Chat => get(raw, "delta"),
+                            .Message { item, part, refusal } => {
+                                let message = Values.at(get(get(raw, "response"), "output"), item)
+                                get(Values.at(get(message, "content"), part), if refusal { "refusal" } else { "text" })
+                            }
+                            .Claude { initial } => get(get(raw, if initial { "content_block" } else { "delta" }), "text"),
+                            .Zen { refusal } => get(get(Values.at(get(raw, "choices"), 0), "delta"), if refusal { "refusal" } else { "content" }),
+                        }
+                    }
+                    let sent = provider_delta(mut run, value)
+                    if sent < 0 { return sent }
+                    if account == Provider.Zen && yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
                 }
-                if result != 0 { return result }
+                match result {
+                    .Complete => { return 1 }
+                    .Malformed => { return host_error("Invalid event data") }
+                    .Invalid => { return host_error("Incomplete ${provider_label(account)} reply") }
+                    .More => {}
+                }
                 if yes(Streams.sync_aborted(signal)) { return host_error("Aborted") }
             }
         }

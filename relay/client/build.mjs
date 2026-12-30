@@ -54,8 +54,8 @@ if (mode) {
     clearTimeout(timer)
     timer = setTimeout(build, 150)
   }
-  for (const dir of ['web', 'view']) watch(dir, { recursive: true }, schedule)
-  watch('.', (_, path) => {
+  for (const dir of ['web', 'view', '../protocol']) watch(dir, { recursive: true }, schedule)
+  watch('..', (_, path) => {
     if (path === 'workspace.blood') schedule()
   })
 }

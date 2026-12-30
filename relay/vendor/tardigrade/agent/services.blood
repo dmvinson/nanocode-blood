@@ -1,0 +1,74 @@
+namespace tardigrade.agent
+
+/// Model is the shareable LLM capability used by infer and compact effects.
+pub shareable service Model {
+    fn info() -> ModelInfo
+    fn complete(messages: Vec<Message>, tools: Vec<ToolDef>) -> ModelReply fails { ModelError }
+    fn summarize(prior_summary: str, messages: Vec<Message>) -> str fails { ModelError }
+}
+
+/// Tools is the shareable tool execution capability used by parallel tool effects.
+pub shareable service Tools {
+    fn run(call: ToolCall) -> str
+}
+
+/// Tools.Empty handles unknown tool calls when an agent has no custom tools.
+pub layer Tools.Empty: Tools {
+    fn run(call: ToolCall) -> str {
+        "unknown tool: ${call.name}"
+    }
+}
+
+/// tools adapts an actor-agnostic libraries Catalog into ToolDef contracts for an agent Program.
+pub fn tools(catalog: tardigrade.libraries.Catalog) -> Vec<ToolDef> {
+    let methods = catalog.methods()
+    let out: Vec<ToolDef> = Vec.new<ToolDef>()
+    for i in 0..methods.len() {
+        let q = methods[i]
+        out.push(ToolDef {
+            name: "${q.library}.${q.spec.name}",
+            description: q.spec.description.clone(),
+            parameters_json: q.spec.parameters_json.clone(),
+        })
+    }
+    out
+}
+
+/// code_mode adapts a libraries Catalog into a single `execute` ToolDef for sandboxed JS orchestration.
+pub fn code_mode(catalog: tardigrade.libraries.Catalog) -> ToolDef {
+    let methods = catalog.methods()
+    let desc: str = "Run an async JavaScript function in an isolated sandbox with access to these async library methods (pass a single JSON object argument and await each call):\n"
+    for i in 0..methods.len() {
+        let q = methods[i]
+        desc.push("- ${q.library}.${q.spec.name}(args): ${q.spec.description} | schema: ${q.spec.parameters_json}\n")
+    }
+    desc.push("Return the final value from your script (e.g. `const a = await calc.mul({ a: 2, b: 3 }); return a;`).")
+    let params: str = tardigrade.libraries.Schema.object()
+        .req_str("code", "Async JavaScript body or function calling the available library methods and returning a result.")
+        .finish()
+    ToolDef {
+        name: "execute",
+        description: move desc,
+        parameters_json: move params,
+    }
+}
+
+/// LibraryTools adapts a validated libraries Catalog and Host into the agent Tools execution layer.
+pub layer LibraryTools(catalog: tardigrade.libraries.Catalog): Tools
+    needs { tardigrade.libraries.Host }
+{
+    fn run(call: ToolCall) -> str {
+        catalog.invoke(call.name, call.arg)
+    }
+}
+
+/// StreamSink receives incremental model deltas during streaming completions.
+/// Provide StreamSink.Noop for buffered runs, a live UI/SSE sink, or a durable stream layer.
+pub shareable service StreamSink {
+    fn emit(delta: StreamDelta)
+}
+
+/// StreamSink.Noop discards all streaming deltas.
+pub layer StreamSink.Noop: StreamSink {
+    fn emit(_delta: StreamDelta) {}
+}

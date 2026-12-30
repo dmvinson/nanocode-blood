@@ -74,7 +74,7 @@ priv fn mcp_add_tools(tools: i32, seen: i32, items: i32, http: bool) -> i32 need
     tools
 }
 
-priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let target = obj()
     let name = ""
     if field(cmd, "type") == "connect" {
@@ -141,7 +141,7 @@ priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Values, Plugins, 
     obj()
 }
 
-priv fn mcp_refresh(id: str, target: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_refresh(id: str, target: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let tools = mcp_transport(target, 0)
     if tools < 0 { return host_error("Tool discovery failed") }
     // Read after discovery: permissions can change while the server responds.

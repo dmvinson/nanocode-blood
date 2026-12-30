@@ -2,13 +2,6 @@ export let diagnosticHint
 export let syncDecision
 export let clientStep
 
-// Project only wire fields, never transient outbox flags or other forms.
-export function chatAction({ type, threadId, botId, text, runId }) {
-  if (type === 'run.retry' && typeof runId === 'string') return { type, runId }
-  if (type === 'message.send' && [threadId, botId, text].every((v) => typeof v === 'string'))
-    return { type, threadId, botId, text }
-}
-
 export async function load(bytes) {
   const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes)
   const { exports: w } = new WebAssembly.Instance(module)

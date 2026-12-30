@@ -1,6 +1,6 @@
-namespace relay.plugins
+namespace relay.domain
 
-// Exercise the shared plugin state under reordered and replayed owner commands.
+// Exercise the shared records under reordered and replayed owner commands.
 // The oracle tracks a draft generation, not the text: editing A → B → A must
 // never resurrect permission to send an earlier A.
 test "draft authority and private recall" (seed: u64, mut t: std.Tape) {

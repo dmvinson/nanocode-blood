@@ -9,21 +9,21 @@ priv struct WsControl { revision: u64, slots: Vec<WsSlot> }
 
 // workspace.v1 packs a signed i32. Keep its original codes independent of
 // enum declaration order and never use them as protocol decisions.
-priv fn slot_code(status: RunStatus) -> i32 {
+priv fn slot_code(status: relay.domain.RunStatus) -> i32 {
     match status {
         .Queued => 0, .Running => 1, .Completed => 2,
         .Cancelled => 3, .Failed => 4, .Waiting => 5,
     }
 }
 
-priv fn slot_status(slot: WsSlot) -> RunStatus {
-    let statuses: [RunStatus; 6] = [.Queued, .Running, .Completed, .Cancelled, .Failed, .Waiting]
+priv fn slot_status(slot: WsSlot) -> relay.domain.RunStatus {
+    let statuses: [relay.domain.RunStatus; 6] = [.Queued, .Running, .Completed, .Cancelled, .Failed, .Waiting]
     assert slot.status >= 0 && slot.status < 6
     statuses[slot.status.to_u64()]
 }
 
 @derive(std.Json)
-priv struct WsMove { index: u64, action: WsAction, attempt: str }
+priv struct WsMove { index: u64, action: relay.domain.WsAction, attempt: str }
 @derive(std.Json)
 priv struct WsCommit { updates: Vec<WsMove> }
 
@@ -39,8 +39,8 @@ impl tardigrade.Reduce<WsControl, WsCommit> for WsReducer {
         for i in 0..event.updates.len() {
             let change = event.updates[i]
             let row = change.index
-            let source: Option<RunStatus> = if row == next.slots.len() { .None } else { .Some(slot_status(next.slots[row])) }
-            let result = transition(source, change.action, true)
+            let source: Option<relay.domain.RunStatus> = if row == next.slots.len() { .None } else { .Some(slot_status(next.slots[row])) }
+            let result = relay.domain.transition(source, change.action, true)
             assert result is .Some(_)
             if result is .Some(dest) {
                 let slot = WsSlot { status: slot_code(dest), queued: if dest == .Queued { change.attempt.clone() } else { "" } }
@@ -131,7 +131,7 @@ priv fn ws_open(state: i32) -> WsActor needs { Values, StorageRead } {
         let runs = get(state, "runs")
         for i in 0..Values.length(runs).to_u64() {
             let task = Values.at(runs, i.to_i32())
-            let source = read_status<RunStatus>(task)
+            let source = read_status<relay.domain.RunStatus>(task)
             assert source is .Some(_)
             if source is .Some(status) {
                 let queued = if status == .Queued { field(kv(field(task, "id")), "attempt") } else { "" }
@@ -139,13 +139,19 @@ priv fn ws_open(state: i32) -> WsActor needs { Values, StorageRead } {
             }
         }
     }
+    let actor = restore_workspace(initial, if stored == 0 { .None } else { .Some(text(stored)) })
+    if stored == 0 {
+        setstr(meta, "actor", ws_encode(WsImage { base: actor.graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }))
+    }
+    move actor
+}
+
+priv fn restore_workspace(initial: WsControl, stored: Option<str>) -> WsActor {
     let graph = tardigrade.Graph.new()
     let control = graph.reduce("workspace.v1", initial, WsReducer {})
     let _ = graph.effect("runs", control, WsDispatch {})
-    if stored == 0 {
-        setstr(meta, "actor", ws_encode(WsImage { base: graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }))
-    } else {
-        let image = decode_checkpoint<WsImage>(text(stored))
+    if stored is .Some(encoded) {
+        let image = decode_checkpoint<WsImage>(encoded)
         assert image is .Some(_)
         if image is .Some(saved) {
             let restored = graph.restore(saved.base)
@@ -164,7 +170,7 @@ priv fn ws_control(actor: WsActor) -> Option<WsControl> {
     move value
 }
 
-priv fn ws_project(state: i32, actor: WsActor) needs { Values, StorageRead } {
+priv fn ws_project(state: i32, actor: WsActor, changes: Option<Vec<WsMove>> = .None) needs { Values, StorageRead } {
     if ws_control(actor) is .Some(control) {
         // A rollback can advance the legacy rows without updating the graph.
         // Import that newer revision before any command changes those rows.
@@ -176,22 +182,31 @@ priv fn ws_project(state: i32, actor: WsActor) needs { Values, StorageRead } {
         let runs = get(state, "runs")
         assert control.slots.len() == Values.length(runs).to_u64()
         put(state, "revision", Values.number(control.revision.to_f64()))
-        for i in 0..control.slots.len() {
+        // Restore every slot on load. A commit can only change the slots
+        // addressed by its event, including repeated moves of the same slot.
+        let count = match changes { .Some(rows) => rows.len(), .None => control.slots.len() }
+        for n in 0..count {
+            let i = match changes { .Some(rows) => rows[n].index, .None => n }
             setstr(Values.at(runs, i.to_i32()), "status", ws_status_name(slot_status(control.slots[i])))
         }
     }
 }
 
-priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Values, Sockets, StorageRead, StorageWrite } {
-    let actor = ws_open(state)
+priv fn advance_workspace(mut actor: WsActor, updates: Vec<WsMove>) -> WsImage {
     let image = WsImage { base: actor.graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }
     image.tail.push(actor.graph.send(actor.control, WsCommit { updates: updates.clone() }))
-    ws_project(state, actor)
+    move image
+}
+
+priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Values, Sockets, StorageRead, StorageWrite } {
+    let actor = ws_open(state)
+    let image = advance_workspace(mut actor, updates)
+    ws_project(state, actor, .Some(updates.clone()))
     ws_save_image(state, js(ws_encode(image)))
     ws_store(state)
 }
 
-priv fn ws_run_commit(state: i32, id: str, action: WsAction, attempt: str = "") needs { Values, Sockets, StorageRead, StorageWrite } {
+priv fn ws_run_commit(state: i32, id: str, action: relay.domain.WsAction, attempt: str = "") needs { Values, Sockets, StorageRead, StorageWrite } {
     let updates = Vec.new<WsMove>()
     let index = ws_index(get(state, "runs"), id)
     assert index >= 0

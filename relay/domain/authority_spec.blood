@@ -1,4 +1,4 @@
-namespace relay.plugins
+namespace relay.domain
 
 // One fact owned by a, two independent recipients and one unknown identity.
 // Every reachable grant set is a source; rejection must stutter. Observe every

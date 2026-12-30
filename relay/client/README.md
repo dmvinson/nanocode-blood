@@ -3,7 +3,7 @@
 Run commands from `relay/client`. Install Blood 0.0.26 and Clang 16+ with `wasm-ld` on PATH. On the Mac use an Apple Silicon machine with Xcode and the macOS 15+ and iOS 18+ SDKs.
 
 ```sh
-blood check && blood lint view
+blood check relay.view && blood lint relay.view
 make test                         # web build and Bun tests against the compiled module
 make mac                          # apple/dist/mac/Relay.app
 sh apple/build.sh preview         # Mac only: rebuild local Blood views on save
@@ -12,7 +12,7 @@ make sim                          # apple/dist/sim/Relay.app
 
 `make web` writes the Worker assets to `dist/`. Only that directory belongs in web deployment. Apple libraries, C headers and ad hoc signed apps stay under `apple/dist/`.
 
-Install the web bundler with `bun install --frozen-lockfile` in `relay/`. Run `bun run dev` there for local Wrangler with client rebuilds, or `bun run watch:web` for just the builder. Both watch `client/web/`, `client/view/` and `client/workspace.blood`. A compiler or bundler failure leaves the last successful page available. Restart dev for changes to the Worker’s Blood kernel or plugins.
+Install the web bundler with `bun install --frozen-lockfile` in `relay/`. Run `bun run dev` there for local Wrangler with client rebuilds, or `bun run watch:web` for just the builder. Both watch `client/web/`, `client/view/`, `protocol/` and `workspace.blood`. A compiler or bundler failure leaves the last successful page available. Restart dev for changes to the Worker’s Blood kernel or plugins.
 
 The main page embeds one release of the scripts, styles, image and Blood view. Visible tabs check `/release.txt` every minute (every two seconds on loopback) and on return to the tab. Test by editing a note, switching to Apps, then changing the page title in `web/index.html`. The old title should remain until you save the note and leave the editor. The new title should appear once, without changing the route. Active runs, drafts, unconfirmed sends and open credential forms also defer reload. The standalone accounts page never interrupts sign-in.
 

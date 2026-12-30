@@ -2,13 +2,16 @@ Package {
     name: "relay.kernel"
     entry: "relay.kernel.root"
     deps: [
-        Dep { name: "tardigrade", source: .Path { path: "../dist/tardigrade/blood/core" }, caps: [] }
-        Dep { name: "atoms", source: .Path { path: "../dist/tardigrade/blood/atoms" }, caps: [] }
-        Dep { name: "tardigrade.agent", source: .Path { path: "../dist/tardigrade/blood/agent" }, caps: [] }
-        Dep { name: "tardigrade.model", source: .Path { path: "../dist/tardigrade/blood/model" }, caps: [] }
-        Dep { name: "tardigrade.libraries", source: .Path { path: "../dist/tardigrade/blood/libraries" }, caps: [] }
+        Dep { name: "relay.protocol", caps: [] }
+        Dep { name: "relay.domain", caps: [] }
+        Dep { name: "tardigrade", caps: [] }
+        Dep { name: "atoms", caps: [] }
+        Dep { name: "tardigrade.agent", caps: [] }
+        Dep { name: "tardigrade.model", caps: [] }
+        Dep { name: "tardigrade.libraries", caps: [] }
     ]
     caps: []
+    test_deps: [Dep { name: "relay.view", caps: [] }, Dep { name: "relay.schedules", caps: [] }]
     test_caps: []
     ffi: Ffi { symbols: ["relay_*", "cf_*", "notify", "callback"] }
 }

@@ -20,11 +20,33 @@ priv enum DraftsEvent {
 @derive(std.Json)
 priv struct DraftText { key: str, text: str, clientId: str = "" }
 
+// A file-only send has an explicit empty text. A retry has no text at all.
+@derive(std.Json)
+priv struct ChatWire {
+    @std.Json(rename: "type") op: str,
+    @std.Json(omit_empty: true) threadId: str = "",
+    @std.Json(omit_empty: true) botId: str = "",
+    @std.Json(omit_empty: true) text: Option<str> = Option.None,
+    @std.Json(omit_empty: true) runId: str = "",
+    clientId: str,
+}
+
+@derive(std.Json)
+priv struct TabEntry { command: ChatWire, attached: bool, draftKey: str }
+
+priv fn chat_wire(item: Pending) -> ChatWire {
+    if item.op == "run.retry" {
+        return ChatWire { op: item.op.clone(), runId: item.runId.clone(), clientId: item.clientId.clone() }
+    }
+    ChatWire { op: item.op.clone(), threadId: item.threadId.clone(), botId: item.botId.clone(),
+        text: .Some(item.text.clone()), clientId: item.clientId.clone() }
+}
+
 // Only attachment presence crosses the boundary. Hosts retain the file by room
 // until transfer, then by receipt until confirmation or explicit discard.
 @derive(std.Json)
 priv struct DraftInput {
-    event: DraftsEvent, apple: bool = false, signedOut: bool = false,
+    event: DraftsEvent, apple: bool = false, signedOut: bool = false, tab: bool = false,
     outbox: Vec<Pending> = Vec.new<Pending>(), intent: Option<Pending>,
     composing: bool = false, retry: bool = false, clientId: str = "",
     confirmed: Vec<str> = Vec.new<str>(), missing: Vec<str> = Vec.new<str>(),
@@ -36,6 +58,9 @@ priv struct DraftInput {
 @derive(std.Json)
 priv struct DraftPlan {
     outbox: Vec<Pending> = Vec.new<Pending>(), send: str = "", append: bool = false,
+    @std.Json(omit_empty: true) command: Option<ChatWire> = Option.None,
+    @std.Json(omit_empty: true) pending: Vec<TabEntry> = Vec.new<TabEntry>(),
+    @std.Json(omit_empty: true) draftKey: str = "",
     clear: Vec<str> = Vec.new<str>(), transfer: str = "", remove: Vec<str> = Vec.new<str>(),
     entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
     storage: DraftsCapability = DraftsCapability.None, refresh: bool = false, hideNotice: bool = false, error: str = "",
@@ -104,11 +129,15 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
             .Save => {},
             .Enqueue => {},
         }
-        plan.outbox.push(item.clone())
+        // Tab storage needs the wire fields, not another copy of every message.
+        if snapshot && req.tab {
+            let typed = item.op == "message.send" && composed.contains(item.clientId)
+            plan.pending.push(TabEntry { command: chat_wire(item), attached: item.attached, draftKey: if typed { key.clone() } else { "" } })
+        } else { plan.outbox.push(item.clone()) }
     }
     if snapshot { plan.files = req.files.clone() }
     if req.event == DraftsEvent.Save && !req.signedOut {
-        plan.storage = if plan.entries.len() + plan.files.len() + plan.outbox.len() == 0 { DraftsCapability.Remove } else { DraftsCapability.Write }
+        plan.storage = if plan.entries.len() + plan.files.len() + seen.len() == 0 { DraftsCapability.Remove } else { DraftsCapability.Write }
     }
     if req.event == DraftsEvent.Complete { plan.refresh = req.apple && !req.accepted && !req.signedOut }
     if req.event == DraftsEvent.Enqueue && req.intent is .Some(intent) {
@@ -120,13 +149,18 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
         if plan.send == "" { return move plan }
         plan.append = !seen.contains(plan.send)
         if plan.append { plan.outbox.push(intent.clone()) }
+        // Never reconstruct a retry from the current composer or a stale button.
+        for item in plan.outbox {
+            if item.clientId == plan.send { plan.command = .Some(chat_wire(item)); break }
+        }
         if req.composing && !req.retry && intent.op == "message.send" && (plan.append || !req.apple) {
             plan.clear.push("compose:${intent.threadId}")
             if intent.attached { plan.transfer = intent.threadId.clone() }
+            else { plan.draftKey = "compose:${intent.threadId}" }
         }
     }
     move plan
 }
 
 @export("relay_drafts")
-pub fn relay_drafts(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, drafts) }
+pub fn relay_drafts(input: [u8], mut out: [u8]) -> i32 { emit_json(drafts_json(std.text.from_utf8_slice(input) ?? ""), mut out) }

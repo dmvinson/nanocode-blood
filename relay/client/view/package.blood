@@ -1,7 +1,7 @@
 Package {
     name: "relay.view"
     entry: "relay.view.root"
-    deps: []
+    deps: [Dep { name: "relay.protocol", caps: [] }]
     caps: []
     test_caps: []
     ffi: Ffi { symbols: ["relay_view", "relay_diagnostic_hint", "relay_sync", "relay_messages", "relay_debug",

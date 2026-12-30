@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { check, host } from './world-host.mjs'
-import { chatAction, clientStep, load, syncDecision } from '../client/web/view.mjs'
+import { clientStep, load, syncDecision } from '../client/web/view.mjs'
 import { submit } from '../client/commands.sim.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
 import { project } from './schedules.mjs'
@@ -55,9 +55,9 @@ export function peer(name, trace) {
     get pending() { return outbox.length },
     get next() {
       const intent = outbox[0]
-      const { send } = drafts({ event: 'enqueue', retry: true, intent })
+      const { send, command } = drafts({ event: 'enqueue', retry: true, intent })
       check(send === intent.clientId, 'retry selects pending receipt')
-      return { ...chatAction(intent), clientId: send }
+      return command
     },
     queue(intent) {
       const plan = drafts({ event: 'enqueue', intent })

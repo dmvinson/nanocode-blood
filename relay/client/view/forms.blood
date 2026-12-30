@@ -15,7 +15,7 @@ priv struct FormsTarget { @std.Json(rename: "type") op: str }
 // Optional fields distinguish clearing a note or profile from omitting it.
 @derive(std.Json)
 priv struct Action {
-    @std.Json(rename: "type", omit_empty: true) op: Option<RowCommand> = Option.None,
+    @std.Json(rename: "type", omit_empty: true) op: Option<relay.protocol.RowCommand> = Option.None,
     @std.Json(omit_empty: true) text: Option<str> = Option.None,
     @std.Json(omit_empty: true) botId: str = "",
     @std.Json(omit_empty: true) threadId: str = "",
@@ -96,14 +96,14 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     let result = FormsResult {}
     if req.event == FormsEvent.Complete {
         if !req.accepted { return move result }
-        let add = req.action.op == .Some(RowCommand.AddItem) || req.action.op == .Some(RowCommand.AddExpense)
+        let add = req.action.op == .Some(relay.protocol.RowCommand.AddItem) || req.action.op == .Some(relay.protocol.RowCommand.AddExpense)
         result.retire = add && req.clientId != "" && req.clientId == req.currentId
         let same = if req.submitted is .Some(_) { req.submitted == req.current } else { req.unchanged }
         result.clear = same && (!add || result.retire)
         if result.clear {
             result.reset = req.kind != "profile" && req.kind != "editor"
             if req.kind == "profile" { result.notice = "Profile saved." }
-            if req.page == "new" && (req.action.op == .Some(RowCommand.CreateBot) || req.action.op == .Some(RowCommand.CreateGroup)) {
+            if req.page == "new" && (req.action.op == .Some(relay.protocol.RowCommand.CreateBot) || req.action.op == .Some(relay.protocol.RowCommand.CreateGroup)) {
                 for id in req.rooms {
                     if !req.known.contains(id) { result.open = id.clone(); break }
                 }
@@ -127,7 +127,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     if req.event == FormsEvent.Select { return move result }
     if req.busy { return FormsResult { notice: "Another change is saving. Try again in a moment." } }
     let cmd = req.action.clone()
-    if req.kind == "profile" { cmd.op = .Some(RowCommand.UpdateBot) }
+    if req.kind == "profile" { cmd.op = .Some(relay.protocol.RowCommand.UpdateBot) }
     let op = match cmd.op { .Some(value) => value, .None => { return move result }, }
     let effect = FormsCapability.Request
     let blank = for c in req.text.chars() {
@@ -174,7 +174,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
             if req.instructions.len() > 8000 { return FormsResult { notice: "Instructions too long" } }
             cmd.name = req.text.clone()
             cmd.model = Option.Some("${req.provider}$id")
-            if op == RowCommand.UpdateBot { cmd.instructions = Option.Some(req.instructions.clone()) }
+            if op == relay.protocol.RowCommand.UpdateBot { cmd.instructions = Option.Some(req.instructions.clone()) }
         },
         .CreateGroup => {
             if blank { return FormsResult { notice: "Name required" } }
@@ -185,7 +185,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
         .AddItem | .AddExpense => {
             if blank { return move result }
             cmd.label = req.text.clone()
-            if op == RowCommand.AddExpense {
+            if op == relay.protocol.RowCommand.AddExpense {
                 let amount = try { std.num.parse_f64(clientTrim(req.amount))? } catch { std.Malformed { .. } => 0.0, }
                 if !amount.is_finite() || amount <= 0.0 { return FormsResult { notice: "Enter a positive amount" } }
                 cmd.cost = Option.Some(amount)
@@ -226,4 +226,4 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
 }
 
 @export("relay_forms")
-pub fn relay_forms(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, forms_step) }
+pub fn relay_forms(input: [u8], mut out: [u8]) -> i32 { emit_json(forms_json(std.text.from_utf8_slice(input) ?? ""), mut out) }

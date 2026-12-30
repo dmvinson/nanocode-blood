@@ -56,7 +56,7 @@ priv fn mcp_snapshot() -> i32 needs { Values, StorageRead, Environment } {
     result
 }
 
-priv fn mcp_changed() needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
+priv fn mcp_changed() needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
     let state = workspace_state()
     workspace_save(state)
     let runs = get(state, "runs")
@@ -84,9 +84,17 @@ priv fn mcp_grant(grants: i32, bot: str, tool: str) -> i32 needs { Values } {
     -1
 }
 
-priv fn mcp_step(request: i32, event: ApprovalEvent) -> bool needs { Values } {
-    let .Some(source) = read_status<ApprovalStatus>(request) else { return false }
-    let .Some(next) = approval(source, event) else { return false }
+priv fn mcp_access(bots: i32, bot: str, spec: i32, grants: i32, index: i32) -> McpAccess needs { Values } {
+    McpAccess {
+        knownBot: mcp_contains(bots, bot),
+        tool: if spec == 0 { .Missing } else if yes(get(spec, "readOnly")) { .ReadOnly } else { .Writable },
+        current: if index < 0 { .None } else { .Some(mcp_mode(field(Values.at(grants, index), "mode"))) },
+    }
+}
+
+priv fn mcp_step(request: i32, event: relay.domain.ApprovalEvent) -> bool needs { Values } {
+    let .Some(source) = read_status<relay.domain.ApprovalStatus>(request) else { return false }
+    let .Some(next) = relay.domain.approval(source, event) else { return false }
     put(request, "status", parse(std.json.encode(next)))
     true
 }
@@ -140,7 +148,7 @@ priv fn mcp_before(request: i32) -> bool needs { Values, ActorState } {
     true
 }
 
-priv fn mcp_permission(cmd: i32, bots: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
+priv fn mcp_permission(cmd: i32, bots: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
     let id = field(cmd, "connectionId")
     let c = kv("mcp:connection:${id}")
     if c <= 1 { return host_error("Connection not found") }
@@ -153,15 +161,19 @@ priv fn mcp_permission(cmd: i32, bots: i32) -> i32 needs { Values, Plugins, Cloc
         let tool = field(cmd, "tool")
         let mode = field(cmd, "mode")
         let spec = mcp_tool(get(c, "tools"), tool)
-        if !mcp_contains(bots, bot) || spec == 0 || (mode != "off" && mode != "ask" && mode != "auto") ||
-            (mode == "auto" && !yes(get(spec, "readOnly"))) { return host_error("Invalid tool permission") }
         let grants = get(c, "grants")
         let index = mcp_grant(grants, bot, tool)
+        let access = mcp_access(bots, bot, spec, grants, index)
+        let add = match mcp_change(access, mcp_mode(mode)) {
+            .Invalid => { return host_error("Invalid tool permission") },
+            .Unchanged => { return obj() },
+            .Remove => false,
+            .Set => true,
+        }
         if index >= 0 {
-            if field(Values.at(grants, index), "mode") == mode { return obj() }
             let _ = Values.sync_splice(grants, int(index), int(1))
         }
-        if mode != "off" {
+        if add {
             let grant = obj()
             setstr(grant, "botId", bot)
             setstr(grant, "tool", tool)

@@ -68,9 +68,29 @@ assert.deepEqual(events, ['start', 'throw'])
 // elsewhere cannot cover a skipped boundary or a rejected operation here.
 const { effectImports } = await import('./dist/simulation.mjs')
 
+// Check declared production dependencies, including unused permissions. The
+// native replay links view and schedules through test_deps only.
+for (const [name, dependencies] of Object.entries({
+  'relay.protocol': [],
+  'relay.domain': ['relay.protocol'],
+  'relay.view': ['relay.protocol'],
+  'relay.schedules': [],
+  'relay.kernel': ['atoms', 'relay.domain', 'relay.protocol', 'tardigrade', 'tardigrade.agent', 'tardigrade.libraries', 'tardigrade.model'],
+})) {
+  const pkg = blood(import.meta.dirname, 'pkg', 'info', name)
+  assert.deepEqual(pkg.deps.sort(), dependencies, name)
+  assert.deepEqual(pkg.caps, [], name)
+  if (name !== 'relay.protocol' && name !== 'relay.domain') continue
+  assert.equal(pkg.allow_ffi, false, name)
+  const items = blood(import.meta.dirname, 'map', '--sig', '--all', name).sigs
+  assert(items.some(item => item.kind === 'fn'), `No decisions found in ${name}`)
+  for (const item of items) {
+    assert.notEqual(item.kind, 'service', item.name)
+    assert.doesNotMatch(item.sig, /\b(needs|extern)\b/, item.name)
+  }
+}
 // Wasm preserves the import symbol, but erases which Blood service grants it.
-// Check that even an unused alias cannot give a value helper access to I/O.
-const services = blood(import.meta.dirname, 'map', '--sig', '--all', 'kernel').sigs
+const services = blood(import.meta.dirname, 'map', '--sig', '--all', 'relay.kernel').sigs
   .filter(item => item.kind === 'service').map(item => item.name)
 const owners = new Map()
 for (const { name, text } of blood(import.meta.dirname, 'show', ...services).items) {
@@ -90,7 +110,7 @@ for (const [name, [symbol, group]] of Object.entries(effectImports)) {
   owners.delete(symbol)
 }
 for (const [symbol, owner] of owners)
-  assert.equal(owner, symbol === 'cf_sync_plugin' ? 'Plugins' : 'Values', `Unexpected capability for ${symbol}`)
+  assert.equal(owner, 'Values', `Unexpected capability for ${symbol}`)
 
 const scenarios = [
   ['world', observe => run(42, [], observe), `abort.new aborted alarm.delete alarm.set alarm.start any background

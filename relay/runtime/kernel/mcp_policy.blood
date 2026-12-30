@@ -1,0 +1,48 @@
+namespace relay.kernel
+
+@derive(Copy, Eq)
+priv enum McpMode { Off, Ask, Auto, Invalid }
+
+priv fn mcp_mode(mode: str) -> McpMode {
+    match mode { "off" => .Off, "ask" => .Ask, "auto" => .Auto, _ => .Invalid }
+}
+
+@derive(Copy, Eq)
+priv enum McpTool { Missing, ReadOnly, Writable }
+
+@derive(Copy)
+priv struct McpAccess {
+    knownBot: bool, tool: McpTool, current: Option<McpMode>,
+}
+
+// Only auto requires a read-only tool. Legacy non-auto rows still require approval.
+priv fn mcp_allowed(access: McpAccess, mode: McpMode) -> bool {
+    access.knownBot && access.tool != .Missing && (mode != .Auto || access.tool == .ReadOnly)
+}
+
+@derive(Copy)
+priv enum McpGrantChange { Invalid, Unchanged, Remove, Set }
+
+priv fn mcp_change(access: McpAccess, mode: McpMode) -> McpGrantChange {
+    if mode == .Invalid || !mcp_allowed(access, mode) { return .Invalid }
+    if access.current == .Some(mode) { return .Unchanged }
+    // Off without a stored grant still revokes pending requests and publishes.
+    if mode == .Off { .Remove } else { .Set }
+}
+
+@derive(Copy)
+priv enum McpInvocation { NotPending, Denied, Accept(relay.domain.ApprovalStatus) }
+
+priv fn mcp_admit(access: McpAccess, status: Option<relay.domain.ApprovalStatus>, approve: Option<bool>) -> McpInvocation {
+    let .Some(source) = status else { return .NotPending }
+    let event: relay.domain.ApprovalEvent = match approve {
+        .Some(true) => .Dispatch,
+        .Some(false) => .Reject,
+        .None => if access.current == .Some(.Auto) { .Dispatch } else { .Ask },
+    }
+    // A closed approval takes precedence over a subsequently revoked grant.
+    let .Some(next) = relay.domain.approval(source, event) else { return .NotPending }
+    let .Some(mode) = access.current else { return .Denied }
+    if !mcp_allowed(access, mode) { return .Denied }
+    .Accept(next)
+}

@@ -40,7 +40,7 @@ priv fn ws_bots(state: i32) -> i32 needs { Values } {
     ids
 }
 
-priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let cmd = Streams.wait_json(request)
     if cmd <= 1 || text(Values.sync_typeof(get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
     let state = workspace_state()
@@ -76,7 +76,7 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, P
     ws_private(reply)
 }
 
-priv fn workspace_fetch(request: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Identity, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn workspace_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Identity, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let url = Values.sync_url(Values.sync_prop(request, js("url")))
     let path = field(url, "pathname")
     let started = now()

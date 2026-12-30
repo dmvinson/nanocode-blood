@@ -17,15 +17,9 @@ priv fn ws_find(rows: i32, id: str, key: str = "id") -> i32 needs { Values } {
 
 // KV scans are lexical. Put each row back at its numeric position.
 priv fn ws_rows(prefix: str, count: i32) -> i32 needs { Values, StorageRead } {
-    let entries = StorageRead.sync_kv_list(js(prefix))
+    let entries = Values.sync_fromEntries(StorageRead.sync_kv_list(js(prefix)))
     let rows = arr()
-    for _ in 0..num(count).to_u64() { Values.push(rows, 0) }
-    let offset = int(prefix.len().to_i32())
-    for i in 0..Values.length(entries).to_u64() {
-        let pair = Values.at(entries, i.to_i32())
-        let index = text(Values.sync_slice(Values.at(pair, 0), offset, 0))
-        put(rows, index, Values.at(pair, 1))
-    }
+    for i in 0..num(count).to_u64() { Values.push(rows, get(entries, "$prefix$i")) }
     rows
 }
 
@@ -70,7 +64,7 @@ priv fn ws_current_header(state: i32, image: i32, local: i32) -> bool needs { Va
     false
 }
 
-priv fn workspace_state(read: WsRead = WsRead.Edit) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+priv fn workspace_state(read: WsRead = WsRead.Edit) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let stored = kv("state")
     let state = if stored > 1 { stored } else { initial_state(ws_fixtures()) }
     let local = ActorState.sync_local()

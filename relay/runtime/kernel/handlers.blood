@@ -1,23 +1,23 @@
 namespace relay.kernel
 
 @export("relay_workspace_fetch")
-pub fn handle_workspace(request: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Identity, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } { workspace_fetch(request) }
+pub fn handle_workspace(request: i32) -> i32 needs { Values, Clock, Entropy, Identity, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } { workspace_fetch(request) }
 @export("relay_socket_close")
 pub fn handle_socket_close(socket: i32) -> i32 needs { Values, Sockets } { Sockets.sync_socket_close(socket, int(1000)) }
 @export("relay_workspace_alarm")
-pub fn handle_dispatch() -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } { workspace_alarm() }
+pub fn handle_dispatch() -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } { workspace_alarm() }
 @export("relay_claim")
-pub fn handle_claim(a: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_claim(a) }
+pub fn handle_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_claim(a) }
 @export("relay_progress")
-pub fn handle_progress(a: i32, delta: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_progress(a, delta) }
+pub fn handle_progress(a: i32, delta: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_progress(a, delta) }
 @export("relay_recall")
-pub fn handle_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_recall(a, name, args) }
+pub fn handle_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } { workspace_recall(a, name, args) }
 @export("relay_invoke")
-pub fn handle_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+pub fn handle_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     workspace_invoke(a, step, connection, tool, args)
 }
 @export("relay_finish")
-pub fn handle_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } { workspace_finish(a, output, recovered) }
+pub fn handle_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } { workspace_finish(a, output, recovered) }
 @export("notify")
 pub fn handle_notify(thread: i32, a: i32) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Environment, Schedule, Streams } { notify_completion(text(thread), a) }
 
