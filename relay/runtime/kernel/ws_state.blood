@@ -17,13 +17,13 @@ priv fn ws_find(rows: i32, id: str, key: str = "id") -> i32 needs { Host } {
 
 // KV scans are lexical. Put each row back at its numeric position.
 priv fn ws_rows(prefix: str, count: i32) -> i32 needs { Host } {
-    let entries = sync("kv.list", js(prefix))
+    let entries = Host.sync_kv_list(js(prefix))
     let rows = arr()
     for _ in 0..num(count).to_u64() { Host.push(rows, 0) }
     let offset = int(prefix.len().to_i32())
     for i in 0..Host.length(entries).to_u64() {
         let pair = Host.at(entries, i.to_i32())
-        let index = text(sync("slice", Host.at(pair, 0), offset))
+        let index = text(Host.sync_slice(Host.at(pair, 0), offset, 0))
         put(rows, index, Host.at(pair, 1))
     }
     rows
@@ -33,8 +33,8 @@ priv fn ws_runs(rows: i32, before: i32) -> i32 needs { Host } {
     let values = arr()
     for i in 0..Host.length(rows).to_u64() {
         let row = Host.at(rows, i.to_i32())
-        let value = sync("stringify", row)
-        if before != 0 && !yes(sync("equal", value, Host.at(before, i.to_i32()))) { save("run:$i", row) }
+        let value = Host.sync_stringify(row)
+        if before != 0 && !yes(Host.sync_equal(value, Host.at(before, i.to_i32()))) { save("run:$i", row) }
         Host.push(values, value)
     }
     values
@@ -43,7 +43,7 @@ priv fn ws_runs(rows: i32, before: i32) -> i32 needs { Host } {
 priv fn ws_revision(state: i32) -> i32 needs { Host } {
     let event = obj()
     put(event, "revision", get(state, "revision"))
-    sync("stringify", event)
+    Host.sync_stringify(event)
 }
 
 priv fn workspace_state() -> i32 needs { Host } {
@@ -56,7 +56,7 @@ priv fn workspace_state() -> i32 needs { Host } {
         put(state, "runs", runs)
         Host.remove(state, "messageCount")
         Host.remove(state, "runCount")
-        let snapshot = sync("metadata", state)
+        let snapshot = Host.sync_metadata(state)
         put(snapshot, "count", count)
         put(snapshot, "runs", ws_runs(runs, 0))
     }
@@ -65,12 +65,12 @@ priv fn workspace_state() -> i32 needs { Host } {
         let task = Host.at(runs, i.to_i32())
         if get(task, "messageId") <= 1 { put(task, "messageId", get(kv(field(task, "id")), "messageId")) }
     }
-    put(sync("metadata", state), "actor", ws_load_image())
+    put(Host.sync_metadata(state), "actor", ws_load_image())
     ws_project(state, ws_open(state))
-    let local = sync("local")
+    let local = Host.sync_local()
     if !yes(get(local, "checkedLauncher")) {
-        let layout = sync("stringify", launcher(ws_fixtures()))
-        if !yes(sync("equal", kv("launcher"), layout)) {
+        let layout = Host.sync_stringify(launcher(ws_fixtures()))
+        if !yes(Host.sync_equal(kv("launcher"), layout)) {
             workspace_save(state)
             save("launcher", layout)
         }
@@ -84,11 +84,11 @@ priv fn workspace_save(state: i32) needs { Host } {
 }
 
 priv fn ws_store(state: i32) needs { Host } {
-    let records = sync("assign", obj(), state)
+    let records = Host.sync_assign(obj(), state)
     Host.remove(records, "messages")
     Host.remove(records, "runs")
     // Snapshot data belongs only to this read/modify/write, never the owner view.
-    let snapshot = sync("metadata", state)
+    let snapshot = Host.sync_metadata(state)
     let messages = get(state, "messages")
     let runs = get(state, "runs")
     let count = int(Host.length(messages))
@@ -100,5 +100,5 @@ priv fn ws_store(state: i32) needs { Host } {
     put(records, "messageCount", count)
     put(records, "runCount", int(Host.length(runs)))
     save("state", records)
-    let _ = sync("socket.broadcast", ws_revision(state))
+    let _ = Host.sync_socket_broadcast(ws_revision(state))
 }

@@ -1,6 +1,13 @@
 namespace relay.view
 
 @derive(Copy, Eq, std.Json)
+priv enum DraftsCapability {
+    @std.Json(rename: "none") None,
+    @std.Json(rename: "remove") Remove,
+    @std.Json(rename: "write") Write,
+}
+
+@derive(Copy, Eq, std.Json)
 priv enum DraftsEvent {
     @std.Json(rename: "enqueue") Enqueue,
     @std.Json(rename: "discard") Discard,
@@ -31,7 +38,7 @@ priv struct DraftPlan {
     outbox: Vec<Pending> = Vec.new<Pending>(), send: str = "", append: bool = false,
     clear: Vec<str> = Vec.new<str>(), transfer: str = "", remove: Vec<str> = Vec.new<str>(),
     entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
-    storage: str = "", refresh: bool = false, hideNotice: bool = false, error: str = "",
+    storage: DraftsCapability = DraftsCapability.None, refresh: bool = false, hideNotice: bool = false, error: str = "",
 }
 
 priv fn draftValid(item: Pending) -> bool {
@@ -100,7 +107,7 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
     }
     if snapshot && req.apple { plan.files = req.files.clone() }
     if req.event == DraftsEvent.Save && !req.signedOut {
-        plan.storage = if plan.entries.len() + plan.files.len() + plan.outbox.len() == 0 { "remove" } else { "write" }
+        plan.storage = if plan.entries.len() + plan.files.len() + plan.outbox.len() == 0 { DraftsCapability.Remove } else { DraftsCapability.Write }
     }
     if req.event == DraftsEvent.Complete { plan.refresh = req.apple && !req.accepted && !req.signedOut }
     if req.event == DraftsEvent.Enqueue && req.intent is .Some(intent) {

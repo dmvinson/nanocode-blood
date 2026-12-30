@@ -1,0 +1,46 @@
+namespace relay.schedules
+
+@derive(Copy, std.Json)
+priv enum StorageFault {
+    Full, CorruptImage, LegacyRows, Downgrade, BeforeOutput, AfterOutput,
+    LegacyOutput, CorruptReceipt, AfterPublish, CorruptOutput, CorruptClient,
+    BeforeSubmit, AfterSubmit, AfterCleanup,
+}
+
+@derive(std.Json)
+priv struct StoragePlan { fault: StorageFault, site: str, run: bool, after: bool, op: str, resend: bool }
+
+// Every seed covers each recovery contract. Vary the rejected write in the
+// synchronous submit batch and whether a client retries during recovery.
+@export("storage")
+pub fn storage(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let seed = try { std.json.decode<u32>(raw)? } catch { std.json.Bad { .. } => { return -1 } }
+    let tape = std.tape.fresh(seed.to_u64())
+    let sites = ["client:storage", "ws:actor:1", "message:0", "run:0", "state"]
+    let plans = Vec.new<StoragePlan>()
+    for fault in [StorageFault.Full, .CorruptImage, .LegacyRows, .Downgrade, .BeforeOutput,
+                  .AfterOutput, .LegacyOutput, .CorruptReceipt, .AfterPublish, .CorruptOutput, .CorruptClient,
+                  .BeforeSubmit, .AfterSubmit, .AfterCleanup] {
+        let (site, run, after) = match fault {
+            .Full => (sites[tape.pick(sites.len())].clone(), false, false),
+            .BeforeSubmit => ("setAlarm", false, false),
+            .AfterSubmit => ("setAlarm", false, true),
+            .BeforeOutput => ("provider.receipt", true, false),
+            .AfterOutput | .LegacyOutput | .CorruptReceipt | .CorruptOutput => ("provider.receipt", true, true),
+            .AfterCleanup => ("deleteAlarm", true, true),
+            .CorruptClient => ("client:storage", false, false),
+            .AfterPublish => ("provider.receipt", true, false),
+            .CorruptImage | .LegacyRows | .Downgrade => ("ws:actor:1", false, false),
+        }
+        let op = match fault {
+            .AfterPublish => "delete",
+            .BeforeSubmit | .AfterSubmit | .AfterCleanup => "alarm",
+            _ => "put",
+        }
+        plans.push(StoragePlan { fault, site, run, after, op, resend: tape.bool() })
+    }
+    let json = std.json.encode(plans)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

@@ -1,9 +1,9 @@
 namespace relay.kernel
 
-priv fn mcp_error(message: str) -> i32 needs { Host } { -sync("error", js(message)) }
-priv fn mcp_array(value: i32) -> bool needs { Host } { yes(sync("isArray", value)) }
+priv fn mcp_error(message: str) -> i32 needs { Host } { -Host.sync_error(js(message)) }
+priv fn mcp_array(value: i32) -> bool needs { Host } { yes(Host.sync_isArray(value)) }
 priv fn mcp_object(value: i32) -> bool needs { Host } {
-    value > 1 && text(sync("typeof", value)) == "object" && !mcp_array(value)
+    value > 1 && text(Host.sync_typeof(value)) == "object" && !mcp_array(value)
 }
 
 priv fn mcp_contains(values: i32, name: str) -> bool needs { Host } {
@@ -21,20 +21,20 @@ priv fn mcp_subset(ids: i32, grants: i32) -> bool needs { Host } {
 }
 
 priv fn mcp_servers() -> i32 needs { Host } {
-    let servers = sync("env", js("MCP_STDIO_SERVERS"))
-    if mcp_array(servers) && yes(sync("bound", js("MCP_STDIO"))) { return servers }
+    let servers = Host.sync_env(js("MCP_STDIO_SERVERS"))
+    if mcp_array(servers) && yes(Host.sync_bound(js("MCP_STDIO"))) { return servers }
     arr()
 }
 
 priv fn mcp_available(target: i32) -> bool needs { Host } {
     let kind = field(target, "type")
     if env("RELAY_FIXTURES") == "1" { return kind == "fixture" }
-    kind == "http" || (kind == "stdio" && text(sync("typeof", get(target, "server"))) == "string" &&
+    kind == "http" || (kind == "stdio" && text(Host.sync_typeof(get(target, "server"))) == "string" &&
         mcp_contains(mcp_servers(), field(target, "server")))
 }
 
 priv fn mcp_records(prefix: str) -> i32 needs { Host } {
-    let entries = sync("kv.list", js(prefix))
+    let entries = Host.sync_kv_list(js(prefix))
     let records = arr()
     for i in 0..Host.length(entries) { Host.push(records, Host.at(Host.at(entries, i), 1)) }
     records
@@ -56,7 +56,7 @@ priv fn mcp_changed() needs { Host } {
     let runs = get(state, "runs")
     for i in 0..Host.length(runs) {
         if field(Host.at(runs, i), "status") == "waiting" {
-            let _ = sync("alarm.start", sync("now"))
+            let _ = Host.sync_alarm_start(Host.sync_now())
             return
         }
     }
@@ -101,12 +101,12 @@ priv fn mcp_matches(r: i32, change: McpRevocation) -> bool needs { Host } {
             (get(r, "memoryIds") <= 1 || mcp_contains(get(r, "memoryIds"), memory)),
         .Connection(id) => connection == id,
         .Permission(id, bot, tool) => connection == id && field(r, "botId") == bot && name == tool,
-        .Catalog(id, old, fresh) => connection == id && !yes(sync("equal", mcp_tool(old, name), mcp_tool(fresh, name))),
+        .Catalog(id, old, fresh) => connection == id && !yes(Host.sync_equal(mcp_tool(old, name), mcp_tool(fresh, name))),
     }
 }
 
 priv fn mcp_local(key: str) -> i32 needs { Host } {
-    let local = sync("local")
+    let local = Host.sync_local()
     if get(local, key) == 0 { put(local, key, obj()) }
     get(local, key)
 }
@@ -114,7 +114,7 @@ priv fn mcp_local(key: str) -> i32 needs { Host } {
 priv fn mcp_revoke(change: McpRevocation) needs { Host } {
     // In-flight preparations share the request object, never its invocation-local handle.
     let preparing = mcp_local("mcpPreparing")
-    let keys = sync("keys", preparing)
+    let keys = Host.sync_keys(preparing)
     for i in 0..Host.length(keys) {
         let request = get(preparing, text(Host.at(keys, i)))
         if mcp_matches(request, change) { let _ = mcp_step(request, 4) }
@@ -157,7 +157,7 @@ priv fn mcp_permission(cmd: i32, bots: i32) -> i32 needs { Host } {
         let index = mcp_grant(grants, bot, tool)
         if index >= 0 {
             if field(Host.at(grants, index), "mode") == mode { return obj() }
-            let _ = sync("splice", grants, int(index), int(1))
+            let _ = Host.sync_splice(grants, int(index), int(1))
         }
         if mode != "off" {
             let grant = obj()

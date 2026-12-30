@@ -15,11 +15,11 @@ priv fn provider_args(a: i32, b: i32 = 0, c: i32 = 0, d: i32 = 0, e: i32 = 0) ->
     args
 }
 
-priv fn provider_error(message: str) -> i32 needs { Host } { -sync("error", js(message)) }
-priv fn provider_string(h: i32) -> bool needs { Host } { text(sync("typeof", h)) == "string" }
-priv fn provider_array(h: i32) -> bool needs { Host } { yes(sync("isArray", h)) }
+priv fn provider_error(message: str) -> i32 needs { Host } { -Host.sync_error(js(message)) }
+priv fn provider_string(h: i32) -> bool needs { Host } { text(Host.sync_typeof(h)) == "string" }
+priv fn provider_array(h: i32) -> bool needs { Host } { yes(Host.sync_isArray(h)) }
 priv fn provider_object(h: i32) -> bool needs { Host } {
-    h > 1 && text(sync("typeof", h)) == "object" && !provider_array(h)
+    h > 1 && text(Host.sync_typeof(h)) == "object" && !provider_array(h)
 }
 priv fn provider_typed(kind: str) -> i32 needs { Host } {
     let item = obj()
@@ -30,18 +30,18 @@ priv fn provider_typed(kind: str) -> i32 needs { Host } {
 priv fn run_enqueue(a: i32) -> i32 needs { Host } {
     if yes(kv("assignment")) {
         if yes(kv("done")) { return 0 }
-        let alarm = wait("alarm.get")
+        let alarm = Host.wait_alarm_get()
         if alarm < 0 { return alarm }
         if alarm > 1 { return 0 }
     } else { save("assignment", a) }
-    wait("alarm.set", sync("now"))
+    Host.wait_alarm_set(Host.sync_now())
 }
 
 priv fn run_cancel() -> i32 needs { Host } {
-    let controller = get(sync("local"), "controller")
-    if controller > 1 { let _ = sync("abort", controller) }
+    let controller = get(Host.sync_local(), "controller")
+    if controller > 1 { let _ = Host.sync_abort(controller) }
     save("done", flag(true))
-    wait("alarm.delete")
+    Host.wait_alarm_delete()
 }
 
 @export("relay_stream")
@@ -55,10 +55,10 @@ priv fn provider_stream(input: i32, signal: i32, a: i32, events: i32) -> i32 nee
     put(output, "failed", flag(false))
     put(output, "pack", flag(false))
     let timing = obj()
-    put(timing, "start", sync("now"))
+    put(timing, "start", Host.sync_now())
     let run = ProviderRun { assignment: a, signal, output, timing, events, fragments: arr(),
         step: if yes(get(a, "step")) { num(get(a, "step")) } else { 0 } }
-    let result = if yes(sync("aborted", signal)) { provider_error("Aborted") }
+    let result = if yes(Host.sync_aborted(signal)) { provider_error("Aborted") }
         else if env("RELAY_FIXTURES") == "1" { provider_fixture(mut run, input) }
         else { provider_account(mut run, input) }
     if run.stale { return 0 }
@@ -71,8 +71,8 @@ priv fn provider_stream(input: i32, signal: i32, a: i32, events: i32) -> i32 nee
         put(output, "pack", flag(false))
         setstr(output, "text", if connect { message } else { "Could not finish the reply. Check provider sign-in and try again." })
         if message == "Connect ChatGPT to continue" { setstr(output, "code", "connect") }
-    } else { put(output, "text", sync("join", run.fragments, js(""))) }
-    put(timing, "end", sync("now"))
+    } else { put(output, "text", Host.sync_join(run.fragments, js(""))) }
+    put(timing, "end", Host.sync_now())
     put(output, "timing", timing)
     output
 }
@@ -80,7 +80,7 @@ priv fn provider_stream(input: i32, signal: i32, a: i32, events: i32) -> i32 nee
 priv fn provider_delta(mut run: ProviderRun, value: i32) -> i32 needs { Host } {
     let pack = value == 0
     if pack { put(run.output, "pack", flag(true)) } else {
-        if get(run.timing, "first") == 0 { put(run.timing, "first", sync("now")) }
+        if get(run.timing, "first") == 0 { put(run.timing, "first", Host.sync_now()) }
         Host.push(run.fragments, value)
     }
     if run.events > 1 {
@@ -90,7 +90,7 @@ priv fn provider_delta(mut run: ProviderRun, value: i32) -> i32 needs { Host } {
         return 0
     }
     if now() - run.updated >= 200.0 {
-        let snapshot = sync("join", run.fragments, js(""))
+        let snapshot = Host.sync_join(run.fragments, js(""))
         let ok = rpc("WORKSPACES", "owner", "progress", provider_args(run.assignment, snapshot))
         if ok < 0 { put(run.timing, "lostProgress", flag(true)) }
         else if !yes(ok) { run.stale = true; return provider_error("Stale attempt") }
@@ -136,9 +136,9 @@ priv fn provider_fixture(mut run: ProviderRun, input: i32) -> i32 needs { Host }
         return provider_delta(mut run, get(input, "toolResult"))
     }
     let prompt = get(input, "prompt")
-    let found = sync("match", sync("trim", prompt), js("^(weather|post note)[: ]+(.+)$"), js("i"))
+    let found = Host.sync_match(Host.sync_trim(prompt), js("^(weather|post note)[: ]+(.+)$"), js("i"))
     if yes(found) {
-        let weather = text(sync("lower", Host.at(found, 1))) == "weather"
+        let weather = text(Host.sync_lower(Host.at(found, 1))) == "weather"
         let name = if weather { "weather" } else { "post_note" }
         let tools = get(input, "tools")
         for i in 0..Host.length(tools) {
@@ -153,17 +153,17 @@ priv fn provider_fixture(mut run: ProviderRun, input: i32) -> i32 needs { Host }
         }
         return provider_delta(mut run, js("This tool is not enabled in this chat."))
     }
-    let pack = yes(sync("match", prompt, js("\\bpack(?:ing)?\\s+list\\b"), js("i")))
+    let pack = yes(Host.sync_match(prompt, js("\\bpack(?:ing)?\\s+list\\b"), js("i")))
     for i in 0..2 {
-        let slept = wait("sleep", int(80))
+        let slept = Host.wait_sleep(int(80))
         if slept < 0 { return slept }
-        if yes(sync("aborted", run.signal)) { return provider_error("Aborted") }
+        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
         let part = if pack { if i == 0 { "Your packing list " } else { "is ready." } }
             else { if i == 0 { "I can help " } else { "plan your trip." } }
         let result = provider_delta(mut run, js(part))
         if result < 0 { return result }
     }
-    if yes(sync("aborted", run.signal)) { return provider_error("Aborted") }
+    if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
     if pack { return provider_delta(mut run, 0) }
     0
 }

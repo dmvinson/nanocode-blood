@@ -247,14 +247,20 @@ private struct Diagnostic: Decodable {
   private func saveDrafts() {
     #if RELAY_ACCESS
       guard !changingDrafts else { return }
-      let source = SavedDrafts(text: drafts, attachments: attachments, outbox: outbox)
-      var input = source.input(event: "save")
-      input["signedOut"] = access.expired || signedOut
-      guard let plan = try? clientStep("drafts", input) else { return }
-      if plan["storage"] as? String == "remove" { SavedDrafts.clear() }
-      if plan["storage"] as? String == "write", let saved = source.projected(plan) { SavedDrafts.save(saved) }
+      _ = persist(SavedDrafts(text: drafts, attachments: attachments, outbox: outbox))
     #endif
   }
+  #if RELAY_ACCESS
+    private func persist(_ source: SavedDrafts, requiring receipt: String? = nil) -> Bool {
+      var input = source.input(event: "save")
+      input["signedOut"] = access.expired || signedOut
+      guard let plan = try? clientStep("drafts", input) else { return false }
+      if receipt == nil && plan["storage"] as? String == "remove" { SavedDrafts.clear() }
+      guard plan["storage"] as? String == "write", let saved = source.projected(plan) else { return false }
+      if let receipt, !saved.outbox.contains(where: { $0.id == receipt }) { return false }
+      return SavedDrafts.save(saved)
+    }
+  #endif
   private var pendingDrafts: [[String: Any]] {
     outbox.map { item in
       var fields = item.pending
@@ -273,12 +279,26 @@ private struct Diagnostic: Decodable {
       let id = plan["send"] as? String, !id.isEmpty, let transfer = plan["transfer"] as? String,
       let clear = plan["clear"] as? [String] else { return }
     if plan["append"] as? Bool == true {
+      var nextAttachments = attachments
+      let file = transfer.isEmpty ? nil : nextAttachments.removeValue(forKey: transfer)
+      let nextOutbox = outbox + [Outgoing(id: id, thread: room, action: action, attachment: file)]
+      var nextDrafts = drafts
+      for key in clear { nextDrafts[key] = nil }
+      #if RELAY_ACCESS
+        let next = SavedDrafts(text: nextDrafts, attachments: nextAttachments, outbox: nextOutbox)
+        let failure = "Not sent. Unlock your device or free up storage, then try again."
+        guard persist(next, requiring: id) else {
+          pollFailed = false
+          notice = failure
+          return
+        }
+        if notice == failure { notice = "" }
+      #endif
       changingDrafts = true
-      let file = transfer.isEmpty ? nil : attachments.removeValue(forKey: transfer)
-      outbox.append(Outgoing(id: id, thread: room, action: action, attachment: file))
-      for key in clear { drafts[key] = nil }
+      attachments = nextAttachments
+      outbox = nextOutbox
+      drafts = nextDrafts
       changingDrafts = false
-      saveDrafts()
     }
     guard let item = outbox.first(where: { $0.id == id }) else { return }
     sending.insert(id)
@@ -1925,6 +1945,7 @@ struct Root: View {
   #endif
 }
 
+#if !OUTBOX_REPLAY
 @main struct Relay: App {
   #if os(iOS) && RELAY_ACCESS
     @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var notifications
@@ -1948,3 +1969,4 @@ struct Root: View {
     #endif
   }
 }
+#endif

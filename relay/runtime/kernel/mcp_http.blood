@@ -1,7 +1,7 @@
 namespace relay.kernel
 
 priv fn mcp_http_matches(value: i32, pattern: str) -> bool needs { Host } {
-    sync("match", value, js(pattern), js("i")) > 1
+    Host.sync_match(value, js(pattern), js("i")) > 1
 }
 
 priv fn mcp_http_auth(auth: i32, url: i32, headers: i32, secrets: i32) -> i32 needs { Host } {
@@ -20,20 +20,20 @@ priv fn mcp_http_auth(auth: i32, url: i32, headers: i32, secrets: i32) -> i32 ne
     if kind != "headers" { return mcp_error("Invalid MCP authentication") }
     let custom = get(auth, "headers")
     if !mcp_object(custom) { return mcp_error("Invalid MCP custom header") }
-    let keys = sync("keys", custom)
+    let keys = Host.sync_keys(custom)
     let reserved = "^(?:host|connection|transfer-encoding|cookie|origin|referer|forwarded|upgrade|te|trailer|expect|x-forwarded-.*|cf-(?!access-client-(?:id|secret)$).*|sec-.*|proxy-.*|content-.*|mcp-.*)$"
     for i in 0..Host.length(keys) {
         let key = Host.at(keys, i)
-        let name = text(sync("lower", key))
+        let name = text(Host.sync_lower(key))
         let value = get(custom, text(key))
         if !mcp_http_matches(key, "^[a-z0-9_-]+$") || mcp_http_matches(key, reserved) || get(headers, name) != 0 ||
             !mcp_http_string(value) || !mcp_http_matches(value, "^[ -~]+$") { return mcp_error("Invalid MCP custom header") }
-        let trimmed = sync("trim", value)
+        let trimmed = Host.sync_trim(value)
         if !yes(trimmed) { return mcp_error("Invalid MCP custom header") }
         put(headers, name, trimmed)
         Host.push(secrets, trimmed)
         if name == "authorization" {
-            let parts = sync("match", trimmed, js("^[^ ]+ +(.+)$"), js(""))
+            let parts = Host.sync_match(trimmed, js("^[^ ]+ +(.+)$"), js(""))
             if parts > 1 { Host.push(secrets, Host.at(parts, 1)) }
         }
     }
@@ -44,29 +44,29 @@ priv fn mcp_http_post(url: i32, headers: i32, message: i32, id: i32) -> i32 need
     let init = obj()
     setstr(init, "method", "POST")
     put(init, "headers", headers)
-    let body = sync("stringify", message)
+    let body = Host.sync_stringify(message)
     if body < 0 { return body }
     put(init, "body", body)
     let reply = mcp_send(url, init)
     if reply < 0 { return reply }
-    if !yes(sync("prop", reply, js("ok"))) {
-        let status = num(sync("prop", reply, js("status")))
+    if !yes(Host.sync_prop(reply, js("ok"))) {
+        let status = num(Host.sync_prop(reply, js("status")))
         return mcp_error("MCP HTTP ${status}")
     }
     if id == 0 {
-        let cancelled = wait("body.cancel", reply)
+        let cancelled = Host.wait_body_cancel(reply)
         if cancelled < 0 { return cancelled }
         return obj()
     }
     let envelope = mcp_read(reply, id)
     if envelope < 0 { return envelope }
     let result = get(envelope, "result")
-    if field(envelope, "jsonrpc") != "2.0" || !yes(sync("equal", get(envelope, "id"), int(id))) ||
+    if field(envelope, "jsonrpc") != "2.0" || !yes(Host.sync_equal(get(envelope, "id"), int(id))) ||
         get(envelope, "method") != 0 || get(envelope, "error") != 0 || !mcp_object(result) {
         return mcp_error("MCP request failed")
     }
     if id == 1 {
-        let session = sync("header", reply, js("mcp-session-id"))
+        let session = Host.sync_header(reply, js("mcp-session-id"))
         if session > 1 {
             if !mcp_http_matches(session, "^[!-~]+$") { return mcp_error("Invalid MCP session") }
             put(headers, "mcp-session-id", session)
@@ -117,15 +117,15 @@ priv fn mcp_http(target: i32, request: i32) -> i32 needs { Host } {
         setstr(init, "method", "DELETE")
         put(init, "headers", headers)
         let reply = mcp_send(url, init)
-        if reply > 1 { let _ = wait("body.cancel", reply) }
+        if reply > 1 { let _ = Host.wait_body_cancel(reply) }
     }
     if result < 0 { return result }
-    let output = if request == 0 { sync("stringify", result) } else { result }
+    let output = if request == 0 { Host.sync_stringify(result) } else { result }
     if output < 0 { return output }
     let rendered = text(output)
     for i in 0..Host.length(secrets) {
         let secret = Host.at(secrets, i)
-        let escaped = sync("slice", sync("stringify", secret), int(1), int(-1))
+        let escaped = Host.sync_slice(Host.sync_stringify(secret), int(1), int(-1))
         if rendered.contains(text(secret)) || rendered.contains(text(escaped)) {
             return mcp_error("MCP server returned private credentials")
         }

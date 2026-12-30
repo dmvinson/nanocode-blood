@@ -6,18 +6,18 @@ priv fn mcp_oauth_exchange(client: i32, params: i32) -> i32 needs { Host } {
     let form = obj()
     put(form, "client_id", get(client, "clientId"))
     put(form, "resource", get(client, "resource"))
-    let _ = sync("assign", form, params)
+    let _ = Host.sync_assign(form, params)
     let res = mcp_send(url, mcp_oauth_request(form, true))
     if res < 0 { return res }
-    if !yes(sync("prop", res, js("ok"))) { return mcp_error("OAuth token exchange failed") }
+    if !yes(Host.sync_prop(res, js("ok"))) { return mcp_error("OAuth token exchange failed") }
     let token = mcp_read(res, 0)
     if token < 0 { return token }
     let access = get(token, "access_token")
     let refresh = get(token, "refresh_token")
     let ttl = get(token, "expires_in")
-    if text(access).is_empty() || !yes(sync("match", access, js("^[-a-zA-Z0-9._~+/]+=*$"), js(""))) ||
-        text(sync("lower", js(field(token, "token_type")))) != "bearer" ||
-        (refresh != 0 && text(refresh).is_empty()) || (ttl != 0 && (text(sync("typeof", ttl)) != "number" ||
+    if text(access).is_empty() || !yes(Host.sync_match(access, js("^[-a-zA-Z0-9._~+/]+=*$"), js(""))) ||
+        text(Host.sync_lower(js(field(token, "token_type")))) != "bearer" ||
+        (refresh != 0 && text(refresh).is_empty()) || (ttl != 0 && (text(Host.sync_typeof(ttl)) != "number" ||
         !Host.numeric(ttl).is_finite() || Host.numeric(ttl) <= 0.0)) {
         return mcp_error("OAuth token exchange failed")
     }
@@ -34,15 +34,15 @@ priv fn mcp_oauth_exchange(client: i32, params: i32) -> i32 needs { Host } {
 // The manager consumes the pending record before exchanging a single-use code.
 priv fn mcp_complete(pending: i32, callbackUrl: str) -> i32 needs { Host } {
     let raw = js(callbackUrl)
-    let url = sync("url", raw)
+    let url = Host.sync_url(raw)
     if !mcp_object(pending) || url <= 1 { return mcp_error("Invalid OAuth callback") }
     let origin = field(url, "origin")
     let path = field(url, "pathname")
-    let codes = sync("paramsAll", raw, js("code"))
-    let states = sync("paramsAll", raw, js("state"))
-    let issuers = sync("paramsAll", raw, js("iss"))
+    let codes = Host.sync_paramsAll(raw, js("code"))
+    let states = Host.sync_paramsAll(raw, js("state"))
+    let issuers = Host.sync_paramsAll(raw, js("iss"))
     if yes(get(url, "username")) || yes(get(url, "password")) || yes(get(url, "hash")) ||
-        "${origin}${path}" != field(pending, "redirectUri") || Host.length(sync("paramsAll", raw, js("error"))) != 0 ||
+        "${origin}${path}" != field(pending, "redirectUri") || Host.length(Host.sync_paramsAll(raw, js("error"))) != 0 ||
         Host.length(codes) != 1 || !yes(Host.at(codes, 0)) || !yes(get(pending, "state")) ||
         Host.length(states) != 1 || text(Host.at(states, 0)) != field(pending, "state") ||
         !(Host.numeric(get(pending, "expires")) > now()) || Host.length(issuers) > 1 ||
@@ -71,7 +71,7 @@ priv fn mcp_complete(pending: i32, callbackUrl: str) -> i32 needs { Host } {
 priv fn mcp_credentials(auth: i32, url: i32) -> i32 needs { Host } {
     let grant = get(auth, "grant")
     if !yes(grant) || field(grant, "resource") != field(url, "href") ||
-        !yes(sync("equal", get(grant, "clientId"), get(auth, "clientId"))) { return mcp_error("Reconnect MCP OAuth") }
+        !yes(Host.sync_equal(get(grant, "clientId"), get(auth, "clientId"))) { return mcp_error("Reconnect MCP OAuth") }
     let expires = get(grant, "expires")
     if expires != 0 && Host.numeric(expires) <= now() + 30000.0 {
         let refresh = get(grant, "refresh")

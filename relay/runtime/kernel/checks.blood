@@ -5,19 +5,19 @@ namespace relay.kernel
 @export("relay_workspace_load")
 pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Host } {
     let state = workspace_state()
-    let _ = sync("assign", snapshot, sync("metadata", state))
+    let _ = Host.sync_assign(snapshot, Host.sync_metadata(state))
     state
 }
 
 @export("relay_workspace_save")
 pub fn workspace_save_handle(state: i32, snapshot: i32, commit: i32) -> i32 needs { Host } {
-    let metadata = sync("metadata", state)
-    let _ = sync("assign", metadata, snapshot)
+    let metadata = Host.sync_metadata(state)
+    let _ = Host.sync_assign(metadata, snapshot)
     let event = try { std.json.decode<WsCommit>(json(commit))? } catch {
-        std.json.Bad { .. } => return -sync("error", js("Invalid workspace commit"))
+        std.json.Bad { .. } => return -Host.sync_error(js("Invalid workspace commit"))
     }
     ws_commit(state, event.updates)
-    sync("assign", snapshot, metadata)
+    Host.sync_assign(snapshot, metadata)
 }
 
 @export("relay_initial_state")

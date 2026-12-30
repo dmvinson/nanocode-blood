@@ -18,8 +18,107 @@ extern service Host {
     fn get(obj: i32, key: [u8]) -> i32 = "cf_get"
     fn set(obj: i32, key: [u8], value: i32) = "cf_set"
     fn remove(obj: i32, key: [u8]) = "cf_remove"
-    fn sync(name: [u8], a: i32, b: i32, c: i32) -> i32 = "cf_sync"
-    fn wait(name: [u8], a: i32, b: i32, c: i32) -> i32 = "cf_wait"
+    fn sync_abort(a: i32) -> i32 = "cf_sync_abort"
+    fn sync_abort_new() -> i32 = "cf_sync_abort_new"
+    fn sync_aborted(a: i32) -> i32 = "cf_sync_aborted"
+    fn sync_alarm_start(a: i32) -> i32 = "cf_sync_alarm_start"
+    fn sync_any(a: i32, b: i32) -> i32 = "cf_sync_any"
+    fn sync_assign(a: i32, b: i32) -> i32 = "cf_sync_assign"
+    fn sync_background(a: i32, b: i32, c: i32) -> i32 = "cf_sync_background"
+    fn sync_base64Length(a: i32) -> i32 = "cf_sync_base64Length"
+    fn sync_bound(a: i32) -> i32 = "cf_sync_bound"
+    fn sync_cancel(a: i32) -> i32 = "cf_sync_cancel"
+    fn sync_charCodeAt(a: i32, b: i32) -> i32 = "cf_sync_charCodeAt"
+    fn sync_clone(a: i32) -> i32 = "cf_sync_clone"
+    fn sync_container() -> i32 = "cf_sync_container"
+    fn sync_container_start(a: i32, b: i32) -> i32 = "cf_sync_container_start"
+    fn sync_date(a: i32) -> i32 = "cf_sync_date"
+    fn sync_decode(a: i32, b: i32, c: i32) -> i32 = "cf_sync_decode"
+    fn sync_decode64(a: i32) -> i32 = "cf_sync_decode64"
+    fn sync_decoder() -> i32 = "cf_sync_decoder"
+    fn sync_deferred() -> i32 = "cf_sync_deferred"
+    fn sync_encodeForm(a: i32) -> i32 = "cf_sync_encodeForm"
+    fn sync_env(a: i32) -> i32 = "cf_sync_env"
+    fn sync_equal(a: i32, b: i32) -> i32 = "cf_sync_equal"
+    fn sync_error(a: i32) -> i32 = "cf_sync_error"
+    fn sync_fatalDecoder() -> i32 = "cf_sync_fatalDecoder"
+    fn sync_header(a: i32, b: i32) -> i32 = "cf_sync_header"
+    fn sync_indexOf(a: i32, b: i32) -> i32 = "cf_sync_indexOf"
+    fn sync_isArray(a: i32) -> i32 = "cf_sync_isArray"
+    fn sync_isLocal() -> i32 = "cf_sync_isLocal"
+    fn sync_iso(a: i32) -> i32 = "cf_sync_iso"
+    fn sync_join(a: i32, b: i32) -> i32 = "cf_sync_join"
+    fn sync_jose_header(a: i32) -> i32 = "cf_sync_jose_header"
+    fn sync_keys(a: i32) -> i32 = "cf_sync_keys"
+    fn sync_kv_delete(a: i32) -> i32 = "cf_sync_kv_delete"
+    fn sync_kv_get(a: i32) -> i32 = "cf_sync_kv_get"
+    fn sync_kv_list(a: i32) -> i32 = "cf_sync_kv_list"
+    fn sync_kv_put(a: i32, b: i32) -> i32 = "cf_sync_kv_put"
+    fn sync_literalIndex(a: i32, b: i32) -> i32 = "cf_sync_literalIndex"
+    fn sync_local() -> i32 = "cf_sync_local"
+    fn sync_lower(a: i32) -> i32 = "cf_sync_lower"
+    fn sync_match(a: i32, b: i32, c: i32) -> i32 = "cf_sync_match"
+    fn sync_metadata(a: i32) -> i32 = "cf_sync_metadata"
+    fn sync_now() -> i32 = "cf_sync_now"
+    fn sync_paramsAll(a: i32, b: i32) -> i32 = "cf_sync_paramsAll"
+    fn sync_parse(a: i32) -> i32 = "cf_sync_parse"
+    fn sync_pipes(a: i32) -> i32 = "cf_sync_pipes"
+    fn sync_plugin(a: i32) -> i32 = "cf_sync_plugin"
+    fn sync_prop(a: i32, b: i32) -> i32 = "cf_sync_prop"
+    fn sync_randomUrl(a: i32) -> i32 = "cf_sync_randomUrl"
+    fn sync_reader(a: i32, b: i32) -> i32 = "cf_sync_reader"
+    fn sync_request(a: i32, b: i32) -> i32 = "cf_sync_request"
+    fn sync_request_header(a: i32, b: i32, c: i32) -> i32 = "cf_sync_request_header"
+    fn sync_resolve(a: i32, b: i32) -> i32 = "cf_sync_resolve"
+    fn sync_response(a: i32, b: i32, c: i32) -> i32 = "cf_sync_response"
+    fn sync_response_json(a: i32, b: i32, c: i32) -> i32 = "cf_sync_response_json"
+    fn sync_rpc_start(a: i32, b: i32, c: i32) -> i32 = "cf_sync_rpc_start"
+    fn sync_same(a: i32, b: i32) -> i32 = "cf_sync_same"
+    fn sync_schema(a: i32, b: i32) -> i32 = "cf_sync_schema"
+    fn sync_signal(a: i32) -> i32 = "cf_sync_signal"
+    fn sync_slice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_slice"
+    fn sync_socket_broadcast(a: i32) -> i32 = "cf_sync_socket_broadcast"
+    fn sync_socket_close(socket: i32, code: i32) -> i32 = "cf_sync_socket_close"
+    fn sync_sort(a: i32) -> i32 = "cf_sync_sort"
+    fn sync_splice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_splice"
+    fn sync_stringify(a: i32) -> i32 = "cf_sync_stringify"
+    fn sync_timeout(a: i32) -> i32 = "cf_sync_timeout"
+    fn sync_trim(a: i32) -> i32 = "cf_sync_trim"
+    fn sync_typeof(a: i32) -> i32 = "cf_sync_typeof"
+    fn sync_url(a: i32) -> i32 = "cf_sync_url"
+    fn sync_urlProtocol(a: i32, b: i32) -> i32 = "cf_sync_urlProtocol"
+    fn sync_urlSet(a: i32, b: i32) -> i32 = "cf_sync_urlSet"
+    fn sync_utf8Length(a: i32) -> i32 = "cf_sync_utf8Length"
+    fn sync_uuid() -> i32 = "cf_sync_uuid"
+    fn sync_waitUntil(a: i32) -> i32 = "cf_sync_waitUntil"
+    fn sync_wellFormed(a: i32) -> i32 = "cf_sync_wellFormed"
+    fn sync_words(a: i32) -> i32 = "cf_sync_words"
+    fn wait_alarm_delete() -> i32 = "cf_wait_alarm_delete"
+    fn wait_alarm_get() -> i32 = "cf_wait_alarm_get"
+    fn wait_alarm_set(a: i32) -> i32 = "cf_wait_alarm_set"
+    fn wait_assets(a: i32) -> i32 = "cf_wait_assets"
+    fn wait_body_cancel(a: i32) -> i32 = "cf_wait_body_cancel"
+    fn wait_container_destroy(a: i32) -> i32 = "cf_wait_container_destroy"
+    fn wait_container_exec(a: i32, b: i32, c: i32) -> i32 = "cf_wait_container_exec"
+    fn wait_do_fetch(a: i32, b: i32, c: i32) -> i32 = "cf_wait_do_fetch"
+    fn wait_exclusive(a: i32, b: i32) -> i32 = "cf_wait_exclusive"
+    fn wait_fetch(a: i32, b: i32) -> i32 = "cf_wait_fetch"
+    fn wait_fetchAllSettled(a: i32) -> i32 = "cf_wait_fetchAllSettled"
+    fn wait_jose_verify(a: i32, b: i32, c: i32) -> i32 = "cf_wait_jose_verify"
+    fn wait_json(a: i32) -> i32 = "cf_wait_json"
+    fn wait_jwt_verify(a: i32, b: i32, c: i32) -> i32 = "cf_wait_jwt_verify"
+    fn wait_read(a: i32) -> i32 = "cf_wait_read"
+    fn wait_rpc(a: i32, b: i32, c: i32) -> i32 = "cf_wait_rpc"
+    fn wait_sandbox_run(a: i32, b: i32) -> i32 = "cf_wait_sandbox_run"
+    fn wait_service(a: i32, b: i32, c: i32) -> i32 = "cf_wait_service"
+    fn wait_settle(a: i32) -> i32 = "cf_wait_settle"
+    fn wait_sha256Url(a: i32) -> i32 = "cf_wait_sha256Url"
+    fn wait_sha256hex(a: i32) -> i32 = "cf_wait_sha256hex"
+    fn wait_signJWT(a: i32, b: i32, c: i32) -> i32 = "cf_wait_signJWT"
+    fn wait_sleep(a: i32) -> i32 = "cf_wait_sleep"
+    fn wait_socket_open(a: i32) -> i32 = "cf_wait_socket_open"
+    fn wait_writer_close(a: i32) -> i32 = "cf_wait_writer_close"
+    fn wait_writer_write(a: i32, b: i32) -> i32 = "cf_wait_writer_write"
 }
 
 priv fn js(s: str) -> i32 needs { Host } { Host.string(s) }
@@ -34,26 +133,24 @@ priv fn get(h: i32, key: str) -> i32 needs { Host } { Host.get(h, key) }
 priv fn field(h: i32, key: str) -> str needs { Host } { text(get(h, key)) }
 priv fn put(h: i32, key: str, value: i32) needs { Host } { Host.set(h, key, value) }
 priv fn setstr(h: i32, key: str, value: str) needs { Host } { put(h, key, js(value)) }
-priv fn sync(op: str, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i32 needs { Host } { Host.sync(op, a, b, c) }
-priv fn wait(op: str, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i32 needs { Host } { Host.wait(op, a, b, c) }
 
 priv fn limited_text(request: i32, limit: i32) -> i32 needs { Host } {
-    let reader = sync("reader", request)
+    let reader = Host.sync_reader(request, 0)
     if reader < 0 { return reader }
-    let decoder = sync("decoder")
+    let decoder = Host.sync_decoder()
     let remaining = limit
     let body: str = ""
     while true {
-        let chunk = wait("read", reader)
+        let chunk = Host.wait_read(reader)
         if chunk < 0 || Host.length(chunk) > remaining {
-            let _ = sync("cancel", reader)
+            let _ = Host.sync_cancel(reader)
             return if chunk < 0 { chunk } else { 1 }
         }
         remaining -= Host.length(chunk)
-        body.push(text(sync("decode", decoder, chunk, flag(chunk != 0))))
+        body.push(text(Host.sync_decode(decoder, chunk, flag(chunk != 0))))
         if chunk == 0 { break }
     }
-    let _ = sync("cancel", reader)
+    let _ = Host.sync_cancel(reader)
     js(body)
 }
 priv fn obj() -> i32 needs { Host } { Host.object() }
@@ -62,15 +159,15 @@ priv fn int(n: i32) -> i32 needs { Host } { Host.number(n.to_f64()) }
 priv fn num(h: i32) -> i32 needs { Host } { Host.numeric(h).to_i32() }
 priv fn yes(h: i32) -> bool needs { Host } { Host.truth(h) }
 priv fn flag(v: bool) -> i32 needs { Host } { Host.flag(v) }
-priv fn json(h: i32) -> str needs { Host } { text(sync("stringify", h)) }
-priv fn parse(s: str) -> i32 needs { Host } { sync("parse", js(s)) }
-priv fn now() -> f64 needs { Host } { Host.numeric(sync("now")) }
-priv fn uuid() -> str needs { Host } { text(sync("uuid")) }
-priv fn env(key: str) -> str needs { Host } { text(sync("env", js(key))) }
-priv fn kv(key: str) -> i32 needs { Host } { sync("kv.get", js(key)) }
-priv fn save(key: str, value: i32) needs { Host } { let _ = sync("kv.put", js(key), value) }
-priv fn drop_key(key: str) needs { Host } { let _ = sync("kv.delete", js(key)) }
-priv fn response(body: i32, status: i32 = 200) -> i32 needs { Host } { sync("response.json", body, int(status)) }
+priv fn json(h: i32) -> str needs { Host } { text(Host.sync_stringify(h)) }
+priv fn parse(s: str) -> i32 needs { Host } { Host.sync_parse(js(s)) }
+priv fn now() -> f64 needs { Host } { Host.numeric(Host.sync_now()) }
+priv fn uuid() -> str needs { Host } { text(Host.sync_uuid()) }
+priv fn env(key: str) -> str needs { Host } { text(Host.sync_env(js(key))) }
+priv fn kv(key: str) -> i32 needs { Host } { Host.sync_kv_get(js(key)) }
+priv fn save(key: str, value: i32) needs { Host } { let _ = Host.sync_kv_put(js(key), value) }
+priv fn drop_key(key: str) needs { Host } { let _ = Host.sync_kv_delete(js(key)) }
+priv fn response(body: i32, status: i32 = 200) -> i32 needs { Host } { Host.sync_response_json(body, int(status), 0) }
 priv fn problem(status: i32, message: str) -> i32 needs { Host } {
     let body = obj()
     setstr(body, "error", message)

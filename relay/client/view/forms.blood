@@ -1,5 +1,14 @@
 namespace relay.view
 
+@derive(Copy, Eq, std.Json)
+priv enum FormsCapability {
+    @std.Json(rename: "confirm") Confirm,
+    @std.Json(rename: "mcp") Mcp,
+    @std.Json(rename: "none") None,
+    @std.Json(rename: "request") Request,
+    @std.Json(rename: "send") Send,
+}
+
 @derive(std.Json)
 priv struct FormsTarget { @std.Json(rename: "type") op: str }
 
@@ -64,7 +73,7 @@ priv struct FormsInput {
 
 @derive(std.Json)
 priv struct FormsResult {
-    effect: str = "none", notice: str = "", ready: bool = false,
+    effect: FormsCapability = FormsCapability.None, notice: str = "", ready: bool = false,
     @std.Json(omit_empty: true) command: Option<Action> = Option.None,
     recipient: str = "", members: Vec<str> = Vec.new<str>(),
     provider: str = "", model: str = "", required: bool = false, limit: u64 = 128,
@@ -120,7 +129,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     let cmd = req.action.clone()
     if req.kind == "profile" { cmd.op = .Some(RowCommand.UpdateBot) }
     let op = match cmd.op { .Some(value) => value, .None => { return move result }, }
-    let effect = "request"
+    let effect = FormsCapability.Request
     let blank = for c in req.text.chars() {
         if !std.text.is_whitespace(c) && c != 65279 { break false }
     } else { true }
@@ -145,9 +154,9 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
                 cmd.botId = result.recipient.clone()
             }
             if cmd.botId == "" { return FormsResult { notice: "Choose a bot" } }
-            effect = "send"
+            effect = FormsCapability.Send
         },
-        .Retry => { effect = "send" },
+        .Retry => { effect = FormsCapability.Send },
         .Edit => { cmd.text = Option.Some(req.text.clone()) },
         .Remember => {
             if blank { return move result }
@@ -185,22 +194,22 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
             if req.kind != "fixture" { return move result }
             cmd.name = "Demo tools"
             cmd.target = Option.Some(FormsTarget { op: "fixture" })
-            effect = "mcp"
+            effect = FormsCapability.Mcp
         },
         .Grant => {
             if req.mode != "ask" && req.mode != "off" && !(req.selected && req.mode == "auto") { return FormsResult { notice: "Invalid permission" } }
             cmd.mode = req.mode.clone()
-            effect = "mcp"
+            effect = FormsCapability.Mcp
         },
         .Call => {
             if blank { return move result }
             let args = try { std.json.decode<std.json.Value>(req.text)? } catch { std.json.Bad { .. } => std.json.Value.Null, }
             if args is .Object { .. } { cmd.args = Option.Some(move args) }
             else { return FormsResult { notice: "Arguments must be a JSON object." } }
-            effect = "mcp"
+            effect = FormsCapability.Mcp
         },
-        .Disconnect => { effect = if req.confirmed { "mcp" } else { "confirm" } },
-        .Refresh | .Decide => { effect = "mcp" },
+        .Disconnect => { effect = if req.confirmed { FormsCapability.Mcp } else { FormsCapability.Confirm } },
+        .Refresh | .Decide => { effect = FormsCapability.Mcp },
         .Cancel | .Reassign | .SelectTrip | .Pack | .Toggle | .RemoveItem | .RemoveExpense |
         .Propose | .Approve | .Simulate | .Revoke | .Share | .Read => {},
     }

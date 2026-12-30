@@ -13,7 +13,11 @@ export async function load(bytes) {
   const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes)
   const { exports: w } = new WebAssembly.Instance(module)
   w.__wasm_call_ctors()
-  function call(render, request) {
+  return bind(w, projection(w))
+}
+
+export function projection(w) {
+  return function call(render, request) {
     const bytes = new TextEncoder().encode(JSON.stringify(request))
     const input = w.blood_alloc(bytes.length, 16)
     new Uint8Array(w.memory.buffer, input, bytes.length).set(bytes)
@@ -36,7 +40,6 @@ export async function load(bytes) {
       w.blood_free(input, bytes.length)
     }
   }
-  return bind(w, call)
 }
 
 export function bind(w, call) {

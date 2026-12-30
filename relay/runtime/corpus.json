@@ -1,0 +1,13 @@
+[
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"campaign","seed":5,"actions":[{"site":"permission","variant":6}],"property":null},
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"history","seed":42,"actions":[
+    {"op":"Read","peer":2},{"op":"Partition","peer":1},{"op":"Edit","peer":1},{"op":"Edit","peer":0},
+    {"op":"Commit","peer":0},{"op":"Propose","peer":0},{"op":"Approve","peer":0},{"op":"Rejoin","peer":1},
+    {"op":"Commit","peer":1},{"op":"Evict","peer":0},{"op":"Poll","peer":2},{"op":"Deliver","peer":2},
+    {"op":"Expire","peer":1},{"op":"Login","peer":1}
+  ],"property":null},
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"concurrent","seed":5,"actions":["Start","Second","Release","Complete"],"property":null},
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"concurrent","seed":5,"actions":["Saved","Crash","Release","Complete"],"property":"7d14b34fc0a6f373c9404c22fc2296c1a95625481fe2b5517d8cc069f0d7d2ec"},
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"concurrent","seed":42,"actions":["Start","Cancel","Release","Complete","Restart"],"property":null},
+  {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"concurrent","seed":7,"actions":["Handshake","Revoke","Release","Complete","Restart"],"property":null}
+]

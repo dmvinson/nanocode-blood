@@ -2,19 +2,19 @@ namespace relay.kernel
 
 // Only turn boundaries persist the in-memory tail. Diagnostic storage is optional.
 priv fn diag_events() -> i32 needs { Host } {
-    let local = sync("local")
+    let local = Host.sync_local()
     let events = get(local, "diagnostics:v1")
     if events == 0 {
         events = kv("diagnostics:v1")
-        if events <= 1 || !yes(sync("isArray", events)) { events = arr() }
+        if events <= 1 || !yes(Host.sync_isArray(events)) { events = arr() }
         put(local, "diagnostics:v1", events)
     }
     events
 }
 
 priv fn diag_uuid(value: i32) -> bool needs { Host } {
-    text(sync("typeof", value)) == "string" && yes(sync("match", value,
-        js("^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-4[a-fA-F0-9]{3}-[89aAbB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$")))
+    text(Host.sync_typeof(value)) == "string" && yes(Host.sync_match(value,
+        js("^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-4[a-fA-F0-9]{3}-[89aAbB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$"), 0))
 }
 
 priv fn diag_integer(n: f64) -> bool {
@@ -22,8 +22,8 @@ priv fn diag_integer(n: f64) -> bool {
 }
 
 priv fn record(stage: str, outcome: str, assignment: i32 = 0, ms: f64 = -1.0, at: f64 = 0.0) needs { Host } {
-    if !yes(sync("match", js(stage), js("^(auth|send|retry|reassign|cancel|dispatch|claim|provider|firstDelta|progress|tool|approval|resume|publish|notification|mcp|sync|socket)$"))) { return }
-    if !yes(sync("match", js(outcome), js("^(ok|failed|partial|skipped|queued|started|recovered|replay|stale|connect|pending|rejected|invalidated|running|completed|uncertain|waiting|cancelled)$"))) { return }
+    if !yes(Host.sync_match(js(stage), js("^(auth|send|retry|reassign|cancel|dispatch|claim|provider|firstDelta|progress|tool|approval|resume|publish|notification|mcp|sync|socket)$"), 0)) { return }
+    if !yes(Host.sync_match(js(outcome), js("^(ok|failed|partial|skipped|queued|started|recovered|replay|stale|connect|pending|rejected|invalidated|running|completed|uncertain|waiting|cancelled)$"), 0)) { return }
     let time = if at == 0.0 { now() } else { at }
     if !diag_integer(time) { return }
     let sample = obj()
@@ -62,7 +62,7 @@ priv fn record(stage: str, outcome: str, assignment: i32 = 0, ms: f64 = -1.0, at
     for i in 0..size {
         if i != index { Host.push(next, Host.at(events, i)) }
     }
-    put(sync("local"), "diagnostics:v1", next)
+    put(Host.sync_local(), "diagnostics:v1", next)
 }
 
 priv fn diag_recent() -> i32 needs { Host } {
@@ -74,7 +74,7 @@ priv fn diag_recent() -> i32 needs { Host } {
         let age = time - Host.numeric(get(event, "at"))
         if age >= 0.0 && age < 86400000.0 { Host.push(kept, event) }
     }
-    put(sync("local"), "diagnostics:v1", kept)
+    put(Host.sync_local(), "diagnostics:v1", kept)
     kept
 }
 
@@ -103,7 +103,7 @@ priv fn diagnostics_response() -> i32 needs { Host } {
     put(body, "events", sorted)
     let headers = obj()
     setstr(headers, "cache-control", "private, no-store")
-    sync("response.json", body, int(200), headers)
+    Host.sync_response_json(body, int(200), headers)
 }
 
 priv fn apns_devices() -> i32 needs { Host } {
@@ -117,12 +117,12 @@ priv fn apns_token() -> i32 needs { Host } {
     let kid = env("APNS_KEY_ID")
     let key = env("APNS_PRIVATE_KEY")
     if team.is_empty() || kid.is_empty() || key.is_empty() || env("APNS_TOPIC").is_empty() { return 0 }
-    let local = sync("local")
+    let local = Host.sync_local()
     let cached = get(local, "apnsProvider")
     let time = now()
     if cached != 0 && field(cached, "team") == team && field(cached, "kid") == kid &&
         field(cached, "key") == key && Host.numeric(get(cached, "expires")) > time {
-        return wait("settle", get(cached, "jwt"))
+        return Host.wait_settle(get(cached, "jwt"))
     }
     let header = obj()
     setstr(header, "alg", "ES256")
@@ -131,7 +131,7 @@ priv fn apns_token() -> i32 needs { Host } {
     setstr(payload, "iss", team)
     put(payload, "iat", Host.number((time / 1000.0).to_u64().to_f64()))
     // Publish before yielding so concurrent deliveries share one signature.
-    let pending = sync("deferred")
+    let pending = Host.sync_deferred()
     let entry = obj()
     setstr(entry, "team", team)
     setstr(entry, "kid", kid)
@@ -139,21 +139,21 @@ priv fn apns_token() -> i32 needs { Host } {
     put(entry, "expires", Host.number(time + 3000000.0))
     put(entry, "jwt", get(pending, "promise"))
     put(local, "apnsProvider", entry)
-    let jwt = wait("signJWT", js(key.replace("\\n", "\n")), header, payload)
-    if jwt <= 1 && yes(sync("same", entry, get(local, "apnsProvider"))) { Host.remove(local, "apnsProvider") }
-    let _ = sync("resolve", pending, if jwt <= 1 { 1 } else { jwt })
+    let jwt = Host.wait_signJWT(js(key.replace("\\n", "\n")), header, payload)
+    if jwt <= 1 && yes(Host.sync_same(entry, get(local, "apnsProvider"))) { Host.remove(local, "apnsProvider") }
+    let _ = Host.sync_resolve(pending, if jwt <= 1 { 1 } else { jwt })
     jwt
 }
 
 priv fn notifications_fetch(request: i32) -> i32 needs { Host } {
-    if text(sync("prop", request, js("method"))) != "POST" { return sync("response", 1, int(405)) }
-    let body = wait("json", request)
+    if text(Host.sync_prop(request, js("method"))) != "POST" { return Host.sync_response(1, int(405), 0) }
+    let body = Host.wait_json(request)
     if body < 0 { return problem(400, "Invalid notification registration") }
     let installation = get(body, "installation")
     let token = get(body, "token")
-    if text(sync("typeof", installation)) != "string" ||
-        !yes(sync("match", installation, js("^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$"))) ||
-        (token != 1 && (text(sync("typeof", token)) != "string" || !yes(sync("match", token, js("^(?:[a-f0-9]{2}){16,256}$"))))) {
+    if text(Host.sync_typeof(installation)) != "string" ||
+        !yes(Host.sync_match(installation, js("^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$"), 0)) ||
+        (token != 1 && (text(Host.sync_typeof(token)) != "string" || !yes(Host.sync_match(token, js("^(?:[a-f0-9]{2}){16,256}$"), 0)))) {
         return problem(400, "Invalid notification registration")
     }
     if token != 1 && apns_token() <= 1 { return problem(503, "Notifications unavailable") }
@@ -171,12 +171,12 @@ priv fn notifications_fetch(request: i32) -> i32 needs { Host } {
         let device = obj()
         put(device, "installation", installation)
         put(device, "token", token)
-        put(device, "registration", sync("uuid"))
+        put(device, "registration", Host.sync_uuid())
         Host.push(next, device)
     }
-    let saved = sync("kv.put", js("apns"), next)
+    let saved = Host.sync_kv_put(js("apns"), next)
     if saved < 0 { return saved }
-    sync("response", 1, int(204))
+    Host.sync_response(1, int(204), 0)
 }
 
 // Read again after delivery: a replacement registration must survive an old rejection.
@@ -199,7 +199,7 @@ priv fn apns_deliver(threadId: str) -> str needs { Host } {
     let jwt = apns_token()
     if jwt < 0 { return "failed" }
     if !yes(jwt) { return "skipped" }
-    let collapse = wait("sha256hex", js(threadId))
+    let collapse = Host.wait_sha256hex(js(threadId))
     if collapse < 0 { return "failed" }
     let base = if env("APNS_SANDBOX") == "1" { "https://api.sandbox.push.apple.com/3/device/" }
         else { "https://api.push.apple.com/3/device/" }
@@ -221,23 +221,23 @@ priv fn apns_deliver(threadId: str) -> str needs { Host } {
     if count == 0 { return "skipped" }
     let requests = arr()
     for i in 0..count {
-        put(init, "signal", sync("timeout", int(10000)))
+        put(init, "signal", Host.sync_timeout(int(10000)))
         let token = field(Host.at(devices, i), "token")
-        let request = sync("request", js("${base}${token}"), init)
+        let request = Host.sync_request(js("${base}${token}"), init)
         if request < 0 { return "failed" }
         Host.push(requests, request)
     }
-    let results = wait("fetchAllSettled", requests)
+    let results = Host.wait_fetchAllSettled(requests)
     if results < 0 { return "failed" }
     let accepted: i32 = 0
     for i in 0..count {
         let reply = Host.at(results, i)
         if reply <= 1 { continue }
-        if yes(sync("prop", reply, js("ok"))) { accepted += 1; continue }
-        let status = num(sync("prop", reply, js("status")))
+        if yes(Host.sync_prop(reply, js("ok"))) { accepted += 1; continue }
+        let status = num(Host.sync_prop(reply, js("status")))
         let invalid = status == 410
         if status == 400 {
-            let error = wait("json", reply)
+            let error = Host.wait_json(reply)
             invalid = error > 1 && field(error, "reason") == "BadDeviceToken"
         }
         if invalid { apns_remove(field(Host.at(devices, i), "registration")) }

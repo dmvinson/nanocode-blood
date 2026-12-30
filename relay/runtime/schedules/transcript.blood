@@ -1,36 +1,35 @@
 namespace relay.schedules
 
-@derive(std.Json)
-priv struct Turn { fault: Option<str>, dispatch: bool }
-@derive(std.Json)
+@derive(Copy, std.Json)
+priv enum TurnFault {
+    @std.Json(rename: "cancel") Cancel,
+    @std.Json(rename: "reassign") Reassign,
+    @std.Json(rename: "fail") Fail,
+}
+@derive(Copy, std.Json)
+priv struct Turn { fault: Option<TurnFault>, dispatch: bool }
+@derive(Copy, std.Json)
 priv struct Alarm { restart: bool, rank: u64, delay: u64, duplicate: bool }
 @derive(std.Json)
 priv struct Schedule { turns: Vec<Turn>, alarms: Vec<Alarm>, recovery: Vec<u64> }
 
-// Low nibble identifies a fault site; the high nibble picks its timing or
-// variant. Deleting a byte never shifts the choices at later fault sites.
-@export("world")
-pub fn world(seed: u32, mut out: [u8]) -> i32 {
-    if out.len() < 16 { return -1 }
-    let tape = std.tape.fresh(seed.to_u64())
-    let n = 0u64
-    for site in 0..16 {
-        if tape.bool() {
-            out[n] = (tape.pick(16) * 16 + site).to_u8()
-            n += 1
-        }
-    }
-    n.to_i32()
-}
-
 // Give each phase its own tape so a retry cannot shift the approval schedule.
 // A snapshot can arrive after another read or a backend restart. A client
 // restart discards that client's in-flight reads, but keeps its outbox.
-@derive(std.Json)
-priv struct Step { action: str, peer: u64 }
+@derive(Copy, std.Json)
+priv enum WorldAction {
+    @std.Json(rename: "read") Read,
+    @std.Json(rename: "restart") Restart,
+    @std.Json(rename: "evict") Evict,
+    @std.Json(rename: "resend") Resend,
+    @std.Json(rename: "alarm") Alarm,
+    @std.Json(rename: "poll") Poll,
+    @std.Json(rename: "deliver") Deliver,
+}
+@derive(Copy, std.Json)
+priv struct Step { action: WorldAction, peer: u64 }
 
-@export("interleave")
-pub fn interleave(seed: u32, phase: u32, mut out: [u8]) -> i32 {
+priv fn interleave(seed: u32, phase: u32) -> Vec<Step> {
     let tape = std.tape.fresh(seed.to_u64() * 4 + phase.to_u64())
     let steps = Vec.new<Step>()
     let delayed = tape.pick(3)
@@ -40,20 +39,17 @@ pub fn interleave(seed: u32, phase: u32, mut out: [u8]) -> i32 {
     let evict = tape.pick(5)
     let replay = tape.pick(5)
     for i in 0..5 {
-        if i == read { steps.push(Step { action: "read", peer: delayed }) }
-        if i == restart { steps.push(Step { action: "restart", peer: tape.pick(3) }) }
-        if i == evict { steps.push(Step { action: "evict", peer: 0 }) }
-        if i == replay && phase == 0 { steps.push(Step { action: "resend", peer: 0 }) }
-        if i < 4 { steps.push(Step { action: "alarm", peer: 0 }) }
+        if i == read { steps.push(Step { action: .Read, peer: delayed }) }
+        if i == restart { steps.push(Step { action: .Restart, peer: tape.pick(3) }) }
+        if i == evict { steps.push(Step { action: .Evict, peer: 0 }) }
+        if i == replay && phase == 0 { steps.push(Step { action: .Resend, peer: 0 }) }
+        if i < 4 { steps.push(Step { action: .Alarm, peer: 0 }) }
         if i == deliver {
-            steps.push(Step { action: "poll", peer: delayed })
-            steps.push(Step { action: "deliver", peer: delayed })
+            steps.push(Step { action: .Poll, peer: delayed })
+            steps.push(Step { action: .Deliver, peer: delayed })
         }
     }
-    let json = std.json.encode(steps)
-    if json.len() > out.len() { return -1 }
-    out.copy_from(json)
-    json.len().to_i32()
+    steps
 }
 
 // Draw before execution so early quiescence never shifts the recovery schedule.
@@ -61,8 +57,8 @@ pub fn interleave(seed: u32, phase: u32, mut out: [u8]) -> i32 {
 pub fn transcript(seed: u32, mut out: [u8]) -> i32 {
     let tape = std.tape.fresh(seed.to_u64())
     let plan = Schedule { turns: [], alarms: [], recovery: [] }
-    for fault in ["cancel", "reassign", "fail"] {
-        plan.turns.push(Turn { fault: .Some(fault.clone()), dispatch: tape.bool() })
+    for fault in [TurnFault.Cancel, TurnFault.Reassign, TurnFault.Fail] {
+        plan.turns.push(Turn { fault: .Some(fault), dispatch: tape.bool() })
     }
     plan.turns.push(Turn { fault: .None, dispatch: tape.bool() })
     for _ in 0..40 {

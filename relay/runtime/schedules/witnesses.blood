@@ -1,0 +1,76 @@
+namespace relay.schedules
+
+// Independent observations, never the host's injection switches. The low-level
+// clock and queue readings distinguish delayed delivery from a changed order.
+@derive(std.Json)
+priv struct AlarmReading { rank: u64, count: u64, delay: u64 }
+@derive(std.Json)
+priv struct Evidence {
+    faults: Vec<Fault>, alarms: Vec<AlarmReading>, redelivery: Vec<u8>, errors: Vec<str>,
+    events: Vec<str>, status: str, writes: u64, replies: u64,
+    ackFailed: bool, unacknowledged: bool = false, rebooted: bool = false,
+    enqueued: Option<bool>, published: Option<bool>, pendingAfterFailure: bool = false,
+    revokedInFlight: bool = false, replayDenied: bool = false, reopened: bool = false,
+    staleRejected: bool = false, expired: bool, staleReads: u64, connected: bool,
+}
+@derive(std.Json)
+priv struct Coverage {
+    requested: Vec<str> = [], eligible: Vec<str> = [], delivered: Vec<str> = [], observed: Vec<str> = [],
+}
+
+priv fn witness(mut c: Coverage, name: str, eligible: bool, delivered: bool, observed: bool) {
+    c.requested.push(name.clone())
+    if !eligible { return }
+    c.eligible.push(name.clone())
+    if !delivered { return }
+    c.delivered.push(name.clone())
+    if observed { c.observed.push(name.clone()) }
+}
+
+priv fn evaluate(e: Evidence) -> Coverage {
+    let c = Coverage {}
+    for f in e.faults {
+        let odd = f.variant % 2 == 1
+        match f.site {
+            .Jitter => {
+                let delayed = false
+                let exact = true
+                for alarm in e.alarms {
+                    if alarm.delay > 0 { delayed = true }
+                    if alarm.delay != 101 * f.variant.to_u64() { exact = false }
+                }
+                witness(mut c, "delay", f.variant != 0, delayed, exact)
+                if f.variant >= 8 && e.alarms.len() >= 2 {
+                    let second = e.alarms[1]
+                    witness(mut c, "reorder", second.count > 1, second.rank > 0, second.rank + 1 == second.count)
+                }
+            },
+            .LostAck => witness(mut c, "lostAck", !e.ackFailed, e.unacknowledged, e.replies == 1),
+            .Restart => witness(mut c, "restart", true, e.rebooted, e.replies == 1),
+            .AlarmFailure => witness(mut c, "alarmFailure", true, e.errors.contains("alarm.set"), e.ackFailed),
+            .Dispatch => witness(mut c, "dispatch", true, e.errors.contains("settle"), e.enqueued == .Some(odd)),
+            .Publish => witness(mut c, "publish", true, e.errors.contains("rpc"), e.published == .Some(odd)),
+            .DuplicateAlarm => witness(mut c, "duplicateAlarm", true, e.redelivery.contains(f.variant % 2), e.replies == 1),
+            .Progress => witness(mut c, "progress", true, e.errors.contains("rpc"), e.events.contains("progress:uncertain")),
+            .ApprovalWake => witness(mut c, "approvalWake", true, e.errors.contains("alarm.set"), e.pendingAfterFailure),
+            .Permission => witness(mut c, "permission", true, f.variant % 4 != 2 || e.revokedInFlight,
+                e.writes == 0 && e.status == (if odd { "rejected" } else { "invalidated" })),
+            .LostWriteReply => witness(mut c, "lostWriteReply", e.writes > 0, e.errors.contains("fetch"), e.status == "uncertain"),
+            .ReplayApproval => witness(mut c, "replayApproval", true, e.replayDenied, e.writes <= 1),
+            .StaleRead => witness(mut c, "staleRead", true, e.staleReads == 3, e.staleRejected),
+            .Deadline => witness(mut c, "deadline", true, e.errors.contains("fetch"), e.events.contains("provider:failed")),
+            .Reconnect => witness(mut c, "reconnect", true, e.reopened, e.connected),
+            .ExpiredPush => witness(mut c, "expiredPush", true, e.events.contains("notification:failed"), e.expired),
+        }
+    }
+    move c
+}
+
+@export("witnesses")
+pub fn witnesses(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let json = try { std.json.encode(evaluate(std.json.decode<Evidence>(raw)?)) }
+        catch { std.json.Bad { .. } => return -1 }
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

@@ -1,0 +1,92 @@
+namespace relay.schedules
+
+// One-shot replies like anomalyco/opencode packages/ai/test/lib/testing.ts
+// (7c9f125711a2dc8b62564c0833b64287ffad9b30). Only normalized synthetic
+// request fields cross this boundary. Never put headers or bodies in a trace.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Reply {
+    prompt: Option<str>, callId: Option<str>, result: Option<str>,
+    document: Option<str>, previous: Option<str>, hold: str = "", after: u64 = 0,
+    chunks: Vec<str> = Vec.new<str>(), truncate: bool = false, status: u64 = 200,
+    tool: str = "", id: str = "", args: str = "{}", echo: bool = false, unavailable: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AdvertisedTool { name: str, description: str = "" }
+
+@derive(std.Json)
+priv struct LlmRequest {
+    cursor: u64, script: Vec<Reply>, prompt: Option<str>, callId: Option<str>,
+    document: Option<str>, previous: Option<str>,
+    result: Option<str>, previousId: Option<str>, tools: Vec<AdvertisedTool>,
+}
+
+@derive(std.Json)
+priv struct LlmPlan {
+    next: u64 = 0, error: str = "", chunks: Vec<str> = Vec.new<str>(),
+    hold: str = "", after: u64 = 0,
+    status: u64 = 200, truncate: bool = false, tool: str = "", id: str = "", args: str = "",
+}
+
+priv fn respond(req: LlmRequest) -> LlmPlan {
+    if req.cursor >= req.script.len() { return LlmPlan { error: "unexpected model request" } }
+    let step = req.script[req.cursor]
+    if step.prompt is .Some(_) && step.prompt != req.prompt { return LlmPlan { error: "prompt mismatch" } }
+    if step.document is .Some(_) && step.document != req.document { return LlmPlan { error: "attachment mismatch" } }
+    if step.previous is .Some(_) && step.previous != req.previous { return LlmPlan { error: "history mismatch" } }
+    if step.after > 0 && (step.hold == "" || step.after > step.chunks.len()) {
+        return LlmPlan { error: "unreachable stream barrier" }
+    }
+    if step.callId is .Some(_) && (step.callId != req.callId || step.callId != req.previousId) {
+        return LlmPlan { error: "call ID mismatch" }
+    }
+    if step.result is .Some(_) && step.result != req.result { return LlmPlan { error: "tool result mismatch" } }
+    let plan = LlmPlan { next: req.cursor + 1, status: step.status, truncate: step.truncate,
+        hold: step.hold.clone(), after: step.after }
+    if step.status != 200 {
+        if step.status < 400 || step.status > 599 || step.truncate || step.chunks.len() > 0 || step.tool != "" || step.echo {
+            return LlmPlan { error: "invalid HTTP failure" }
+        }
+    } else if step.tool != "" {
+        if step.id == "" || step.echo || step.chunks.len() > 0 { return LlmPlan { error: "invalid tool reply" } }
+        // MCP wire aliases depend on discovery order. Scripts can also address
+        // a tool by its stable connection / tool description prefix.
+        let label = step.tool
+        for tool in req.tools {
+            if tool.name == label || tool.description.starts_with("${label}:") {
+                plan.tool = tool.name.clone()
+                break
+            }
+        }
+        if plan.tool == "" {
+            if step.unavailable is .Some(text) {
+                // Skip only the continuation for this absent call, never later expectations.
+                if plan.next < req.script.len() && req.script[plan.next].callId == .Some(step.id.clone()) { plan.next += 1 }
+                plan.chunks.push(text.clone())
+                return plan
+            }
+            return LlmPlan { error: "missing advertised tool" }
+        }
+        plan.id = step.id.clone()
+        plan.args = step.args.clone()
+    } else if step.echo {
+        if step.chunks.len() > 0 { return LlmPlan { error: "ambiguous text reply" } }
+        if req.result is .Some(value) { plan.chunks.push(value.clone()) }
+        else { return LlmPlan { error: "missing tool result" } }
+    } else {
+        if step.chunks.len() == 0 { return LlmPlan { error: "missing reply" } }
+        plan.chunks = step.chunks.clone()
+    }
+    plan
+}
+
+@export("llm")
+pub fn llm(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let json = try { std.json.encode(respond(std.json.decode<LlmRequest>(raw)?)) } catch {
+        std.json.Bad { .. } => { return -1 },
+    }
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

@@ -1,0 +1,47 @@
+namespace relay.schedules
+
+@derive(std.Json)
+priv enum NetworkFault {
+    Pass, LoseRequest, LoseResponse, Malformed, Partial, Backpressure, Timeout, Cancel, Unauthorized,
+    FetchTimeout, Stale, PartialText, BeforeRefresh, RefreshDue, Expired,
+}
+
+@derive(std.Json)
+priv struct NetworkCase { account: str, fault: NetworkFault, width: u64, delay: u64, skew: u64 }
+
+// Cover each direction and adapter on every seed. Draw chunk boundaries and
+// virtual delays before any I/O, including for requests that never arrive.
+@export("network")
+pub fn network(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let seed = try { std.json.decode<u32>(raw)? } catch { std.json.Bad { .. } => return -1 }
+    let tape = std.tape.fresh(seed.to_u64())
+    let cases = Vec.new<NetworkCase>()
+    for account in ["zen", "anthropic", "chatgpt"] {
+        for fault in [NetworkFault.Pass, .LoseRequest, .LoseResponse, .Malformed, .Partial,
+            .Backpressure, .Timeout, .Cancel, .Unauthorized, .FetchTimeout, .Stale, .PartialText,
+            .BeforeRefresh, .RefreshDue, .Expired] {
+            // The grant lasts 181s. Refresh starts with 180s remaining.
+            let skew = match fault {
+                .BeforeRefresh => 999u64
+                .RefreshDue => 1000u64
+                .Expired => 181000u64 + tape.pick(1000)
+                .Pass | .LoseRequest | .LoseResponse | .Malformed | .Partial | .Backpressure |
+                .Timeout | .Cancel | .Unauthorized | .FetchTimeout | .Stale | .PartialText => 0u64
+            }
+            if skew > 0 && account != "chatgpt" { continue }
+            let delay = match fault {
+                .Timeout | .FetchTimeout => 120000u64
+                _ => 1u64 + tape.pick(119999)
+            }
+            let width = match fault {
+                .Backpressure | .Stale => 1u64
+                _ => 1u64 + tape.pick(47)
+            }
+            cases.push(NetworkCase { account: account.clone(), fault: move fault, width, delay, skew })
+        }
+    }
+    let json = std.json.encode(cases)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

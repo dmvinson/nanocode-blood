@@ -1,0 +1,31 @@
+namespace relay.schedules
+
+@derive(std.Json)
+priv struct ChatJourney { account: str, replies: Vec<Reply>, offlineMs: u64, lateFirst: bool }
+
+// Each seed covers both callback orders for every wire protocol. Draw before
+// dispatch so a rejected credential cannot shift the second turn's timing.
+@export("chat_journey")
+pub fn chat_journey(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let seed = try { std.json.decode<u32>(raw)? } catch { std.json.Bad { .. } => return -1 }
+    let tape = std.tape.fresh(seed.to_u64())
+    let cases = Vec.new<ChatJourney>()
+    for account in ["zen", "anthropic", "chatgpt"] {
+        for lateFirst in [false, true] {
+            let attached = Reply { prompt: .Some("Route?"), document: .Some("Attached document (map.txt):\nmarker"),
+                previous: .None, callId: .None, result: .None, unavailable: .None, status: 401 }
+            let retry = attached.clone()
+            retry.status = 200
+            retry.chunks = ["North ", "🌲"]
+            let follow = Reply { prompt: .Some("Distance?"), previous: .Some("Scout: North 🌲"),
+                document: .None, callId: .None, result: .None, unavailable: .None,
+                hold: "reply", after: 1, chunks: ["Two", " miles."] }
+            cases.push(ChatJourney { account: account.clone(), replies: [move attached, move retry, move follow],
+                offlineMs: 1 + tape.pick(2999), lateFirst })
+        }
+    }
+    let json = std.json.encode(cases)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

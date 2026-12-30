@@ -4,27 +4,24 @@ import { check, host } from './world-host.mjs'
 import { chatAction, clientStep, load, syncDecision } from '../client/web/view.mjs'
 import { submit } from '../client/commands.sim.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
+import { project } from './schedules.mjs'
 
-const { default: schedules } = await import('./dist/schedules.wasm')
-const w = new WebAssembly.Instance(schedules).exports
-w.__wasm_call_ctors()
-const capacity = 1024
-const buffer = w.blood_alloc(capacity, 16)
-const decoder = new TextDecoder()
 const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
 
-export function schedule(seed) {
-  const size = w.world(seed, buffer, 16)
-  check(size >= 0 && size <= 16, 'invalid Blood schedule')
-  return Array.from(new Uint8Array(w.memory.buffer, buffer, size))
+export function schedule(seed, faults) {
+  return project('world', faults?.every(Number.isInteger) ? { seed, legacy: faults } : { seed, faults })
 }
 
 // The three peers own separate snapshots and outboxes. The DOM, SwiftUI and
 // device persistence are outside the simulator; sync and rendering are not.
-function peer(name, trace) {
-  let state, target = -1, outbox = [], signedOut = false
+export function peer(name, trace) {
+  let state, target = -1, outbox = [], committed = '[]', signedOut = false
   const apple = name !== 'web'
   const drafts = input => clientStep('drafts', { apple, outbox, signedOut, ...input })
+  function persist(entries) {
+    outbox = entries
+    committed = JSON.stringify(drafts({ event: 'save' }).outbox)
+  }
   function receive(input) {
     const current = state?.revision ?? -1
     const result = syncDecision({ current, target, signedOut, outbox, ...input })
@@ -45,7 +42,7 @@ function peer(name, trace) {
         state = input.state
       }
       if (effect === 'apply' || effect === 'accept') {
-        outbox = drafts({ event: 'settle', confirmed: result.confirmed, missing: result.missing }).outbox
+        persist(drafts({ event: 'settle', confirmed: result.confirmed, missing: result.missing }).outbox)
       }
       trace.push([name, effect])
     }
@@ -66,27 +63,27 @@ function peer(name, trace) {
       const plan = drafts({ event: 'enqueue', intent })
       const { send } = plan
       check(send === intent.clientId, 'new intent gets its own receipt')
-      outbox = plan.outbox
+      persist(plan.outbox)
       check(drafts({ event: 'enqueue', intent: { ...intent, clientId: 'duplicate' } }).send === send,
         'repeated action reuses its pending receipt')
     },
     restart() {
       state = undefined
       target = -1
-      const saved = drafts({ event: 'save' })
-      outbox = drafts({ event: 'restore', outbox: JSON.parse(JSON.stringify(saved.outbox)) }).outbox
+      outbox = drafts({ event: 'restore', outbox: JSON.parse(committed) }).outbox
     },
     screen(page = 'chat') { return view({ state, page, thread: 'scout' }) },
   }
 }
 
-export async function run(seed, faults) {
-  const fault = new Map(faults.map(byte => [byte & 15, byte >> 4]))
-  const account = ['chatgpt', 'zen', 'anthropic'][seed % 3]
+export async function run(seed, faults, observe, createHost = host) {
+  const plan = schedule(seed, faults)
+  const { inject: fault, account } = plan
   const upstream = syntheticUpstream(account)
   const trace = [account]
-  using world = host(upstream, fault, trace)
+  using world = createHost(upstream, fault, trace, observe ? { observe } : {})
   const { request, restart, inbox } = world
+  const evidence = world.evidence
   const phone = peer('phone', trace), desktop = peer('desktop', trace), web = peer('web', trace)
   const peers = [phone, desktop, web]
   const count = call => upstream.calls.filter(item => item === call).length
@@ -109,11 +106,8 @@ export async function run(seed, faults) {
     return run
   }
   async function settle(phase) {
-    const size = w.interleave(seed, phase, buffer, capacity)
-    check(size > 0 && size <= capacity, 'invalid interleaving')
-    const steps = JSON.parse(decoder.decode(new Uint8Array(w.memory.buffer, buffer, size)))
     const delayed = new Map()
-    for (const { action, peer } of steps) {
+    for (const { action, peer } of plan[phase]) {
       const client = peers[peer]
       trace.push([phase, action, peer])
       switch (action) {
@@ -159,7 +153,7 @@ export async function run(seed, faults) {
     await request(`credential/${account}`, { key: upstream.key })
     await request('command', { type: 'bot.update', botId: 'scout', name: 'Scout', instructions: '', model: upstream.model })
   }
-  await request('notifications', { installation: crypto.randomUUID(), token: 'aa'.repeat(32) }, 204)
+  await request('notifications', { installation: world.uuid(), token: 'aa'.repeat(32) }, 204)
   await request('mcp', upstream.server)
   const [connection] = (await request('state')).mcp.connections
   const grant = { type: 'grant', connectionId: connection.id, botId: 'scout', tool: 'post_note', mode: 'ask' }
@@ -170,24 +164,31 @@ export async function run(seed, faults) {
   const initial = web.state
   const compose = phone.screen().rows.find(row => row.kind === 'compose')
   const { command: send } = submit(phone.state, compose, { text: 'Trip', clientId: 'phone-1' })
-  phone.queue(send)
-  if (fault.has(2)) world.failAlarms(1)
-  let ack
-  try { ack = await request('command', send) } catch (error) {
-    if (error !== world.dropped) throw error
+  const mode = fault.permission
+  let ack, run, waiting, decision, final, decisionWeb, submittingActor
+  async function submitMessage() {
+    submittingActor = world.workspace
+    phone.queue(send)
+    if (fault.alarmFailure) world.failAlarms(1)
+    try { ack = await request('command', send) } catch (error) {
+      if (error !== world.dropped) throw error
+    }
+    inspect()
   }
-  inspect()
-  if (fault.has(1)) await restart()
-  const offline = !ack || fault.has(0)
-  if (offline) {
-    phone.receive({ status: 0, chat: true, command: true, clientId: send.clientId })
-    phone.restart()
-    check(phone.pending === 1, 'lost unacknowledged send')
-    if (!ack) await request('command', phone.next) // restore a failed alarm, lose its reply
-  } else phone.receive({ status: 200, state: ack, chat: true, command: true, clientId: send.clientId })
-  await request('command', { ...send, text: 'different' }, 409)
-  let run = await settle(0)
-  if (fault.has(13)) {
+  async function acknowledge() {
+    evidence.rebooted = submittingActor !== world.workspace
+    evidence.ackFailed = !ack
+    if (!ack || fault.lostAck) {
+      phone.receive({ status: 0, chat: true, command: true, clientId: send.clientId })
+      phone.restart()
+      check(phone.pending === 1, 'lost unacknowledged send')
+      evidence.unacknowledged = !!ack && phone.pending === 1
+      if (!ack) await request('command', phone.next) // restore a failed alarm, lose its reply
+    } else phone.receive({ status: 200, state: ack, chat: true, command: true, clientId: send.clientId })
+    await request('command', { ...send, text: 'different' }, 409)
+    run = await settle('send')
+  }
+  async function retry() {
     check(run.status === 'failed' && !count('tools/call'), 'provider timeout is retryable')
     desktop.receive({ status: 200, state: await request('state') })
     const retry = desktop.screen().rows.find(row => row.action.type === 'run.retry')
@@ -197,19 +198,21 @@ export async function run(seed, faults) {
     await request('command', command)
     await restart()
     desktop.receive({ state: await request('command', command), status: 200, chat: true, command: true, clientId: command.clientId })
-    run = await settle(1)
+    run = await settle('retry')
   }
-  check(run.status === 'waiting' && count('model') === 1, 'model awaits owner')
-  const waiting = await request('state')
-  desktop.receive({ status: 200, state: waiting })
-  const mode = !fault.has(9) ? 'allow' : ['revoke', 'reject', 'race', 'reject'][fault.get(9) % 4]
-  const approval = desktop.screen('approvals').rows.find(row => row.action.approve === (mode !== 'reject'))
-  const { command: decision } = submit(desktop.state, approval)
-  check(decision?.requestId === run.requestId && decision?.type === 'decide', 'approval bound to pending request')
-  if (fault.has(8)) {
+  async function review() {
+    check(run.status === 'waiting' && count('model') === 1, 'model awaits owner')
+    waiting = await request('state')
+    desktop.receive({ status: 200, state: waiting })
+    const approval = desktop.screen('approvals').rows.find(row => row.action.approve === (mode !== 'reject'))
+    decision = submit(desktop.state, approval).command
+    check(decision?.requestId === run.requestId && decision?.type === 'decide', 'approval bound to pending request')
+  }
+  async function failWake() {
     world.failAlarms(3)
     await request('mcp', decision, 503)
     check((await request('state')).mcp.requests[0].status === 'pending', 'failed wake preserves approval')
+    evidence.pendingAfterFailure = true
     inspect()
     await restart()
   }
@@ -217,8 +220,7 @@ export async function run(seed, faults) {
     await request('mcp', { ...grant, mode: 'off' })
     await request('mcp', grant)
   }
-  if (mode === 'revoke') await revoke()
-  if (mode === 'race') {
+  function race() {
     // Interleave the owner's second device while the approved call is still
     // negotiating its HTTP session, before the write leaves Relay.
     const sendHTTP = upstream.fetch
@@ -227,46 +229,60 @@ export async function run(seed, faults) {
       const response = await sendHTTP(...args)
       check(upstream.calls.at(-1) === 'initialize', 'revoke during MCP handshake')
       await revoke()
+      evidence.revokedInFlight = true
       return response
     }
   }
-  permitted = mode === 'allow'
-  await request('mcp', decision, mode === 'revoke' ? 400 : 200)
-  inspect()
-  if (fault.has(11)) {
+  async function decide() {
+    permitted = mode === 'allow'
+    await request('mcp', decision, mode === 'revoke' ? 400 : 200)
+    inspect()
+  }
+  async function replay() {
     await restart()
     await request('mcp', decision, 400)
+    evidence.replayDenied = true
   }
-  const completed = await settle(2)
-  check(completed.status === 'completed', 'resume reaches completion')
-  check(count('model') === 2 && count('tools/call') === Number(permitted), 'model and tool call budget')
-  check(world.pushes === 1 && inbox.storage.kv.get('apns').length === Number(!fault.has(15)), 'push registration lifecycle')
-  if (phone.pending) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true, clientId: send.clientId })
-  const final = await request('state')
-  const outcome = mode === 'reject' ? 'rejected' : !permitted ? 'invalidated' : fault.has(10) ? 'uncertain' : 'completed'
-  check(final.mcp.requests.length === 1 && final.mcp.requests[0].status === outcome, 'durable tool outcome')
-  check(final.messages[1].text === (outcome === 'completed' ? 'Posted Trip.' : `post_note: ${outcome}. Check Approvals before retrying.`), 'reply describes actual effect')
-  check(frames.frames.at(-1) === final.revision, 'socket advertises final revision')
-  frames.close()
-  let decisionWeb
-  if (fault.has(14)) {
+  const outcome = mode === 'reject' ? 'rejected' : mode !== 'allow' ? 'invalidated' : fault.lostWriteReply ? 'uncertain' : 'completed'
+  async function finish() {
+    const completed = await settle('approval')
+    check(completed.status === 'completed', 'resume reaches completion')
+    check(count('model') === 2 && count('tools/call') === Number(permitted), 'model and tool call budget')
+    upstream.assertDone()
+    check(world.pushes === 1 && inbox.storage.kv.get('apns').length === Number(!fault.expiredPush), 'push registration lifecycle')
+    if (phone.pending) phone.receive({ status: 200, state: await request('command', phone.next), chat: true, command: true, clientId: send.clientId })
+    final = await request('state')
+    check(final.mcp.requests.length === 1 && final.mcp.requests[0].status === outcome, 'durable tool outcome')
+    check(final.messages[1].text === (outcome === 'completed' ? 'Posted Trip.' : `post_note: ${outcome}. Check Approvals before retrying.`), 'reply describes actual effect')
+    check(frames.frames.at(-1) === final.revision, 'socket advertises final revision')
+    frames.close()
+  }
+  async function reconnect() {
     const reconnect = web.receive({ status: 0, connected: false })
     check(reconnect.reconnectMs > 0, 'disconnected socket schedules reconnect')
     world.advance(reconnect.reconnectMs)
     const fresh = await socket()
+    evidence.reopened = fresh !== frames && fresh.frames[0] === final.revision
     decisionWeb = web.receive({ event: fresh.frames[0], connected: true })
     fresh.close()
-  } else {
+  }
+  function deliver() {
     for (const event of frames.frames.reverse()) decisionWeb = web.receive({ event, connected: true })
   }
+  const phases = { submit: submitMessage, restart, acknowledge, retry, review, failWake, revoke, race, decide, replay, finish, reconnect, deliver }
+  for (const phase of plan.phases) {
+    check(Object.hasOwn(phases, phase), 'unbound world phase')
+    await phases[phase]()
+  }
   check(decisionWeb.refresh === (web.state?.revision !== final.revision) && decisionWeb.target === final.revision, 'socket drives latest refresh')
-  if (fault.has(12) && decisionWeb.refresh) {
+  if (fault.staleRead && decisionWeb.refresh) {
     // A GET begun before approval can land after the final socket hint.
     web.receive({ status: 200, state: waiting, connected: true })
     const catchUp = web.receive({ pollOK: true, connected: true })
     check(catchUp.refresh && catchUp.pollMs === 100, 'stale GET schedules immediate catch-up')
     world.advance(catchUp.pollMs)
   }
+  evidence.staleReads = 0
   for (const client of peers) {
     if (client !== web) {
       const poll = client.receive({ connected: false, status: 204 })
@@ -277,9 +293,11 @@ export async function run(seed, faults) {
     const status = since === final.revision ? 204 : 200
     const result = client.receive({ status, state: await request(since === undefined ? 'state' : `state?since=${since}`, undefined, status) })
     check(!result.refresh, 'client caught up to advertised revision')
-    if (fault.has(12)) {
+    if (fault.staleRead) {
       client.receive({ status: 200, state: waiting })
       client.receive({ status: 200, state: initial })
+      evidence.staleReads++
+      evidence.staleRejected = client.state.revision > waiting.revision
     }
     check(!client.pending && isDeepStrictEqual(client.state, final), 'all clients converge without pending sends')
     const rows = client.screen().rows
@@ -301,5 +319,14 @@ export async function run(seed, faults) {
     const late = client.receive({ status: 200, state: final })
     check(!client.state && late.signOut && !late.accepted, 'delayed response cannot revive session')
   }
-  return { trace, calls: upstream.calls, outcome, events, messages: final.messages, rows }
+  const coverage = project('witnesses', {
+    ...evidence, faults: [...new Map(plan.faults.map(f => [f.site, f])).values()],
+    errors: trace.filter(([k]) => k === 'throw').map(([, name]) => name),
+    redelivery: trace.filter(([k]) => k === 'redelivery').map(([, step]) => step % 2),
+    events: events.map(e => `${e.stage}:${e.outcome}`), status: final.mcp.requests[0].status,
+    expired: !inbox.storage.kv.get('apns').length, connected: decisionWeb.target === final.revision,
+    writes: count('tools/call'), replies: final.messages.length - 1,
+  })
+  for (const name of coverage.eligible) check(coverage.observed.includes(name), `Missing fault witness: ${name}`)
+  return { trace, calls: upstream.calls, outcome, events, messages: final.messages, rows, coverage }
 }

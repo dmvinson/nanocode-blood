@@ -25,20 +25,22 @@ export function installStreamSplits(seed) {
 }
 
 export function frames(provider, id, name, args, text) {
+  const chunks = Array.isArray(text) ? text : [text]
   if (provider === 0) {
     const choice = (delta, finish_reason) => ({ choices: [{ delta, finish_reason }] })
     return name ? [choice({ tool_calls: [{ index: 0, id, function: { name, arguments: args.slice(0, 4) } }] }),
       choice({ tool_calls: [{ index: 0, function: { arguments: args.slice(4) } }] }), choice({}, 'tool_calls')]
-      : [choice({ content: text }), choice({}, 'stop')]
+      : [...chunks.map(content => choice({ content })), choice({}, 'stop')]
   }
   if (provider === 1) return [
     { type: 'message_start' },
     { type: 'content_block_start', index: 0, content_block: name ? { type: 'tool_use', id, name, input: {} } : { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: name ? { type: 'input_json_delta', partial_json: args } : { type: 'text_delta', text } },
+    ...(name ? [{ type: 'input_json_delta', partial_json: args }] : chunks.map(text => ({ type: 'text_delta', text })))
+      .map(delta => ({ type: 'content_block_delta', index: 0, delta })),
     { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: name ? 'tool_use' : 'end_turn' } },
     { type: 'message_stop' },
   ]
-  return [name ? { type: 'response.function_call_arguments.delta', delta: args } : { type: 'response.output_text.delta', delta: text },
+  return [...(name ? [{ type: 'response.function_call_arguments.delta', delta: args }] : chunks.map(delta => ({ type: 'response.output_text.delta', delta }))),
     { type: 'response.completed', response: { output: name ? [{ type: 'function_call', namespace: 'relay', call_id: id, name, arguments: args }] : [] } }]
 }
 
@@ -46,7 +48,41 @@ const url = 'https://notes.test/mcp'
 const note = { name: 'post_note', description: 'Post a note', annotations: { readOnlyHint: false },
   inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false } }
 
-export function syntheticUpstream(account = 'chatgpt') {
+const defaultReplies = [
+  { tool: 'Notes / post_note', id: 'post', args: '{"text":"Trip"}', unavailable: 'Tool unavailable.' },
+  { callId: 'post', echo: true },
+]
+
+// One entry per authorized model request. Optional prompt, callId and result
+// expectations are exact. Reply with {chunks:['a','b']}, {tool,id,args}, or
+// {status:429}. truncate omits the terminal event after the scripted deltas.
+// hold pauses before headers, or after N text deltas with after:N. Each name
+// is single-use. Wait for held(name) before release(name).
+export function syntheticUpstream(account = 'chatgpt', replies = defaultReplies) {
+  const script = structuredClone(replies)
+  const gates = new Map()
+  for (const { hold } of script) {
+    if (!hold) continue
+    if (gates.has(hold)) throw new Error('Duplicate model barrier')
+    gates.set(hold, { reached: Promise.withResolvers(), resume: Promise.withResolvers() })
+  }
+  function gate(name) {
+    if (!gates.has(name)) throw new Error('Unknown model barrier')
+    return gates.get(name)
+  }
+  async function pause(name, signal) {
+    const { reached, resume } = gate(name)
+    signal.throwIfAborted()
+    signal.addEventListener('abort', resume.resolve, { once: true })
+    reached.resolve()
+    await resume.promise
+    signal.removeEventListener('abort', resume.resolve)
+    signal.throwIfAborted()
+  }
+  let cursor = 0
+  function assertDone() {
+    if (cursor !== script.length) throw new Error(`Unused model replies after request ${cursor}`)
+  }
   const provider = accounts.indexOf(account)
   if (provider < 0) throw new Error('Unknown simulation account')
   const model = models[provider]
@@ -78,15 +114,57 @@ export function syntheticUpstream(account = 'chatgpt') {
     calls.push('model')
     const authorized = account === 'anthropic' ? req.headers.get('x-api-key') === key : req.headers.get('authorization') === `Bearer ${key}`
     if (!authorized) return new Response(null, { status: 401 })
-    if (body.model !== model.split(':').at(-1) || !body.stream) throw new Error('Unexpected model request')
-    const last = (body.input ?? body.messages).at(-1)
-    const result = last.type === 'function_call_output' ? last.output : last.role === 'tool' ? last.content
-      : last.content?.[0]?.type === 'tool_result' ? last.content[0].content : undefined
-    const tools = account === 'chatgpt' ? body.tools?.[0].tools : body.tools
-    const alias = tools?.map(t => t.function ?? t).find(t => t.description.startsWith('Notes / post_note:'))?.name
-    const events = frames(provider, 'post', result === undefined && alias, '{"text":"Trip"}', result ?? 'Tool unavailable.')
-    return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
-      { headers: { 'content-type': 'text/event-stream' } })
+    const messages = account === 'chatgpt' ? body.input : body.messages
+    const last = messages?.at(-1)
+    if (!last || body.model !== model.split(':').at(-1) || body.stream !== true) throw new Error('Unexpected model request')
+    const previous = messages.at(-2)
+    const prompt = last.role === 'user' ? (typeof last.content === 'string' ? last.content : last.content?.[0]?.text) : undefined
+    const tools = account === 'chatgpt' ? body.tools?.[0]?.tools : body.tools
+    const request = { prompt, tools: (tools ?? []).map(t => {
+      const { name, description } = t.function ?? t
+      return { name, description }
+    }) }
+    if (Array.isArray(last.content)) request.document = last.content[1]?.text
+    if (previous?.role === 'assistant') {
+      request.previous = typeof previous.content === 'string' ? previous.content : previous.content?.[0]?.text
+    }
+    if (account === 'zen' && last.role === 'tool') {
+      request.callId = last.tool_call_id
+      request.result = last.content
+      if (previous?.role === 'assistant') request.previousId = previous.tool_calls?.[0]?.id
+    } else if (account === 'anthropic' && last.role === 'user' && Array.isArray(last.content)) {
+      const block = last.content.find(part => part.type === 'tool_result')
+      request.callId = block?.tool_use_id
+      request.result = block?.content
+      if (previous?.role === 'assistant' && Array.isArray(previous.content)) {
+        request.previousId = previous.content.find(part => part.type === 'tool_use')?.id
+      }
+    } else if (account === 'chatgpt' && last.type === 'function_call_output') {
+      request.callId = last.call_id
+      request.result = last.output
+      if (previous?.type === 'function_call' && previous.namespace === 'relay') request.previousId = previous.call_id
+    }
+    // The Worker imports only installStreamSplits; keep filesystem I/O in the host.
+    const { project } = await import(new URL('../runtime/schedules.mjs', import.meta.url).href)
+    req.signal.throwIfAborted()
+    const reply = project('llm', { cursor, script, ...request })
+    if (reply.error) throw new Error(`Model request ${cursor + 1}: ${reply.error}`)
+    cursor = reply.next
+    if (reply.hold && !reply.after) await pause(reply.hold, req.signal)
+    if (reply.status !== 200) return new Response(null, { status: reply.status })
+    const events = frames(provider, reply.id, reply.tool, reply.args, reply.chunks)
+    if (reply.truncate) events.pop()
+    const encoder = new TextEncoder()
+    // Claude sends message_start and content_block_start before its deltas.
+    const barrier = reply.after ? reply.after + (account === 'anthropic' ? 2 : 0) : -1
+    let index = 0
+    return new Response(new ReadableStream({ async pull(controller) {
+      req.signal.throwIfAborted()
+      if (index === barrier) await pause(reply.hold, req.signal)
+      if (index === events.length) return controller.close()
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(events[index++])}\n\n`))
+    } }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } })
   }
-  return { model, key, env, server, calls, fetch }
+  return { model, key, env, server, calls, fetch, assertDone, replay: () => syntheticUpstream(account, script),
+    held: name => gate(name).reached.promise, release: name => gate(name).resume.resolve() }
 }

@@ -42,11 +42,11 @@ priv fn initial_state(fixtures: bool) -> i32 needs { Host } {
     state
 }
 
-priv fn hist_error(message: str) -> i32 needs { Host } { -sync("error", js(message)) }
-priv fn hist_string(value: i32) -> bool needs { Host } { text(sync("typeof", value)) == "string" }
+priv fn hist_error(message: str) -> i32 needs { Host } { -Host.sync_error(js(message)) }
+priv fn hist_string(value: i32) -> bool needs { Host } { text(Host.sync_typeof(value)) == "string" }
 
 priv fn hist_dispatch(state: i32, cmd: i32) -> i32 needs { Host } {
-    let records = sync("assign", obj(), state)
+    let records = Host.sync_assign(obj(), state)
     for key in ["revision", "messages", "runs"] { Host.remove(records, key) }
     let kind = field(cmd, "type")
     let command = obj()
@@ -55,39 +55,39 @@ priv fn hist_dispatch(state: i32, cmd: i32) -> i32 needs { Host } {
     }
     put(command, "botIds", arr())
     put(command, "cost", int(0))
-    let _ = sync("assign", command, cmd)
+    let _ = Host.sync_assign(command, cmd)
     Host.remove(command, "type")
     put(command, "kind", get(cmd, "type"))
     let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
     setstr(command, "uid", if creates { uuid() } else { "" })
     if kind == "pack.add" {
         if !hist_string(get(cmd, "label")) { return hist_error("Invalid packing list") }
-        put(command, "label", sync("trim", get(cmd, "label")))
+        put(command, "label", Host.sync_trim(get(cmd, "label")))
     }
     let items = get(cmd, "items")
     if kind == "pack.create" && items != 0 {
-        if !yes(sync("isArray", items)) { return hist_error("Invalid packing list") }
+        if !yes(Host.sync_isArray(items)) { return hist_error("Invalid packing list") }
         let labels = arr()
         for i in 0..Host.length(items) {
             let item = Host.at(items, i)
             if !hist_string(item) { return hist_error("Invalid packing list") }
-            Host.push(labels, sync("trim", item))
+            Host.push(labels, Host.sync_trim(item))
         }
         put(command, "items", labels)
         // Normalize legacy labels on a copy: rejection must leave state untouched.
-        let pack = sync("clone", get(records, "pack"))
+        let pack = Host.sync_clone(get(records, "pack"))
         for i in 0..Host.length(pack) {
             let item = Host.at(pack, i)
-            put(item, "label", sync("trim", get(item, "label")))
+            put(item, "label", Host.sync_trim(get(item, "label")))
         }
         put(records, "pack", pack)
     }
     let input = obj()
     put(input, "records", records)
     put(input, "command", command)
-    let result = sync("plugin", input)
+    let result = Host.sync_plugin(input)
     if result < 0 { return result }
-    if hist_string(result) { return -sync("error", result) }
+    if hist_string(result) { return -Host.sync_error(result) }
     result
 }
 
@@ -99,8 +99,8 @@ priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Host } {
     }
     let result = hist_dispatch(state, cmd)
     if result < 0 { return result }
-    if yes(sync("isArray", result)) { return hist_error("Unknown command") }
-    sync("assign", state, result)
+    if yes(Host.sync_isArray(result)) { return hist_error("Unknown command") }
+    Host.sync_assign(state, result)
 }
 
 priv fn hist_has(values: i32, id: str) -> bool needs { Host } {
@@ -128,7 +128,7 @@ priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Host }
             setstr(cmd, "botId", botId)
             let facts = hist_dispatch(state, cmd)
             if facts < 0 { return facts }
-            if !yes(sync("isArray", facts)) { return hist_error("Invalid memory result") }
+            if !yes(Host.sync_isArray(facts)) { return hist_error("Invalid memory result") }
             for j in 0..Host.length(facts) {
                 let fact = Host.at(facts, j)
                 Host.push(memories, get(fact, "text"))

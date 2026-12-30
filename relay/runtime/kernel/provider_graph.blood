@@ -40,16 +40,17 @@ impl tardigrade.Effect<ProviderPhase, ProviderPhase> for ProviderDriver {
 // Only the generation receipt must survive a restart: assignment is the
 // initial command, and the existing done marker is the terminal tombstone.
 priv fn run_alarm() -> i32 needs { Host } {
-    if yes(kv("done")) { return wait("alarm.delete") }
+    if yes(kv("done")) { return Host.wait_alarm_delete() }
     let a = kv("assignment")
-    let armed = wait("alarm.set", Host.number(now() + 15000.0))
+    let armed = Host.wait_alarm_set(Host.number(now() + 15000.0))
     if armed < 0 { return armed }
     let graph = tardigrade.Graph.new()
     let state = graph.reduce("run", ProviderPhase.Generate, ProviderDriver {})
     let _ = graph.effect("run", state, ProviderDriver {})
     let output = kv("output")
-    let recovered = yes(output)
+    let recovered = output != 0
     if recovered {
+        if !provider_string(get(output, "text")) { return provider_error("Invalid run checkpoint") }
         let stored = text(kv("provider.receipt"))
         let bytes = std.buf.new<u8>()
         let receipt: Option<tardigrade.EventRecord> = try {
@@ -65,13 +66,13 @@ priv fn run_alarm() -> i32 needs { Host } {
         if pending.len() != 1 { return provider_error("Invalid run checkpoint") }
         let pos = pending[0].pos
         if pos.port == "generate" && !yes(output) {
-            let controller = sync("abort.new")
-            put(sync("local"), "controller", controller)
+            let controller = Host.sync_abort_new()
+            put(Host.sync_local(), "controller", controller)
             let input = rpc("WORKSPACES", "owner", "claim", provider_args(a))
             if input < 0 { return input }
-            if !yes(input) || yes(kv("done")) { return wait("alarm.delete") }
-            output = provider_stream(input, sync("signal", controller), a, 0)
-            if output <= 0 || yes(kv("done")) { return wait("alarm.delete") }
+            if !yes(input) || yes(kv("done")) { return Host.wait_alarm_delete() }
+            output = provider_stream(input, Host.sync_signal(controller), a, 0)
+            if output <= 0 || yes(kv("done")) { return Host.wait_alarm_delete() }
             let record = graph.settle(pos, state, ProviderReceipt.Generated)
             let packed = atoms.pack(record)
             save("output", output)
@@ -85,5 +86,5 @@ priv fn run_alarm() -> i32 needs { Host } {
             drop_key("provider.receipt")
         } else { return provider_error("Invalid run checkpoint") }
     }
-    wait("alarm.delete")
+    Host.wait_alarm_delete()
 }

@@ -1,71 +1,18 @@
-import { chatAction, load, syncDecision, clientStep } from './view.mjs'
+import { load, syncDecision, clientStep } from './view.mjs'
+import { saveEnqueue, saveSnapshot, restoreSnapshot, snapshot } from './storage.mjs'
 import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
 
 const $ = (selector) => document.querySelector(selector)
 const drafts = new Map()
 const outbox = new Map()
-const storageKey = 'relay.chat.v1'
 
 function draftState() {
-  return {
-    signedOut,
-    entries: Array.from(drafts, ([key, value]) => ({ key,
-      text: typeof value === 'string' ? value : value.text ?? '', clientId: value.clientId ?? '' })),
-    outbox: Array.from(outbox.values(), entry => entry.command),
-    composed: Array.from(outbox.values()).filter(entry => entry.draftKey).map(entry => entry.command.clientId),
-  }
+  return { signedOut, ...snapshot(drafts, outbox) }
 }
 
 function saveChat() {
-  try {
-    const current = draftState()
-    const plan = clientStep('drafts', { event: 'save', ...current })
-    if (plan.storage === 'write') {
-      const compose = [], recipients = []
-      for (const { key, text, clientId } of plan.entries) {
-        if (key.startsWith('recipient:')) recipients.push([key, text])
-        else compose.push([key, text, clientId || null])
-      }
-      const pending = plan.outbox.map(item => [chatAction(item), item.clientId, current.composed.includes(item.clientId)])
-      sessionStorage.setItem(storageKey, JSON.stringify({ compose, recipients, pending }))
-    } else if (plan.storage === 'remove') sessionStorage.removeItem(storageKey)
-    return true
-  } catch {
-    // setItem is atomic. Keep the last durable snapshot and the newer text in memory.
-    return false
-  }
-}
-
-function restoreChat() {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey))
-    if (!saved) return
-    // Decode v1 tuples individually so a bad field cannot hide unrelated drafts.
-    const tuples = rows => Array.isArray(rows) ? rows.filter(Array.isArray) : []
-    const entries = [], pending = [], composed = []
-    for (const [key, text, id] of [...tuples(saved.compose), ...tuples(saved.recipients)]) {
-      if (typeof key === 'string' && typeof text === 'string')
-        entries.push({ key, text, clientId: typeof id === 'string' ? id : '' })
-    }
-    for (const [raw, clientId, typed] of tuples(saved.pending)) {
-      const action = chatAction(raw ?? {})
-      if (!action || typeof clientId !== 'string') continue
-      pending.push({ ...action, clientId })
-      if (typed) composed.push(clientId)
-    }
-    const plan = clientStep('drafts', { event: 'restore', composed, entries, outbox: pending })
-    for (const { key, text, clientId } of plan.entries)
-      drafts.set(key, key.startsWith('recipient:') ? text : { text, clientId })
-    for (const item of plan.outbox) {
-      const action = chatAction(item)
-      const draftKey = composed.includes(item.clientId) && action.threadId ? `compose:${action.threadId}` : undefined
-      outbox.set(item.clientId, { action, command: { ...action, clientId: item.clientId }, draftKey, error: plan.error })
-    }
-  } catch {
-    drafts.clear()
-    outbox.clear()
-  }
+  return saveSnapshot(draftState(), window)
 }
 
 let view,
@@ -572,9 +519,15 @@ function saving() {
 async function send(action, input, retryId) {
   if (saving()) return
   const clientId = retryId ?? crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
-  const { send: key, clear } = clientStep('drafts', { event: 'enqueue', ...draftState(),
+  const current = draftState()
+  const queued = clientStep('drafts', { event: 'enqueue', ...current,
     intent: { ...action, clientId }, retry: !!retryId, composing: !!input })
+  const { send: key, clear } = queued
   if (!key) return
+  if (!saveEnqueue(current, queued, window)) {
+    $('#notice').textContent = 'Not sent. Enable browser storage or free up space, then try again.'
+    return
+  }
   const entry = outbox.get(key) ?? { action, command: { ...action, clientId: key } }
   for (const cleared of clear) {
     entry.draftKey = cleared
@@ -584,7 +537,6 @@ async function send(action, input, retryId) {
   }
   entry.error = ''
   outbox.set(key, entry)
-  saveChat()
   renderOutbox()
   if (action.type === 'message.send') $('#scroll').scrollTop = $('#scroll').scrollHeight
   const start = performance.now()
@@ -813,7 +765,7 @@ async function checkAccounts() {
 const loadStart = performance.now()
 try {
   view = await load(wasm)
-  restoreChat()
+  restoreSnapshot(window, drafts, outbox)
   checkAccounts()
   record('Blood load', loadStart, 'ok')
   subscribe()

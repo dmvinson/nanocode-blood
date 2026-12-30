@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { context, simulation } from './simulation.mjs'
+import { clock } from './clock.mjs'
 
 // Standalone process: control the clock, IDs and alarm order. Keep the actual
 // Workspace, Run, Blood kernel and plugins on both sides of a cold restart.
@@ -10,12 +12,10 @@ console.log(`Replay: bun runtime/history.sim.mjs ${seed}`)
 let rng = seed
 const draw = () => rng = (Math.imul(1664525, rng) + 1013904223) >>> 0
 let serial = 0
-crypto.randomUUID = () => `00000000-0000-4000-8000-${(++serial).toString(16).padStart(12, '0')}`
-let now = Date.UTC(2026, 11, 1)
-Date.now = () => now
-
-const { Workspace, Run, context } = await import('./simulation.mjs')
-const { invoke } = await import('./dist/bridge.mjs')
+const { now, advance, timeout } = clock(Date.UTC(2026, 11, 1))
+const { Workspace, Run, invoke } = simulation({
+  now, timeout, uuid: () => `00000000-0000-4000-8000-${(++serial).toString(16).padStart(12, '0')}`,
+})
 const { default: kernel } = await import('./dist/kernel.wasm')
 
 // Bounded exhaustive check of every reachable cover up to 1M old turns.
@@ -139,7 +139,7 @@ async function request(body, endpoint = 'command', status = 200) {
   return response.json()
 }
 async function dispatch(body) {
-  now += 1000
+  advance(1000)
   const state = await request(body)
   await workspace.alarm()
   const id = body.runId ?? state.runs.at(-1).id

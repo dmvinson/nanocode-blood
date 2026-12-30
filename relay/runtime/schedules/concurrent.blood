@@ -1,0 +1,63 @@
+namespace relay.schedules
+
+// Start pauses a Run mid-stream, Saved pauses its publication RPC after
+// generation has committed, and Handshake pauses the approved MCP call.
+@derive(Copy, Eq, std.Json)
+priv enum RaceAction { Start, Saved, Handshake, Second, Cancel, Revoke, Crash, Release, Complete, Restart }
+@derive(std.Json)
+priv struct RaceInput { seed: u32, actions: Option<Vec<RaceAction>> }
+
+priv fn valid_race(actions: Vec<RaceAction>) -> bool {
+    let held = false
+    let released = false
+    let changed = false
+    let complete = false
+    let tool = false
+    for i in 0..actions.len() {
+        let action = actions[i]
+        match action {
+            .Start | .Saved | .Handshake => {
+                if i != 0 { return false }
+                held = true
+                tool = action == RaceAction.Handshake
+            },
+            .Second | .Cancel | .Revoke => {
+                if i == 0 || changed || complete || tool != (action == RaceAction.Revoke) { return false }
+                changed = true
+            },
+            .Crash => if i != 1 || actions[0] != RaceAction.Saved || actions.len() < 3 || actions[2] != RaceAction.Release { return false },
+            .Release => {
+                if !held { return false }
+                held = false
+                released = true
+            },
+            .Complete => {
+                if !released || complete { return false }
+                complete = true
+            },
+            .Restart => if !complete || i + 1 != actions.len() { return false },
+        }
+    }
+    complete
+}
+
+@export("concurrent")
+pub fn concurrent(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let req = try { std.json.decode<RaceInput>(raw)? } catch { std.json.Bad { .. } => return -1 }
+    let tape = std.tape.fresh(req.seed.to_u64())
+    let actions = Vec.new<RaceAction>()
+    if req.actions is .Some(replay) { actions = replay.clone() } else {
+        let start = [RaceAction.Start, .Saved, .Handshake][tape.pick(3)]
+        let change = if start == RaceAction.Handshake { RaceAction.Revoke }
+            else if tape.bool() { RaceAction.Second } else { RaceAction.Cancel }
+        actions.push(start)
+        if tape.bool() { actions.push(change); actions.push(.Release) }
+        else { actions.push(.Release); actions.push(change) }
+        actions.push(.Complete)
+        if tape.bool() { actions.push(.Restart) }
+    }
+    let json = if valid_race(actions) { std.json.encode(actions) } else { "null" }
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

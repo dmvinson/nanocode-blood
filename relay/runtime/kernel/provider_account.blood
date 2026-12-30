@@ -12,7 +12,7 @@ priv fn provider_sorted(value: i32) -> i32 needs { Host } {
         return items
     }
     if !provider_object(value) { return value }
-    let keys = sync("sort", sync("keys", value))
+    let keys = Host.sync_sort(Host.sync_keys(value))
     let result = obj()
     for i in 0..Host.length(keys) {
         let key = text(Host.at(keys, i))
@@ -51,7 +51,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
         provider_result(get(turn, "history"), get(turn, "pending"), get(input, "toolResult"))
         Host.remove(turn, "pending")
     }
-    let parts = sync("match", js(model), js("^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$"))
+    let parts = Host.sync_match(js(model), js("^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$"), 0)
     if !yes(parts) { return provider_error("Invalid provider or model") }
     let account = if yes(Host.at(parts, 1)) { text(Host.at(parts, 1)) } else { "chatgpt" }
     let label = if account == "zen" { "OpenCode Zen" } else if account == "anthropic" { "Claude" } else { "ChatGPT" }
@@ -70,12 +70,12 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
     let history = get(turn, "history")
     let messages = provider_messages(input)
     if messages < 0 { return messages }
-    if !yes(sync("bound", js("CREDENTIALS"))) { return provider_error("Connect ${label} to continue") }
+    if !yes(Host.sync_bound(js("CREDENTIALS"))) { return provider_error("Connect ${label} to continue") }
     let graph = tardigrade.Graph.new()
     let agent = tardigrade.agent.build_agent(mut graph, provider_program(input, tools))
     let _ = graph.send(agent.messages, tardigrade.agent.Event.MessageReceived { text: field(input, "prompt") })
     while true {
-        if yes(sync("aborted", run.signal)) { return provider_error("Aborted") }
+        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
         let pending = graph.pending_effects()
         if pending.len() != 1 || pending[0].name != "model" { return provider_error("Unexpected agent effect") }
         let inference = try { atoms.unpack<tardigrade.agent.ModelRequest>(pending[0].payload.view_of())? }
@@ -90,7 +90,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
         let start = Host.length(run.fragments)
         let result = provider_step(mut run, mut reply, account, label, token, body)
         if result < 0 { return result }
-        if yes(sync("aborted", run.signal)) { return provider_error("Aborted") }
+        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
         let output = reply.output
         let call: i32 = 0
         for i in 0..Host.length(output) {
@@ -100,7 +100,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
                 call = item
             }
         }
-        let content = text(sync("join", sync("slice", run.fragments, int(start)), js("")))
+        let content = text(Host.sync_join(Host.sync_slice(run.fragments, int(start), 0), js("")))
         if call == 0 {
             if !reply.shown { return provider_error("Empty ${label} reply") }
             let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned { text: move content, tool_calls: [] })
@@ -109,7 +109,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
         if get(call, "namespace") > 1 && field(call, "namespace") != "relay" { return provider_error("Unknown tool namespace") }
         let id = get(call, "call_id")
         let raw = get(call, "arguments")
-        if !provider_string(id) || !yes(sync("trim", id)) || !provider_string(get(call, "name")) || !provider_string(raw) {
+        if !provider_string(id) || !yes(Host.sync_trim(id)) || !provider_string(get(call, "name")) || !provider_string(raw) {
             return provider_error("Invalid ${label} tool call")
         }
         for i in 0..Host.length(history) {
@@ -145,7 +145,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
             // new assignment, never by dispatching the same command again.
             let _ = graph.settle_only(effects[0].pos)
             put(turn, "pending", id)
-            return provider_approval(mut run, tool, request, sync("stringify", turn), reply.shown)
+            return provider_approval(mut run, tool, request, Host.sync_stringify(turn), reply.shown)
         }
         let value = tool_output(field(tool, "name"), request)
         provider_result(history, id, js(value))

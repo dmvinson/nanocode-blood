@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 
 export function journey(step) {
-  const read = step({ event: 'read' })
+  const read = step({ event: 'read' }, 'read')
   assert.equal(read.limit, 128 * 1024 + 1)
   const file = { event: 'file', bytes: read.limit - 1, utf8: true, name: 'sample.txt' }
-  const attachment = step(file)
-  assert.equal(attachment.effect, 'attach')
+  const attachment = step(file, 'attach')
   assert.equal(attachment.mime, 'text/plain')
   assert.equal(attachment.name, file.name)
   for (const invalid of [{ bytes: read.limit }, { bytes: 0 }, { utf8: false }, { nul: true }]) {
@@ -14,11 +13,21 @@ export function journey(step) {
     assert.ok(result.message)
   }
   assert.equal(step({ ...file, attached: true }).effect, 'none')
-  assert.equal(step({ event: 'remove' }).effect, 'remove')
-  assert.equal(step({ event: 'cancelImport' }).effect, 'clear')
-  assert.equal(step({ ...file, cancelled: true }).effect, 'none')
+  step({ event: 'remove' }, 'remove')
+  step({ event: 'cancelImport' }, 'clear')
+  step({ ...file, cancelled: true }, 'none')
   assert.equal(step({ event: 'importError', cancelled: true }).message, '')
   assert.match(step({ event: 'importError' }).message, /open/)
+
+  // Leave during an encode, start again, then deliver the old completion last.
+  const interrupted = step({ event: 'photo' }, 'encode')
+  step({ event: 'cancelImport' }, 'clear')
+  const fresh = step({ event: 'photo' }, 'encode')
+  const jpeg = { event: 'jpeg', bytes: 80 }
+  step({ ...jpeg, attempt: interrupted.attempt, cancelled: true }, 'none')
+  const recovered = step({ ...jpeg, attempt: fresh.attempt }, 'attach')
+  assert.equal(recovered.mime, 'image/jpeg')
+  step({ ...jpeg, attempt: interrupted.attempt, attached: true }, 'none')
 
   let image = step({ event: 'photo' })
   for (const size of [1600, 1024, 768, 512, 320]) {
@@ -36,24 +45,32 @@ export function journey(step) {
 
   let voice = {}
   let session = 'first'
-  function dictate(event, facts = {}) {
-    const result = step({ event, voice, session, ...facts })
+  function dictate(event, facts = {}, effect) {
+    const result = step({ event, voice, session, ...facts }, effect)
     voice = result.voice
     return result
   }
-  function listen() {
-    assert.equal(dictate('start', { available: true }).effect, 'speech')
-    assert.equal(dictate('speech', { allowed: true }).effect, 'microphone')
-    assert.equal(dictate('microphone', { allowed: true, available: true }).effect, 'open')
-    assert.equal(dictate('audio', { available: true }).effect, 'record')
+  function listen(staleSession) {
+    dictate('start', { available: true }, 'speech')
+    dictate('speech', { allowed: true }, 'microphone')
+    if (staleSession) {
+      dictate('microphone', { session: staleSession, allowed: true, available: true }, 'none')
+      assert.equal(voice.session, session)
+      assert.equal(voice.phase, 'microphone')
+    }
+    dictate('microphone', { allowed: true, available: true }, 'open')
+    dictate('audio', { available: true }, 'record')
   }
   assert.match(dictate('start').message, /On-device/)
   dictate('start', { available: true })
   assert.match(dictate('speech', { restricted: true }).message, /restricted/)
   dictate('start', { available: true })
   dictate('speech', { allowed: true })
-  assert.match(dictate('microphone').message, /microphone/)
-  listen()
+  assert.match(dictate('microphone', {}, 'release').message, /microphone/)
+  assert.equal(voice.phase, 'idle')
+  session = 'granted'
+  listen('first')
+  assert.equal(voice.phase, 'listening')
   assert.equal(dictate('audioError').effect, 'release')
   listen()
   assert.equal(dictate('result', { text: 'partial' }).effect, 'none')
@@ -65,9 +82,9 @@ export function journey(step) {
   session = 'third'
   listen()
   dictate('result', { text: '  words  ' })
-  const stop = dictate('stop')
-  assert.deepEqual([stop.effect, stop.seconds], ['endAudio', 3])
-  assert.equal(dictate('timeout', { draft: 'edited' }).draft, 'edited words')
+  const stop = dictate('stop', {}, 'endAudio')
+  assert.equal(stop.seconds, 3)
+  assert.equal(dictate('timeout', { draft: 'edited' }, 'insert').draft, 'edited words')
   assert.equal(dictate('result', { text: 'duplicate', final: true }).effect, 'none')
   session = 'fourth'
   listen()
@@ -79,23 +96,23 @@ export function journey(step) {
   assert.equal(dictate('result', { text: 'done', final: true }).draft, 'done')
   assert.equal(dictate('timeout').effect, 'none')
 
-  assert.equal(step({ event: 'enable' }).effect, 'authorize')
-  assert.match(step({ event: 'authorization', current: true }).message, /Settings/)
+  step({ event: 'enable' }, 'authorize')
+  assert.match(step({ event: 'authorization', current: true }, 'message').message, /Settings/)
   assert.equal(step({ event: 'authorization', allowed: true, current: false }).effect, 'none')
-  assert.equal(step({ event: 'authorization', allowed: true, current: true }).effect, 'enable')
+  step({ event: 'authorization', allowed: true, current: true }, 'enable')
   const on = { enabled: true, current: true }
   assert.match(step({ event: 'registrationError', ...on }).message, /retry/)
-  assert.equal(step({ event: 'token', ...on }).effect, 'upload')
+  step({ event: 'token', ...on }, 'upload')
   assert.match(step({ event: 'response', ...on, status: 500 }).message, /unavailable/)
-  assert.equal(step({ event: 'restore', ...on }).effect, 'settings')
-  assert.equal(step({ event: 'settings', ...on, provisional: true }).effect, 'register')
+  step({ event: 'restore', ...on }, 'settings')
+  step({ event: 'settings', ...on, provisional: true }, 'register')
   assert.equal(step({ event: 'settings', ...on, allowed: true, expired: true }).effect, 'none')
   assert.equal(step({ event: 'token', ...on, expired: true }).effect, 'none')
-  assert.equal(step({ event: 'settings', ...on, allowed: false }).effect, 'unregister')
-  assert.equal(step({ event: 'token' }).effect, 'none')
+  step({ event: 'settings', ...on, allowed: false }, 'unregister')
+  step({ event: 'token', current: true, enabled: false }, 'none')
   assert.match(step({ event: 'response', removing: true, status: 0 }).message, /pending/)
   assert.equal(step({ event: 'restore', installed: true }).effect, 'unregister')
-  assert.equal(step({ event: 'response', removing: true, status: 204 }).effect, 'forget')
-  assert.equal(step({ event: 'disable' }).effect, 'disconnect')
+  step({ event: 'response', removing: true, status: 204 }, 'forget')
+  step({ event: 'disable' }, 'disconnect')
   assert.equal(step({ event: 'response', ...on, removing: true, status: 204 }).effect, 'none')
 }

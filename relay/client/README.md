@@ -40,9 +40,19 @@ Hosts watch `/api/events` for revisions and poll when disconnected. The demo use
 
 ## Client coverage gate
 
-From `relay/`, run `bun run build && bun client/coverage.mjs`. The gate reads the compiler's inventory of `RowCommand`, `*Event` and `*Action` variants. Each event domain must have a matching `relay_<domain>` Wasm export. Give each variant a unique `@std.Json` name within its enum and exercise it in `<domain>.sim.mjs` with an assertion about the result. For a new row command, extend `commands.sim.mjs` so the view offers it, the form binds it and the fixture Worker advances the workspace revision.
+From `relay/`, run `bun run build && bun client/coverage.mjs`. The gate reads the compiler's inventory of `RowCommand`, `*Event`, `*Action` and `*Capability` variants. Each event domain must have a matching `relay_<domain>` Wasm export. Give each variant a unique `@std.Json` name within its enum and exercise it in `<domain>.sim.mjs`. For a new row command, extend `commands.sim.mjs` so the view offers it, the form binds it and the fixture Worker advances the workspace revision.
+
+Use a domain's `*Capability` enum for its `effect` output (`storage` for drafts). Predict each variant at least once with `step(input, expectedEffect)`. Calling `step(input)` alone covers the input only. For example, removing the `'authorize'` expectation from `step({ event: 'enable' }, 'authorize')` must fail with `Missing DST coverage: media:capability:authorize`. The media journey supplies cancellation and permission callbacks. The transport journey runs the web snapshot writer against an atomic store that throws on quota exhaustion, then permits writes again.
 
 The gate compares two fresh Wasm runs with a native Blood library using the same C interface as Swift. It checks declared actions, not every input or ordering. A decision written only in a host is invisible to this inventory. Keep decisions in Blood and check rendering, OS permissions, secure storage and external sign-in on the relevant platform.
+
+## Replay abrupt outbox loss
+
+Web and signed Apple clients must save a new pending receipt before clearing the composer or starting a POST. A failed first save leaves the text and attachment available for another attempt. Retrying a committed receipt reuses its ID even when a later save fails.
+
+The drafts journey discards both web maps and restores only the last successful `sessionStorage` write through the browser adapter. A failed write can lose a newer edit or leave an already confirmed send on disk. The next receipt must retire that send without clearing an unrelated edit. This models a same-tab reload, not closing the tab.
+
+On a Mac with Blood 0.0.26 and a booted arm64 iOS simulator, run `sh apple/outbox.sh` from `relay/client` (set `SIMULATOR_UDID` if several simulators are running). Four processes share a disposable home. The real access-enabled model queues an attachment, exits with a POST outstanding, retries under a file-size limit, then restarts and receives a GET receipt before the POST fails. The last process checks the saved edit and empty outbox. The HTTP peer is local to the process. This exercises atomic file replacement failure, not physical disk exhaustion, device locking or live delivery.
 
 ## Replay sync decisions
 

@@ -60,7 +60,7 @@ priv fn provider_claude(mut run: ProviderRun, mut reply: ProviderReply, event: i
     let invalid = "Incomplete Claude reply"
     if kind == "error" { return provider_error(invalid) }
     if kind == "content_block_start" || kind == "content_block_delta" || kind == "content_block_stop" {
-        if !yes(sync("same", get(event, "index"), int(reply.index))) { return provider_error(invalid) }
+        if !yes(Host.sync_same(get(event, "index"), int(reply.index))) { return provider_error(invalid) }
         if kind == "content_block_start" {
             if !reply.reason.is_empty() || reply.block != 0 { return provider_error(invalid) }
             reply.block = get(event, "content_block")
@@ -92,12 +92,12 @@ priv fn provider_claude(mut run: ProviderRun, mut reply: ProviderReply, event: i
                 Host.push(reply.partial, get(delta, "partial_json"))
             }
         } else {
-            let partial = sync("join", reply.partial, js(""))
-            if block == "text" && yes(sync("trim", partial)) { provider_output(reply.output, partial) }
+            let partial = Host.sync_join(reply.partial, js(""))
+            if block == "text" && yes(Host.sync_trim(partial)) { provider_output(reply.output, partial) }
             else if block == "tool_use" {
-                let args = if !yes(partial) { get(reply.block, "input") } else { sync("parse", partial) }
+                let args = if !yes(partial) { get(reply.block, "input") } else { Host.sync_parse(partial) }
                 if !provider_object(args) { return provider_error(invalid) }
-                Host.push(reply.output, provider_call(get(reply.block, "id"), get(reply.block, "name"), sync("stringify", args)))
+                Host.push(reply.output, provider_call(get(reply.block, "id"), get(reply.block, "name"), Host.sync_stringify(args)))
                 reply.calling = true
             }
             reply.block = 0
@@ -122,7 +122,7 @@ priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32)
     if Host.length(choices) == 0 { return 0 }
     let choice = Host.at(choices, 0)
     let index = get(choice, "index")
-    if Host.length(choices) != 1 || (index > 1 && !yes(sync("same", index, int(0)))) { return provider_error(invalid) }
+    if Host.length(choices) != 1 || (index > 1 && !yes(Host.sync_same(index, int(0)))) { return provider_error(invalid) }
     let delta = get(choice, "delta")
     for i in 0..2 {
         let value = get(delta, if i == 0 { "content" } else { "refusal" })
@@ -133,7 +133,7 @@ priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32)
         reply.shown = true
         let result = provider_delta(mut run, value)
         if result < 0 { return result }
-        if yes(sync("aborted", run.signal)) { return provider_error("Aborted") }
+        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
     }
     let reasoning = get(delta, "reasoning_content")
     if provider_string(reasoning) { Host.push(reply.reasoning, reasoning) }
@@ -141,7 +141,7 @@ priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32)
     if calls > 1 && !provider_array(calls) { return provider_error(invalid) }
     for i in 0..Host.length(calls) {
         let call = Host.at(calls, i)
-        if !yes(sync("same", get(call, "index"), int(0))) || (get(call, "type") > 1 && field(call, "type") != "function") { return provider_error(invalid) }
+        if !yes(Host.sync_same(get(call, "index"), int(0))) || (get(call, "type") > 1 && field(call, "type") != "function") { return provider_error(invalid) }
         reply.calling = true
         let function = get(call, "function")
         let id = get(call, "id")
@@ -154,13 +154,13 @@ priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32)
     }
     if get(choice, "finish_reason") <= 1 { return 0 }
     let reason = field(choice, "finish_reason")
-    let content = sync("join", reply.partial, js(""))
+    let content = Host.sync_join(reply.partial, js(""))
     if reply.calling {
-        let id = sync("join", reply.id, js(""))
-        let name = sync("join", reply.name, js(""))
-        let args = sync("join", reply.args, js(""))
-        let thought = sync("join", reply.reasoning, js(""))
-        if reason != "tool_calls" || !yes(sync("trim", id)) || !yes(sync("trim", name)) || sync("parse", args) < 0 { return provider_error(invalid) }
+        let id = Host.sync_join(reply.id, js(""))
+        let name = Host.sync_join(reply.name, js(""))
+        let args = Host.sync_join(reply.args, js(""))
+        let thought = Host.sync_join(reply.reasoning, js(""))
+        if reason != "tool_calls" || !yes(Host.sync_trim(id)) || !yes(Host.sync_trim(name)) || Host.sync_parse(args) < 0 { return provider_error(invalid) }
         let call = provider_call(id, name, args)
         put(call, "content", if yes(content) { content } else { 1 })
         if yes(thought) { put(call, "reasoning_content", thought) }

@@ -87,18 +87,19 @@ struct SavedDrafts: Codable {
     try? FileManager.default.removeItem(at: file)
   }
 
-  static func save(_ drafts: SavedDrafts) {
+  static func save(_ drafts: SavedDrafts) -> Bool {
     do {
       try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
       try JSONEncoder().encode(drafts).write(to: file, options: [.atomic, .completeFileProtection])
-      var url = file
-      var values = URLResourceValues()
-      values.isExcludedFromBackup = true
-      try url.setResourceValues(values)
     } catch {
-      // Editing must still work if the device is locked or out of space.
-      return
+      return false
     }
+    // The replacement is already committed even if setting backup metadata fails.
+    var url = file
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? url.setResourceValues(values)
+    return true
   }
 }
 
@@ -108,9 +109,8 @@ struct SavedDrafts: Codable {
   private(set) var expired = false
   var connecting = false
 
-  init(origin: URL, cookie: HTTPCookie) {
+  init(origin: URL, cookie: HTTPCookie, config: URLSessionConfiguration = .ephemeral) {
     self.origin = origin
-    let config = URLSessionConfiguration.ephemeral
     config.urlCache = nil
     config.httpCookieStorage?.setCookie(cookie)
     session = URLSession(configuration: config)

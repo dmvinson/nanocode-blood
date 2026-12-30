@@ -21,7 +21,7 @@ priv fn mcp_initialize() -> i32 needs { Host } {
 }
 
 priv fn mcp_http_string(value: i32) -> bool needs { Host } {
-    text(sync("typeof", value)) == "string"
+    text(Host.sync_typeof(value)) == "string"
 }
 
 priv fn mcp_http_schema(schema: i32) -> bool needs { Host } {
@@ -64,7 +64,7 @@ priv fn mcp_http_result(result: i32) -> i32 needs { Host } {
     if result < 0 { return result }
     if yes(get(result, "isError")) { return mcp_error("MCP tool reported failure") }
     let structured = get(result, "structuredContent")
-    if mcp_object(structured) { return sync("stringify", structured) }
+    if mcp_object(structured) { return Host.sync_stringify(structured) }
     let content = get(result, "content")
     if !mcp_array(content) { return mcp_error("Invalid MCP tool result") }
     let parts = Vec.new<str>()

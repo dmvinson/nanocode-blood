@@ -36,7 +36,7 @@ priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i
 priv fn hist_stamp(message: i32) -> i32 needs { Host } {
     let at = get(message, "createdAt")
     if at == 0 { return 1 }
-    sync("iso", at)
+    Host.sync_iso(at)
 }
 
 priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
@@ -54,10 +54,10 @@ priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
         }
         // Compact reads at most 512 bytes at either edge. Drop the middle
         // before copying into Wasm and keep any split surrogate out of view.
-        let line = sync("join", parts, js(""))
+        let line = Host.sync_join(parts, js(""))
         let value = if Host.length(line) > 1024 {
-            let left = text(sync("slice", line, int(0), int(512)))
-            let right = text(sync("slice", line, int(-512)))
+            let left = text(Host.sync_slice(line, int(0), int(512)))
+            let right = text(Host.sync_slice(line, int(-512), 0))
             "${left}${right}"
         } else { text(line) }
         for k in 0..value.len() {
@@ -76,7 +76,7 @@ priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
     "[${end - start} turns${dates}; history_zoom id=${field(first, "id")}:${field(last, "id")}]\n${excerpt}"
 }
 
-priv fn hist_cost(value: i32) -> i32 needs { Host } { num(sync("utf8Length", sync("stringify", value))) }
+priv fn hist_cost(value: i32) -> i32 needs { Host } { num(Host.sync_utf8Length(Host.sync_stringify(value))) }
 
 priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32 needs { Host } {
     let turns = hist_turns(state, context, threadId, origin, 0)
@@ -108,10 +108,10 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
             put(row, "text", get(m, "text"))
             Host.push(rows, row)
         }
-        let wire = sync("stringify", rows)
+        let wire = Host.sync_stringify(rows)
         // Tardigrade always retains its newest turn. Relay must summarize
         // even that turn if it alone would exceed the hard byte ceiling.
-        let cost = num(sync("utf8Length", wire))
+        let cost = num(Host.sync_utf8Length(wire))
         if cost > budget { break }
         bytes += cost
         units += Host.length(wire)

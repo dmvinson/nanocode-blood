@@ -1,5 +1,15 @@
 namespace relay.view
 
+@derive(Copy, Eq, std.Json)
+priv enum DebugCapability {
+    @std.Json(rename: "clear") Clear,
+    @std.Json(rename: "fetch") Fetch,
+    @std.Json(rename: "ignore") Ignore,
+    @std.Json(rename: "show") Show,
+    @std.Json(rename: "tag") Tag,
+    @std.Json(rename: "unavailable") Unavailable,
+}
+
 @derive(Copy, std.Json)
 priv enum DebugEvent {
     @std.Json(rename: "refresh") Refresh,
@@ -15,7 +25,7 @@ priv struct DebugInput {
     before: Vec<Run> = [], after: Vec<Run> = [], messages: Vec<Message> = [], clientId: str = "",
 }
 @derive(std.Json)
-priv struct DebugOutput { effect: str, indices: Vec<u64> = [], path: str = "", run: str = "" }
+priv struct DebugOutput { effect: DebugCapability, indices: Vec<u64> = [], path: str = "", run: str = "" }
 
 // A poll can coalesce several chats. Never guess which one caused an update.
 priv fn trace_run(req: DebugInput) -> str {
@@ -47,11 +57,11 @@ priv fn trace_run(req: DebugInput) -> str {
 // Index the bounded feed without moving diagnostic contents through the UI ABI.
 priv fn debug_plan(req: DebugInput) -> DebugOutput {
     match req.event {
-        .Correlate => DebugOutput { effect: "tag", run: trace_run(req) },
-        .Refresh => DebugOutput { effect: "fetch", path: "/api/diagnostics" },
+        .Correlate => DebugOutput { effect: DebugCapability.Tag, run: trace_run(req) },
+        .Refresh => DebugOutput { effect: DebugCapability.Fetch, path: "/api/diagnostics" },
         .Response => {
-            let effect = if req.cancelled { "ignore" } else if req.status == 401 || req.status == 403 { "clear" }
-                else if req.status == 200 { "show" } else { "unavailable" }
+            let effect = if req.cancelled { DebugCapability.Ignore } else if req.status == 401 || req.status == 403 { DebugCapability.Clear }
+                else if req.status == 200 { DebugCapability.Show } else { DebugCapability.Unavailable }
             DebugOutput { effect }
         },
         .Display => {
@@ -67,14 +77,14 @@ priv fn debug_plan(req: DebugInput) -> DebugOutput {
                 }
                 order[j] = i
             }
-            DebugOutput { effect: "show", indices: move order }
+            DebugOutput { effect: DebugCapability.Show, indices: move order }
         },
         .Filter => {
             let indices = Vec.new<u64>()
             for i in 0..req.runs.len() {
                 if req.selected == "" || req.runs[i] == req.selected { indices.push(i) }
             }
-            DebugOutput { effect: "show", indices: move indices }
+            DebugOutput { effect: DebugCapability.Show, indices: move indices }
         },
     }
 }

@@ -6,7 +6,7 @@ priv fn ws_resume(request: i32) -> i32 needs { Host } {
     let states = ["pending", "rejected", "invalidated", "uncertain", "running", "completed", "failed"]
     let status = field(request, "status")
     let id = field(request, "id")
-    let deciding = yes(get(sync("local"), "deciding:$id"))
+    let deciding = yes(get(Host.sync_local(), "deciding:$id"))
     for i in 0..states.len() {
         if states[i] == status { return resume(i.to_i32(), ws_bit(deciding)) }
     }
@@ -39,7 +39,7 @@ priv fn workspace_alarm() -> i32 needs { Host } {
             let a = kv(id)
             record("approval", field(request, "status"), a)
             if get(a, "ledger") <= 1 { put(a, "ledger", get(a, "attempt")) }
-            put(a, "attempt", sync("uuid"))
+            put(a, "attempt", Host.sync_uuid())
             put(a, "step", get(pending, "step"))
             save(id, a)
             record("resume", "queued", a)
@@ -52,7 +52,7 @@ priv fn workspace_alarm() -> i32 needs { Host } {
     let count = Host.length(queued).to_u64()
     if count == 0 && !deciding { return 0 }
     // Arm redelivery before launching the batch. One failed RPC cannot stop the others.
-    let alarm = wait("alarm.set", Host.number(now() + 5000.0))
+    let alarm = Host.wait_alarm_set(Host.number(now() + 5000.0))
     if alarm < 0 { return alarm }
     let calls = Vec.new<i32>()
     let starts = Vec.new<f64>()
@@ -62,10 +62,10 @@ priv fn workspace_alarm() -> i32 needs { Host } {
         Host.push(args, js("enqueue"))
         Host.push(args, a)
         starts.push(now())
-        calls.push(sync("rpc.start", js("RUNS"), get(a, "attempt"), args))
+        calls.push(Host.sync_rpc_start(js("RUNS"), get(a, "attempt"), args))
     }
     for i in 0..count {
-        let failed = calls[i] < 0 || wait("settle", calls[i]) < 0
+        let failed = calls[i] < 0 || Host.wait_settle(calls[i]) < 0
         record("dispatch", if failed { "uncertain" } else { "ok" }, Host.at(queued, i.to_i32()), now() - starts[i])
     }
     0

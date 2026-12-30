@@ -39,13 +39,13 @@ priv fn mcp_transport(target: i32, request: i32) -> i32 needs { Host } {
         let args = arr()
         Host.push(args, get(target, "server"))
         if request == 0 {
-            let items = wait("service", js("MCP_STDIO"), js("list"), args)
+            let items = Host.wait_service(js("MCP_STDIO"), js("list"), args)
             if items < 0 { return items }
             return mcp_add_tools(arr(), obj(), items, false)
         }
         Host.push(args, get(request, "tool"))
         Host.push(args, get(request, "args"))
-        return wait("service", js("MCP_STDIO"), js("call"), args)
+        return Host.wait_service(js("MCP_STDIO"), js("call"), args)
     }
     if request == 0 { return mcp_demo_tools() }
     let tool = field(request, "tool")
@@ -62,12 +62,12 @@ priv fn mcp_add_tools(tools: i32, seen: i32, items: i32, http: bool) -> i32 need
         let item = Host.at(items, i)
         let name = field(item, "name")
         let schema = get(item, "inputSchema")
-        if !mcp_object(item) || name.is_empty() || text(sync("trim", get(item, "name"))).is_empty() || get(seen, name) != 0 ||
+        if !mcp_object(item) || name.is_empty() || text(Host.sync_trim(get(item, "name"))).is_empty() || get(seen, name) != 0 ||
             field(schema, "type") != "object" || (http && !mcp_http_schema(schema)) { return mcp_error("Invalid MCP tool definition") }
-        let valid = sync("schema", schema)
+        let valid = Host.sync_schema(schema, 0)
         if valid < 0 || !yes(valid) { return mcp_error("Tool discovery failed") }
         let hint = if http { get(get(item, "annotations"), "readOnlyHint") } else { get(item, "readOnly") }
-        let tool = mcp_tool_record(name, field(item, "description"), schema, yes(sync("same", hint, flag(true))))
+        let tool = mcp_tool_record(name, field(item, "description"), schema, yes(Host.sync_same(hint, flag(true))))
         put(seen, name, tool)
         Host.push(tools, tool)
     }
@@ -78,7 +78,7 @@ priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Host } {
     let target = obj()
     let name = ""
     if field(cmd, "type") == "connect" {
-        name = text(sync("trim", js(field(cmd, "name"))))
+        name = text(Host.sync_trim(js(field(cmd, "name"))))
         let input = get(cmd, "target")
         if name.is_empty() || !mcp_available(input) { return mcp_error("Invalid connection") }
         let kind = field(input, "type")
@@ -112,7 +112,7 @@ priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Host } {
         }
     } else {
         let url = field(cmd, "url")
-        let parsed = sync("url", js(url))
+        let parsed = Host.sync_url(js(url))
         if parsed <= 1 || env("RELAY_FIXTURES") == "1" { return mcp_error("Invalid authorization") }
         let state = field(get(parsed, "params"), "state")
         let saved = kv("mcp:oauth:${state}")
@@ -150,7 +150,7 @@ priv fn mcp_refresh(id: str, target: i32) -> i32 needs { Host } {
     for i in 0..Host.length(grants) {
         let grant = Host.at(grants, i)
         let tool = field(grant, "tool")
-        if yes(sync("equal", mcp_tool(old, tool), mcp_tool(tools, tool))) { Host.push(keep, grant) }
+        if yes(Host.sync_equal(mcp_tool(old, tool), mcp_tool(tools, tool))) { Host.push(keep, grant) }
     }
     mcp_revoke(.Catalog(id.clone(), old, tools))
     put(c, "grants", keep)

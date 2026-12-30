@@ -53,5 +53,21 @@ jobs:
           bun run build
           case '${{ matrix.suite }}' in
             core|cloudflare) bun run check:${{ matrix.suite }} ;;
-            *) bun run campaign --start $((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000 + ${{ matrix.suite }} * 1000)) --seeds 1000 ;;
+            *)
+              start=$((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000 + ${{ matrix.suite }} * 1000))
+              bun runtime/histories.mjs --start "$start" --steps 256 --seeds 4
+              bun runtime/replay.mjs --lane concurrent --start "$start" --seeds 20
+              bun runtime/storage.sim.mjs "$start"
+              bun provider/network.sim.mjs "$start"
+              bun provider/fake-sim.mjs "$start"
+              bun run campaign --start "$start" --seeds 1000 ;;
           esac
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: relay-replay-${{ matrix.suite }}
+          if-no-files-found: ignore
+          path: |
+            relay/campaign-*.json
+            relay/history-*.json
+            relay/concurrent-*.json

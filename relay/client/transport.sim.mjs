@@ -1,8 +1,10 @@
+import assert from 'node:assert/strict'
 import { syncDecision } from './web/view.mjs'
+import { saveSnapshot, storageKey } from './web/storage.mjs'
 
 export function journey(step, view) {
-  function expect(input, expected) {
-    const result = step(input)
+  function expect(input, { effect, ...expected }) {
+    const result = step(input, effect)
     for (const [key, value] of Object.entries(expected)) {
       if (result[key] !== value) throw Error(`transport ${input.event}: expected ${key}=${value}, got ${result[key]}`)
     }
@@ -16,11 +18,11 @@ export function journey(step, view) {
   expect({ event: 'refresh' }, { effect: 'refresh' })
   expect({ event: 'begin' }, { path: '/api/state' })
   expect({ event: 'response', status: 200, plan: syncDecision({ status: 200 }) }, { effect: 'snapshot' })
-  const hint = expect({ event: 'hint', revision: 6, plan: syncDecision({ event: 6 }) }, { wake: true, target: 6 })
+  const hint = expect({ event: 'hint', revision: 6, plan: syncDecision({ event: 6 }) }, { effect: 'hint', wake: true, target: 6 })
   const target = hint.target
   expect({ event: 'refresh', refreshing: true }, { effect: 'stop' })
   expect({ event: 'response', status: 200, body: true, plan: syncDecision({ status: 200, state, target }) }, { effect: 'apply', feedback: 'clearAll' })
-  expect({ event: 'poll', ok: true, plan: syncDecision({ current: 4, target, pollOK: true }) }, { ms: 100, ready: false })
+  expect({ event: 'poll', ok: true, plan: syncDecision({ current: 4, target, pollOK: true }) }, { effect: 'schedule', ms: 100, ready: false })
   expect({ event: 'begin', current: 4 }, { path: '/api/state?since=4' })
   const current = 6
   expect({ event: 'response', status: 200, body: true, current: 4,
@@ -64,7 +66,7 @@ export function journey(step, view) {
   expect({ ...oauth, protocol: 'http:' }, { effect: 'fail' })
   expect({ ...oauth, protocol: 'https:' }, { effect: 'redirect' })
 
-  expect({ event: 'check', hostname: 'localhost' }, { ms: 2000 })
+  expect({ event: 'check', hostname: 'localhost' }, { effect: 'check', ms: 2000 })
   const release = 'a'.repeat(64), next = 'b'.repeat(64)
   const check = { event: 'release', status: 200, current, release, next, idle: view({ state, page: 'chat', thread: '' }).idle,
     plan: syncDecision({ current, target }) }
@@ -72,9 +74,45 @@ export function journey(step, view) {
   expect({ ...check, next: 'X'.repeat(64) }, { effect: 'stop' })
   expect({ ...check, drafts: [{ key: 'compose:test', text: false }] }, { effect: 'refresh' })
   expect({ ...check, refreshed: true, ok: true, drafts: [{ key: 'compose:test', text: true }] }, { effect: 'stop' })
-  expect({ ...check, refreshed: true, ok: true }, { effect: 'save' })
-  expect({ event: 'saved', ok: false }, { effect: 'stop' })
-  expect({ event: 'saved', ok: true }, { effect: 'reload' })
+  // Tab storage fails atomically. A release may reload only after a successful save.
+  const disk = new Map()
+  let full = false
+  const tab = { sessionStorage: {
+    setItem(key, value) {
+      if (full) throw new DOMException('Full', 'QuotaExceededError')
+      disk.set(key, value)
+    },
+    removeItem(key) { disk.delete(key) },
+  } }
+  const snapshot = { entries: [{ key: 'compose:test', text: 'draft' }, { key: 'recipient:test', text: 'first' }] }
+  assert.ok(saveSnapshot(snapshot, tab))
+  const before = disk.get(storageKey)
+  assert.deepEqual(JSON.parse(before).compose, [['compose:test', 'draft', null]])
+  snapshot.entries[0].text = 'newer draft'
+  full = true
+  assert.equal(saveSnapshot(snapshot, tab), false)
+  assert.equal(disk.get(storageKey), before)
+  assert.equal(snapshot.entries[0].text, 'newer draft')
+  full = false
+  assert.ok(saveSnapshot(snapshot, tab))
+  const saved = disk.get(storageKey)
+  assert.deepEqual(JSON.parse(saved).compose, [['compose:test', 'newer draft', null]])
+
+  // Only a recipient selection remains after the user clears the composer.
+  snapshot.entries.shift()
+  snapshot.entries[0].text = 'second'
+  const ready = { ...check, refreshed: true, ok: true, drafts: [{ key: 'recipient:test', text: false }] }
+  full = true
+  expect(ready, { effect: 'save' })
+  expect({ event: 'saved', ok: saveSnapshot(snapshot, tab) }, { effect: 'stop' })
+  assert.equal(disk.get(storageKey), saved)
+  assert.equal(snapshot.entries[0].text, 'second')
+  full = false
+  expect(ready, { effect: 'save' })
+  expect({ event: 'saved', ok: saveSnapshot(snapshot, tab) }, { effect: 'reload' })
+  assert.deepEqual(JSON.parse(disk.get(storageKey)).recipients, [['recipient:test', 'second']])
+  assert.ok(saveSnapshot({ entries: [] }, tab))
+  assert.equal(disk.size, 0)
   expect({ ...check, lastTarget: next }, { effect: 'stop' })
   expect({ ...check, release: next, lastTarget: next }, { effect: 'clear' })
   expect({ event: 'response', status: 403, plan: syncDecision({ status: 403 }) }, { effect: 'signOut' })

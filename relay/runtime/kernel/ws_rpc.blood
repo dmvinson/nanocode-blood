@@ -23,7 +23,7 @@ priv fn ws_tools(bot: str) -> i32 needs { Host } {
             for k in 0..Host.length(grants).to_u64() {
                 let grant = Host.at(grants, k.to_i32())
                 if field(grant, "botId") != bot || field(grant, "tool") != field(tool, "name") { continue }
-                let copy = sync("assign", obj(), tool)
+                let copy = Host.sync_assign(obj(), tool)
                 put(copy, "connectionId", get(connection, "id"))
                 put(copy, "connection", get(connection, "name"))
                 Host.push(tools, copy)
@@ -95,7 +95,7 @@ priv fn workspace_claim(a: i32) -> i32 needs { Host } {
         let file = get(message, "attachment")
         if file > 1 { put(file, "data", kv("file:$mid")) }
         put(input, "attachment", file)
-        if saved > 1 { let _ = sync("assign", input, saved) }
+        if saved > 1 { let _ = Host.sync_assign(input, saved) }
     }
     input
 }
@@ -112,10 +112,10 @@ priv fn workspace_progress(a: i32, body: i32) -> i32 needs { Host } {
 priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Host } {
     let state = workspace_state()
     let task = ws_advance(state, a, 4)
-    if task == 0 { return -sync("error", js("Inactive assignment")) }
+    if task == 0 { return -Host.sync_error(js("Inactive assignment")) }
     let context = context_for(state, field(task, "threadId"), field(task, "botId"))
     if context < 0 { return context }
-    if !yes(get(context, "member")) { return -sync("error", js("History unavailable")) }
+    if !yes(get(context, "member")) { return -Host.sync_error(js("History unavailable")) }
     let result = recall_for(state, context, task, name, args)
     if result < 0 { return result }
     let reply = obj()
@@ -128,7 +128,7 @@ priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Host } {
 priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Host } {
     let state = workspace_state()
     let task = ws_advance(state, a, 4)
-    if task == 0 || field(task, "threadId") != field(task, "botId") { return -sync("error", js("Inactive assignment")) }
+    if task == 0 || field(task, "threadId") != field(task, "botId") { return -Host.sync_error(js("Inactive assignment")) }
     // Fence cancellation through the gap between pending invocation and publication.
     let id = field(task, "id")
     save("invoking:$id", flag(true))
@@ -146,7 +146,7 @@ priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i3
         drop_key("invoking:$id")
         record("tool", "failed", a, now() - started)
         if reply < 0 { return reply }
-        return -sync("error", js("Missing tool response"))
+        return -Host.sync_error(js("Missing tool response"))
     }
     let status = field(request, "status")
     if status != "pending" { drop_key("invoking:$id") }
@@ -164,10 +164,10 @@ priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Hos
     let task = ws_find(get(state, "runs"), id)
     let approval_data = get(output, "approval")
     let dest = publish(ws_status(task), ws_current(a), ws_bit(yes(approval_data)),
-        ws_bit(yes(sync("same", get(task, "requestId"), get(approval_data, "requestId")))), ws_bit(yes(get(output, "failed"))))
+        ws_bit(yes(Host.sync_same(get(task, "requestId"), get(approval_data, "requestId")))), ws_bit(yes(get(output, "failed"))))
     if task == 0 || dest < 0 {
         record("publish", "stale", a)
-        if dest == -2 { return wait("alarm.set", sync("now")) }
+        if dest == -2 { return Host.wait_alarm_set(Host.sync_now()) }
         return 0
     }
     let status = ws_status_name(dest)
@@ -215,7 +215,7 @@ priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Hos
     ws_run_commit(state, id, action)
     record("publish", status, a)
     checkpoint()
-    if status == "waiting" { return wait("alarm.set", sync("now")) }
-    if status == "completed" { let _ = sync("background", js("notify"), get(task, "threadId"), a) }
+    if status == "waiting" { return Host.wait_alarm_set(Host.sync_now()) }
+    if status == "completed" { let _ = Host.sync_background(js("notify"), get(task, "threadId"), a) }
     0
 }

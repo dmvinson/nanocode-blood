@@ -82,20 +82,20 @@ priv const WS_CHUNK: i32 = 98304
 
 priv fn ws_load_image() -> i32 needs { Host } {
     let root = kv("ws:actor:1")
-    if text(sync("typeof", root)) != "number" { return root }
+    if text(Host.sync_typeof(root)) != "number" { return root }
     let parts = arr()
     for i in 0..num(root).to_u64() { Host.push(parts, kv("ws:actor:1:$i")) }
-    sync("join", parts, js(""))
+    Host.sync_join(parts, js(""))
 }
 
 priv fn ws_save_image(state: i32, encoded: i32) needs { Host } {
-    let meta = sync("metadata", state)
+    let meta = Host.sync_metadata(state)
     let previous = Host.length(get(meta, "actor"))
     let size = Host.length(encoded)
     let count = if size <= WS_CHUNK { 0 } else { (size + WS_CHUNK - 1) / WS_CHUNK }
     for i in 0..count.to_u64() {
         let start = i.to_i32() * WS_CHUNK
-        save("ws:actor:1:$i", sync("slice", encoded, int(start), int(start + WS_CHUNK)))
+        save("ws:actor:1:$i", Host.sync_slice(encoded, int(start), int(start + WS_CHUNK)))
     }
     if previous > WS_CHUNK {
         let old = (previous + WS_CHUNK - 1) / WS_CHUNK
@@ -119,7 +119,7 @@ priv fn ws_decode(encoded: str) -> Option<WsImage> {
 }
 
 priv fn ws_open(state: i32) -> WsActor needs { Host } {
-    let meta = sync("metadata", state)
+    let meta = Host.sync_metadata(state)
     let stored = get(meta, "actor")
     let initial = WsControl { revision: Host.numeric(get(state, "revision")).to_u64(), slots: Vec.new<WsSlot>() }
     if stored == 0 {
@@ -155,7 +155,7 @@ priv fn ws_project(state: i32, actor: WsActor) needs { Host } {
         // A rollback can advance the legacy rows without updating the graph.
         // Import that newer revision before any command changes those rows.
         if control.revision < Host.numeric(get(state, "revision")).to_u64() {
-            Host.remove(sync("metadata", state), "actor")
+            Host.remove(Host.sync_metadata(state), "actor")
             let _ = ws_open(state)
             return
         }

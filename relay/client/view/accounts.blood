@@ -1,6 +1,34 @@
 namespace relay.view
 
 @derive(Copy, Eq, std.Json)
+priv enum AccountsCapability {
+    @std.Json(rename: "authorize") Authorize,
+    @std.Json(rename: "browser") Browser,
+    @std.Json(rename: "clear") Clear,
+    @std.Json(rename: "complete") Complete,
+    @std.Json(rename: "connect") Connect,
+    @std.Json(rename: "continue") Continue,
+    @std.Json(rename: "discard") Discard,
+    @std.Json(rename: "dismiss") Dismiss,
+    @std.Json(rename: "expire") Expire,
+    @std.Json(rename: "failed") Failed,
+    @std.Json(rename: "hide") Hide,
+    @std.Json(rename: "idle") Idle,
+    @std.Json(rename: "ignore") Ignore,
+    @std.Json(rename: "persist") Persist,
+    @std.Json(rename: "poll") Poll,
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "reject") Reject,
+    @std.Json(rename: "reload") Reload,
+    @std.Json(rename: "render") Render,
+    @std.Json(rename: "request") Request,
+    @std.Json(rename: "resume") Resume,
+    @std.Json(rename: "show") Show,
+    @std.Json(rename: "wait") Wait,
+    @std.Json(rename: "warn") Warn,
+}
+
+@derive(Copy, Eq, std.Json)
 priv enum AccountsEvent {
     @std.Json(rename: "restore") Restore,
     @std.Json(rename: "session") Session,
@@ -42,7 +70,7 @@ priv struct AccountInput {
 
 @derive(std.Json)
 priv struct AccountPlan {
-    effect: str, path: str = "", method: str = "", message: str = "", label: str = "",
+    effect: AccountsCapability, path: str = "", method: str = "", message: str = "", label: str = "",
     showLogin: bool = false, showDisconnect: bool = false, showCancel: bool = false,
     edit: bool = false, save: bool = false, retention: str = "", outcome: str = "",
     delay: i32 = 0, local: bool = false, required: bool = false, field: str = "",
@@ -52,26 +80,26 @@ priv struct AccountPlan {
 priv fn accounts(req: AccountInput) -> AccountPlan {
     let ok = req.status >= 200 && req.status < 300
     let chatGPT = req.provider == ""
-    let plan = AccountPlan { effect: "reject" }
+    let plan = AccountPlan { effect: AccountsCapability.Reject }
     match req.event {
         .Restore => {
-            if req.expires is .Some(end) && end <= req.now { return AccountPlan { effect: "clear" } }
-            return AccountPlan { effect: if req.present { "resume" } else { "browser" } }
+            if req.expires is .Some(end) && end <= req.now { return AccountPlan { effect: AccountsCapability.Clear } }
+            return AccountPlan { effect: if req.present { AccountsCapability.Resume } else { AccountsCapability.Browser } }
         },
         .Session => {
             let denied = (req.status >= 300 && req.status < 400) || req.status == 401 ||
                 (req.status == 403 && (req.get || !req.json))
-            return AccountPlan { effect: if denied { "expire" } else { "continue" } }
+            return AccountPlan { effect: if denied { AccountsCapability.Expire } else { AccountsCapability.Continue } }
         },
         .Workspace => {
             match req.action {
-                .Some(.Start) => { plan.effect = "browser" },
-                .Some(.Cancel) => { plan.effect = "idle" },
-                .Some(.Logout) => { plan.effect = "discard" },
-                .Some(.Expire) => { plan.effect = "idle"; plan.message = "Your session ended. Sign in again." },
+                .Some(.Start) => { plan.effect = AccountsCapability.Browser },
+                .Some(.Cancel) => { plan.effect = AccountsCapability.Idle },
+                .Some(.Logout) => { plan.effect = AccountsCapability.Discard },
+                .Some(.Expire) => { plan.effect = AccountsCapability.Idle; plan.message = "Your session ended. Sign in again." },
                 .Some(.Finish) => {
-                    plan.effect = if !req.active { "ignore" } else if req.present { "persist" } else { "idle" }
-                    if plan.effect == "idle" {
+                    plan.effect = if !req.active { AccountsCapability.Ignore } else if req.present { AccountsCapability.Persist } else { AccountsCapability.Idle }
+                    if plan.effect == AccountsCapability.Idle {
                         plan.message = if req.offline { "You’re offline. Check your connection and try again." }
                             else { "We couldn’t finish signing you in. Please try again." }
                     }
@@ -81,14 +109,14 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             return move plan
         },
         .Settings => {
-            if !ok { return AccountPlan { effect: "hide", outcome: if req.status == 404 { "skipped" } else { "failed" } } }
-            return AccountPlan { effect: "show", outcome: if req.connected || req.zen || req.anthropic { "ok" } else { "connect" },
+            if !ok { return AccountPlan { effect: AccountsCapability.Hide, outcome: if req.status == 404 { "skipped" } else { "failed" } } }
+            return AccountPlan { effect: AccountsCapability.Show, outcome: if req.connected || req.zen || req.anthropic { "ok" } else { "connect" },
                 retention: if req.local { "Your local host saves the sign-in on disk across restarts." }
                     else { "Session only. Sign in again after the workspace restarts." } }
         },
         .Account => {
             if !chatGPT && req.provider != "zen" && req.provider != "anthropic" { return move plan }
-            plan.effect = "render"
+            plan.effect = AccountsCapability.Render
             plan.message = if req.connected { if chatGPT { "Connected" } else { "Key saved" } } else { "Not connected" }
             if !req.apple { plan.message = if req.connected { "Key saved." } else { "No key saved." } }
             if !chatGPT { plan.label = if req.connected { "Replace key" } else { "Add key" } }
@@ -100,7 +128,7 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             return move plan
         },
         .Credential => {
-            plan.effect = "request"
+            plan.effect = AccountsCapability.Request
             plan.path = "/api/credential"
             plan.method = "POST"
             match req.action {
@@ -108,64 +136,64 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
                 .Some(.Login) => { plan.path = "/api/credential/login"; plan.delay = 600000 },
                 .Some(.Callback) => {
                     // Web pastes the callback directly to the validating server.
-                    if !req.active || (req.apple && !req.matches) { return AccountPlan { effect: "ignore" } }
+                    if !req.active || (req.apple && !req.matches) { return AccountPlan { effect: AccountsCapability.Ignore } }
                     plan.path = "/api/credential/callback"
                 },
                 .Some(.Save) | .Some(.Remove) => {
                     if req.provider == "zen" { plan.path = "/api/credential/zen" }
                     else if req.provider == "anthropic" { plan.path = "/api/credential/anthropic" }
-                    else if !chatGPT || req.action == .Some(.Save) { return AccountPlan { effect: "reject" } }
+                    else if !chatGPT || req.action == .Some(.Save) { return AccountPlan { effect: AccountsCapability.Reject } }
                     if req.action == .Some(.Remove) { plan.method = "DELETE" }
-                    else if !req.present { return AccountPlan { effect: "reject" } }
+                    else if !req.present { return AccountPlan { effect: AccountsCapability.Reject } }
                 },
-                _ => { plan.effect = "reject" },
+                _ => { plan.effect = AccountsCapability.Reject },
             }
             return move plan
         },
         .Changed => {
-            if !ok { return AccountPlan { effect: "failed", message: "Couldn’t confirm the change. Reload to check and try again." } }
-            if chatGPT && req.action == .Some(.Remove) && !(req.revoked ?? false) { return AccountPlan { effect: "warn" } }
-            return AccountPlan { effect: "refresh", connected: req.action == .Some(.Save) }
+            if !ok { return AccountPlan { effect: AccountsCapability.Failed, message: "Couldn’t confirm the change. Reload to check and try again." } }
+            if chatGPT && req.action == .Some(.Remove) && !(req.revoked ?? false) { return AccountPlan { effect: AccountsCapability.Warn } }
+            return AccountPlan { effect: AccountsCapability.Refresh, connected: req.action == .Some(.Save) }
         },
         .Wait => {
-            if req.connected { return AccountPlan { effect: "reload" } }
+            if req.connected { return AccountPlan { effect: AccountsCapability.Reload } }
             if req.expires is .Some(end) {
-                if req.now >= end { return AccountPlan { effect: "reload" } }
-                return AccountPlan { effect: "poll", delay: 3000 }
+                if req.now >= end { return AccountPlan { effect: AccountsCapability.Reload } }
+                return AccountPlan { effect: AccountsCapability.Poll, delay: 3000 }
             }
-            return AccountPlan { effect: "wait", delay: 600000, showCancel: true,
+            return AccountPlan { effect: AccountsCapability.Wait, delay: 600000, showCancel: true,
                 message: "Waiting for Relay… Open Settings → Workspace accounts on your iPhone or Mac and connect ChatGPT. This page will update automatically." }
         },
         .Login => {
             if req.apple && req.action == .Some(.Callback) {
-                if req.status == 200 { return AccountPlan { effect: "complete", message: "ChatGPT connected. You can close this tab." } }
-                return AccountPlan { effect: "failed", message: "Sign-in failed. Return to Relay to try again." }
+                if req.status == 200 { return AccountPlan { effect: AccountsCapability.Complete, message: "ChatGPT connected. You can close this tab." } }
+                return AccountPlan { effect: AccountsCapability.Failed, message: "Sign-in failed. Return to Relay to try again." }
             }
             if req.action == .Some(.Cancel) {
-                return AccountPlan { effect: if req.finishing { "ignore" } else if req.apple { "dismiss" } else { "reload" } }
+                return AccountPlan { effect: if req.finishing { AccountsCapability.Ignore } else if req.apple { AccountsCapability.Dismiss } else { AccountsCapability.Reload } }
             }
-            if req.apple && req.status != 200 { return AccountPlan { effect: "failed" } }
+            if req.apple && req.status != 200 { return AccountPlan { effect: AccountsCapability.Failed } }
             if req.status == 0 || (ok && req.present && (!req.secure || !req.trusted)) {
-                return AccountPlan { effect: "failed", message: "Can’t reach Relay. Reload to try again.", showCancel: true }
+                return AccountPlan { effect: AccountsCapability.Failed, message: "Can’t reach Relay. Reload to try again.", showCancel: true }
             }
             if !ok {
                 let retry = req.action == .Some(.Login) || req.action == .Some(.Callback)
-                return AccountPlan { effect: "failed", showLogin: retry, message: if retry {
+                return AccountPlan { effect: AccountsCapability.Failed, showLogin: retry, message: if retry {
                     "Sign-in failed. Start again to get a fresh link." } else { "Sign-in is unavailable in this workspace." } }
             }
             if req.present {
-                return AccountPlan { effect: "authorize", showCancel: true,
+                return AccountPlan { effect: AccountsCapability.Authorize, showCancel: true,
                     message: if req.popup { "Finish signing in with OpenAI." } else { "Open the sign-in link below." } }
             }
-            return AccountPlan { effect: "render", showLogin: !req.connected, showDisconnect: req.connected,
+            return AccountPlan { effect: AccountsCapability.Render, showLogin: !req.connected, showDisconnect: req.connected,
                 message: if !(req.revoked ?? true) { "Disconnected from Relay. Revocation was not confirmed. Disconnect Relay in ChatGPT Settings." }
                     else if req.connected { "Connected to ChatGPT." } else { "ChatGPT is not connected." } }
         },
         .Setup => {
-            if req.transport == "stdio" { return AccountPlan { effect: "connect", target: "stdio", local: true } }
+            if req.transport == "stdio" { return AccountPlan { effect: AccountsCapability.Connect, target: "stdio", local: true } }
             if req.transport != "http" { return move plan }
             plan.target = "http"
-            plan.effect = "connect"
+            plan.effect = AccountsCapability.Connect
             match req.auth {
                 "none" => {},
                 "oauth" => { plan.label = "OAuth client ID (optional)"; if req.present { plan.field = "clientId" } },
@@ -174,11 +202,11 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
                     plan.label = "Headers as a JSON object"
                     plan.required = true
                     plan.field = "headers"
-                    if !req.object || !req.textValues { plan.effect = "reject"; plan.message = "Use a JSON object with text header values." }
+                    if !req.object || !req.textValues { plan.effect = AccountsCapability.Reject; plan.message = "Use a JSON object with text header values." }
                 },
-                _ => { plan.effect = "reject" },
+                _ => { plan.effect = AccountsCapability.Reject },
             }
-            if plan.required && !req.present { plan.effect = "reject" }
+            if plan.required && !req.present { plan.effect = AccountsCapability.Reject }
             return move plan
         },
     }

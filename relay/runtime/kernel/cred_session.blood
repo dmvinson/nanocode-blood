@@ -4,20 +4,20 @@ priv enum CredExchange { Retry, Denied, Tokens(i32) }
 priv enum CredIdentity { Unavailable, Invalid, Verified(i32) }
 
 priv fn cred_nonblank(value: i32) -> bool needs { Host } {
-    text(sync("typeof", value)) == "string" && yes(sync("trim", value))
+    text(Host.sync_typeof(value)) == "string" && yes(Host.sync_trim(value))
 }
 
 priv fn cred_post(endpoint: str, form: i32, timeout: i32) -> i32 needs { Host } {
     let init = obj()
     setstr(init, "method", "POST")
     setstr(init, "redirect", "manual")
-    put(init, "signal", sync("timeout", int(timeout)))
+    put(init, "signal", Host.sync_timeout(int(timeout)))
     let headers = obj()
     setstr(headers, "content-type", "application/x-www-form-urlencoded;charset=UTF-8")
     if endpoint == "token" { setstr(headers, "accept", "application/json") }
     put(init, "headers", headers)
-    put(init, "body", sync("encodeForm", form))
-    wait("fetch", js("https://auth.openai.com/api/accounts/oauth/${endpoint}"), init)
+    put(init, "body", Host.sync_encodeForm(form))
+    Host.wait_fetch(js("https://auth.openai.com/api/accounts/oauth/${endpoint}"), init)
 }
 
 priv fn cred_revoke(grant: i32) -> bool needs { Host } {
@@ -26,10 +26,10 @@ priv fn cred_revoke(grant: i32) -> bool needs { Host } {
     put(form, "token", get(grant, "refresh"))
     setstr(form, "token_type_hint", "refresh_token")
     for attempt in 0..2 {
-        if attempt > 0 { let _ = wait("sleep", int(300)) }
+        if attempt > 0 { let _ = Host.wait_sleep(int(300)) }
         let res = cred_post("revoke", form, 4000)
         if res > 1 {
-            let status = num(sync("prop", res, js("status")))
+            let status = num(Host.sync_prop(res, js("status")))
             if status < 500 { return status == 200 }
         }
     }
@@ -41,14 +41,14 @@ priv fn cred_exchange(client: i32, form: i32) -> CredExchange needs { Host } {
     setstr(form, "resource", "https://api.openai.com/v1")
     let res = cred_post("token", form, 15000)
     if res <= 1 { return .Retry }
-    let tokens = wait("json", res)
+    let tokens = Host.wait_json(res)
     if tokens < 0 { return .Retry }
-    let status = num(sync("prop", res, js("status")))
+    let status = num(Host.sync_prop(res, js("status")))
     if status == 200 { return .Tokens(tokens) }
     if status == 400 || status == 401 {
         let error = get(tokens, "error")
         let nested = get(error, "code")
-        let code = if text(sync("typeof", error)) == "string" { text(error) }
+        let code = if text(Host.sync_typeof(error)) == "string" { text(error) }
             else if nested > 1 { text(nested) } else { field(tokens, "code") }
         if code == "invalid_grant" || code == "invalid_refresh_token" || code == "token_expired" ||
             code == "refresh_token_expired" || code == "refresh_token_invalidated" || code == "refresh_token_reused" {
@@ -59,8 +59,8 @@ priv fn cred_exchange(client: i32, form: i32) -> CredExchange needs { Host } {
 }
 
 priv fn cred_identity(token: i32, client: i32, nonce: i32, expected: i32, received: i32 = 0) -> CredIdentity needs { Host } {
-    if text(sync("typeof", token)) != "string" { return .Invalid }
-    let header = sync("jose.header", token)
+    if text(Host.sync_typeof(token)) != "string" { return .Invalid }
+    let header = Host.sync_jose_header(token)
     if header <= 1 || !cred_nonblank(get(header, "kid")) { return .Invalid }
     let options = obj()
     let algorithms = arr()
@@ -75,16 +75,16 @@ priv fn cred_identity(token: i32, client: i32, nonce: i32, expected: i32, receiv
     put(options, "requiredClaims", claims)
     put(options, "clockTolerance", int(5))
     if received != 0 { put(options, "currentDate", received) }
-    let payload = wait("jose.verify", token, js("https://auth.openai.com/.well-known/jwks.json"), options)
+    let payload = Host.wait_jose_verify(token, js("https://auth.openai.com/.well-known/jwks.json"), options)
     if payload == 0 { return .Unavailable }
     if payload <= 1 { return .Invalid }
     let subject = get(payload, "sub")
     let aud = get(payload, "aud")
     let azp = get(payload, "azp")
     let actual = get(payload, "nonce")
-    if !cred_nonblank(subject) || (expected != 0 && !yes(sync("same", subject, expected))) ||
-        ((received == 0 || actual != 0) && !yes(sync("same", actual, nonce))) ||
-        ((azp != 0 || (yes(sync("isArray", aud)) && Host.length(aud) > 1)) && !yes(sync("same", azp, client))) {
+    if !cred_nonblank(subject) || (expected != 0 && !yes(Host.sync_same(subject, expected))) ||
+        ((received == 0 || actual != 0) && !yes(Host.sync_same(actual, nonce))) ||
+        ((azp != 0 || (yes(Host.sync_isArray(aud)) && Host.length(aud) > 1)) && !yes(Host.sync_same(azp, client))) {
         return .Invalid
     }
     .Verified(subject)
@@ -93,8 +93,8 @@ priv fn cred_identity(token: i32, client: i32, nonce: i32, expected: i32, receiv
 priv fn cred_subscription(tokens: i32, registration: i32, nonce: i32) -> i32 needs { Host } {
     let scope = get(tokens, "scope")
     let scopes = if scope == 0 { get(registration, "scopes") } else {
-        if text(sync("typeof", scope)) != "string" { return 0 }
-        sync("words", scope)
+        if text(Host.sync_typeof(scope)) != "string" { return 0 }
+        Host.sync_words(scope)
     }
     if scopes <= 1 { return 0 }
     for required in ["openid", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"] {
@@ -106,9 +106,9 @@ priv fn cred_subscription(tokens: i32, registration: i32, nonce: i32) -> i32 nee
     }
     let kind = get(tokens, "token_type")
     let expiry = get(tokens, "expires_in")
-    if text(sync("typeof", kind)) != "string" || text(sync("lower", kind)) != "bearer" ||
+    if text(Host.sync_typeof(kind)) != "string" || text(Host.sync_lower(kind)) != "bearer" ||
         !cred_nonblank(get(tokens, "access_token")) || !cred_nonblank(get(tokens, "refresh_token")) ||
-        text(sync("typeof", expiry)) != "number" { return 0 }
+        text(Host.sync_typeof(expiry)) != "number" { return 0 }
     let seconds = Host.numeric(expiry)
     if seconds <= 0.0 || seconds > 9007199254740991.0 || seconds.to_i64().to_f64() != seconds { return 0 }
     let grant = obj()
@@ -124,7 +124,7 @@ priv fn cred_subscription(tokens: i32, registration: i32, nonce: i32) -> i32 nee
 
 priv fn cred_save(session: i32) needs { Host } {
     // The standalone entry point alone persists tokens. Never serialize a pending promise.
-    if yes(sync("isLocal")) {
+    if yes(Host.sync_isLocal()) {
         if session == 0 { drop_key("local-session") } else {
             let stored = obj()
             put(stored, "grant", get(session, "grant"))
@@ -132,18 +132,18 @@ priv fn cred_save(session: i32) needs { Host } {
             save("local-session", stored)
         }
     }
-    put(sync("local"), "session", session)
+    put(Host.sync_local(), "session", session)
 }
 
 priv fn cred_refresh(session: i32) -> i32 needs { Host } {
-    let local = sync("local")
+    let local = Host.sync_local()
     if !yes(get(session, "verification")) {
         let prior = get(session, "grant")
         let form = obj()
         setstr(form, "grant_type", "refresh_token")
         put(form, "refresh_token", get(prior, "refresh"))
         let exchange = cred_exchange(get(prior, "clientId"), form)
-        if !yes(sync("same", get(local, "session"), session)) { return 1 }
+        if !yes(Host.sync_same(get(local, "session"), session)) { return 1 }
         let tokens = match exchange {
             .Retry => { return 1 }
             .Denied => { cred_save(0); return 1 }
@@ -156,7 +156,7 @@ priv fn cred_refresh(session: i32) -> i32 needs { Host } {
         if get(tokens, "id_token") != 0 {
             let pending = obj()
             put(pending, "token", get(tokens, "id_token"))
-            put(pending, "received", sync("date", sync("now")))
+            put(pending, "received", Host.sync_date(Host.sync_now()))
             put(session, "verification", pending)
         }
         cred_save(session)
@@ -166,7 +166,7 @@ priv fn cred_refresh(session: i32) -> i32 needs { Host } {
     if yes(verification) {
         let identity = cred_identity(get(verification, "token"), get(grant, "clientId"), get(grant, "nonce"),
             get(grant, "subject"), get(verification, "received"))
-        if !yes(sync("same", get(local, "session"), session)) { return 1 }
+        if !yes(Host.sync_same(get(local, "session"), session)) { return 1 }
         match identity {
             .Unavailable => { return 1 }
             .Invalid => { cred_save(0); return 1 }
@@ -177,18 +177,18 @@ priv fn cred_refresh(session: i32) -> i32 needs { Host } {
 }
 
 priv fn credentials_access() -> i32 needs { Host } {
-    let session = get(sync("local"), "session")
+    let session = get(Host.sync_local(), "session")
     if !yes(session) { return 1 }
     let grant = get(session, "grant")
     if !yes(get(session, "verification")) && Host.numeric(get(grant, "expires")) > now() + 180000.0 {
         return get(grant, "access")
     }
     let active = get(session, "refreshing")
-    if yes(active) { return wait("settle", get(active, "promise")) }
-    let deferred = sync("deferred")
+    if yes(active) { return Host.wait_settle(get(active, "promise")) }
+    let deferred = Host.sync_deferred()
     put(session, "refreshing", deferred)
     let result = cred_refresh(session)
     put(session, "refreshing", 0)
-    let _ = sync("resolve", deferred, result)
+    let _ = Host.sync_resolve(deferred, result)
     result
 }

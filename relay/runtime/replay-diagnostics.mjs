@@ -1,12 +1,12 @@
-// Run in a fresh Bun process after bun run build. No network or wall clock.
+// Run after bun run build. No network or wall clock.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { load } from '../client/web/view.mjs'
-import { worker, Workspace, Run, context } from './simulation.mjs'
+import { context, simulation } from './simulation.mjs'
+import { clock } from './clock.mjs'
 
 const { default: kernel } = await import('./dist/kernel.wasm')
 const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
-globalThis.fetch = () => assert.fail('unexpected external I/O')
 
 // Exhaust the reachable summary domain of the compiled Blood policy. The
 // oldest ambient index ranges from count-1 (packed front) to size-1.
@@ -27,10 +27,12 @@ for (let n = 0; n <= 128; n++) for (let count = 0; count <= Math.min(8, n); coun
 console.log(`Blood retention: ${checked} input tuples verified`)
 
 async function replay(seed) {
-  let rng = seed, now = 1_800_000_000_000, serial = 0, writes = 0, maxBytes = 0
+  let rng = seed, serial = 0, writes = 0, maxBytes = 0
   const pick = n => ((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0) >>> 8) % n
-  Date.now = () => now
-  crypto.randomUUID = () => `00000000-0000-4000-8000-${(++serial).toString(16).padStart(12, '0')}`
+  const { now, advance, timeout } = clock(1_800_000_000_000)
+  const { worker, Workspace, Run } = simulation({
+    fetch, now, timeout, uuid: () => `00000000-0000-4000-8000-${(++serial).toString(16).padStart(12, '0')}`,
+  })
   const pending = []
   function host() {
     const ctx = context()
@@ -59,11 +61,11 @@ async function replay(seed) {
   }
   // Keep the account adapter and Run timing real. Advance the clock only as
   // the consumer pulls each SSE frame, including the final completion.
-  globalThis.fetch = async (url, init) => {
+  async function fetch(url, init) {
     assert.equal(url, 'https://api.openai.com/v1/responses')
     const body = JSON.parse(init.body)
     calls++
-    now += delay
+    advance(delay)
     if (calls === 1) throw Error(pick(2) ? secret : 'Connect ChatGPT to continue')
     const output = []
     if (calls === 2) {
@@ -76,7 +78,7 @@ async function replay(seed) {
     let sent = 0
     return new Response(new ReadableStream({
       pull(controller) {
-        if (sent) now += 211
+        if (sent) advance(211)
         const done = output.length || sent === chunks
         const frame = done ? { type: 'response.completed', response: { output } }
           : { type: 'response.output_text.delta', delta: 'X' }
@@ -108,12 +110,12 @@ async function replay(seed) {
   const runId = (await read('command', send)).runs.at(-1).id
   await read('command', send)
   const deliver = async () => {
-    now += 1 + pick(25)
+    advance(1 + pick(25))
     await workspace.alarm()
     await [...runs.values()].at(-1).alarm()
   }
   await workspace.alarm() // failed dispatch
-  now += 5000
+  advance(5000)
   await deliver()
   await read('command', { type: 'run.retry', runId, clientId: 'retry-' + secret })
   await read('command', send) // late duplicate must not be assigned to the retry
@@ -127,7 +129,7 @@ async function replay(seed) {
   workspace.finish = async () => { throw Error('offline') }
   await assert.rejects(deliver(), /offline/)
   workspace.finish = finish
-  now += 15000
+  advance(15000)
   await [...runs.values()].at(-1).alarm()
   await Promise.all(pending)
   assert.equal(calls, 3)
@@ -153,7 +155,7 @@ async function replay(seed) {
   workspace = new Workspace(ctx, env)
   assert.ok((await read('diagnostics')).events.some(e => e.stage === 'publish' && e.outcome === 'completed'))
   for (let i = 0; i < 36; i++) {
-    now++
+    advance(1)
     const id = (await read('command', { ...send, clientId: `more-${i}` })).runs.at(-1).id
     await read('command', { type: 'run.cancel', runId: id })
   }
@@ -163,12 +165,13 @@ async function replay(seed) {
   assert.ok(!full.some(e => e.run === runId))
   for (let i = 0; i < 12; i++) await read('state')
   assert.deepEqual((await read('diagnostics')).events, full)
-  now += 86_400_000
+  advance(86_400_000)
   assert.deepEqual((await read('diagnostics')).events, [])
   return { events, full, state: await read('state') }
 }
 
 const seed = Number(process.argv[2] ?? 42)
 assert.ok(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff)
-assert.deepEqual(await replay(seed), await replay(seed))
+const [first, second] = await Promise.all([replay(seed), replay(seed)])
+assert.deepEqual(first, second)
 console.log(`Diagnostics seed ${seed}: identical traces on replay`)

@@ -64,12 +64,14 @@ From `relay/` with Bun 1.4.4 and Blood 0.0.26, run `bun install --frozen-lockfil
 
 ```sh
 bun run campaign --start 0 --seeds 1000
-bun run campaign --replay '{"seed":5,"faults":[105]}'
+bun run campaign --replay '{"seed":5,"faults":[{"site":"permission","variant":6}]}'
 ```
 
-The second command revokes and restores a tool grant during the MCP handshake. The approval must remain invalidated and no write may leave Relay. Each campaign runs every input twice, comparing client revisions, alarms, model and tool calls, diagnostics, messages and rendered rows. On failure it prints a seed and fault bytes, never the trace. Keep the code revision with that input. The reducer deletes groups and then individual faults while preserving the failure signature. A stable result is minimal under single deletions, not necessarily the shortest possible input. An explicit replay uses the supplied bytes unchanged.
+The second command revokes and restores a tool grant during the MCP handshake. The approval must remain invalidated and no write may leave Relay. Two Bun processes compare client revisions, alarms, model and tool calls, diagnostics, messages and rendered rows. They reuse the process pair across seeds, then start a fresh pair to confirm a minimized failure. The reducer drops groups and then individual actions only when the prerequisites and failure fingerprint still match. A local revision identifies the base commit, so keep any uncommitted edits too.
 
-`runtime/schedules/transcript.blood` draws up to 16 bytes from `std.Tape`. The low four bits identify the site, the high four select a variant where applicable. The seed modulo three selects ChatGPT, Zen or Claude respectively. A separate tape per phase schedules reads, delayed deliveries, client restarts, resends, actor evictions and alarms. Removing fault bytes preserves those choices, even when a retry phase disappears. An empty array still runs the seeded interleaving.
+Run `bun runtime/replay.mjs --replay campaign-5.json` with the file named on failure. Files contain a schema version, revision, lane, seed, synthetic actions and a property fingerprint, never the full trace. `bun runtime/replay.mjs --corpus` runs each saved regression in a new pair. CI retains failing inputs and rotates the nightly seed ranges across histories, concurrency, storage, scripted chat, network and the main campaign.
+
+`runtime/schedules/world.blood` provides `FaultSource` with either `Sample` (`std.Tape`) or `ReplayFaults` (explicit inputs). Blood chooses the phases and client actions. The seed modulo three selects ChatGPT, Zen or Claude respectively. A separate tape per phase schedules reads, delayed deliveries, client restarts, resends, actor evictions and alarms. An empty array still runs the seeded interleaving. Build 8 byte arrays still work: the low four bits identify the site and the high four select a variant. For example, `[105]` selects the handshake race above.
 
 | Sites | Faults in order |
 | --- | --- |
@@ -78,7 +80,28 @@ The second command revokes and restores a tool grant during the MCP handshake. T
 | 8–11 | Failed approval wake, reject or revoke before/during dispatch, lost write response, replay decision after restart |
 | 12–15 | Stale snapshots, provider deadline, socket reconnect, expired push token |
 
-`check:core` first requires [client action coverage](client/README.md#client-coverage-gate). It rejects missing event exports, unexercised declared actions and differences between native Blood and Wasm traces.
+`bun run check:simulation` runs inside `check:core`. The [client coverage gate](client/README.md#client-coverage-gate) compares native Blood with Wasm and requires explicit predictions for device capabilities. The fault gate reads the compiler's declarations and checks each site in isolation against a no-fault run, excluding coverage metadata. Blood tracks requested, eligible, delivered and observed faults. A blocked write cannot witness a lost response. Zero jitter is a control. Disabling either clock delay or queue reordering must fail independently.
+
+The Worker build checks compiled imports against `runtime/effects.mjs` and the binding policies in `runtime/bindings.mjs`. Classify each operation as pure, a port on a supplied object, or a provider supplied by the world. External operations require a failure policy and a result check. A missing provider stops simulation instead of calling a live service. These checks enforce the boundary, not the semantics of every implementation.
+
+### Script a model and reproduce a failure
+
+Following [OpenCode's TestLLM](https://github.com/anomalyco/opencode/blob/7c9f125711a2dc8b62564c0833b64287ffad9b30/packages/ai/test/lib/testing.ts), `syntheticUpstream` consumes one reply per matching request. Blood checks prompt, call ID and result expectations before advancing. The adapter encodes provider-specific SSE so the real parsers and tool loop run. Use synthetic data only.
+
+```js
+const upstream = syntheticUpstream('anthropic', [
+  { prompt: 'Route?', status: 429 },
+  { prompt: 'Route?', chunks: ['partial'], truncate: true },
+  { prompt: 'Route?', chunks: ['North ', '🌲'] },
+])
+```
+
+See `provider/fake-sim.mjs` for the complete restart and retry journey. `upstream.assertDone()` rejects unused replies; `upstream.replay()` creates a fresh peer. For a tool turn, supply `{ tool, id, args }` with JSON argument text, then `{ callId, result, chunks }` to check the continuation. The default Notes script echoes the actual tool result.
+
+- `bun provider/network.sim.mjs 42` exercises stream damage, deadlines, cancellation, backpressure and token refresh boundaries. Append a case index to isolate a failure.
+- `bun runtime/replay.mjs --lane concurrent --seeds 75` orders a second send, cancellation or permission change against a paused stream, saved generation or MCP handshake. The corpus also crashes after generation, releases the stale publication and checks that recovery reuses the saved reply.
+- `bun runtime/storage.sim.mjs 42` interrupts submit, generation, publication and cleanup. Abrupt loss reopens committed snapshots without draining pending work. Corruption cases use manual restoration. The generated bindings abort the actor on a synchronous KV write or delete error to roll back the current batch. `node runtime/storage.workerd.mjs` forces oversized SQLite writes at three points, verifies rollback and retries the same receipt. It also checks actor loss before commit and after sync. These checks do not simulate physical disk exhaustion. See [device outbox recovery](client/README.md#replay-abrupt-outbox-loss) for browser and simulator boundaries.
+- `bun runtime/histories.mjs --start 42 --steps 2048` interleaves three clients editing a fixture note, changing approval state, disconnecting and signing back in. Blood rejects shrink candidates that lose a prerequisite. Replay the resulting action list with `bun runtime/histories.mjs --replay history-42.json`.
 
 The campaign drives the Worker router, Workspace, Run, shared Blood forms, drafts, transport, sync and view, provider adapters, HTTP MCP and notification code. Three simulated clients keep independent snapshots and outboxes. The host controls clocks, IDs, alarms, copying storage, sockets, deadlines and outbound responses. It drains background work at checkpoints. External HTTP peers are synthetic. ChatGPT token acquisition and Cloudflare Access use substitutes here; `bun run simulate:providers` exercises signed sessions separately in local workerd. Production ChatGPT credentials still disappear on eviction. Signature bytes are outside replay equality.
 

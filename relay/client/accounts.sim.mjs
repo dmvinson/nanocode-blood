@@ -1,7 +1,7 @@
 // Simulate only observations at the secure input boundary, never credential data.
 export function journey(step, view) {
-  function expect(input, expected) {
-    const plan = step(input)
+  function expect(input, { effect, ...expected }) {
+    const plan = step(input, effect)
     for (const [key, value] of Object.entries(expected)) {
       if (plan[key] !== value) throw Error(`accounts ${input.event}.${key}: expected ${value}, got ${plan[key]}`)
     }
@@ -30,7 +30,7 @@ export function journey(step, view) {
   expect({ event: 'settings', status: 200 }, { effect: 'show', outcome: 'connect' })
   for (const provider of ['zen', 'anthropic']) {
     const account = { event: 'account', provider, apple: true, editing: true }
-    expect(account, { save: false, showDisconnect: false })
+    expect(account, { effect: 'render', save: false, showDisconnect: false })
     const edit = expect({ ...account, present: true }, { save: true })
     const save = { event: 'credential', action: 'save', provider, present: edit.save }
     expect(save, { effect: 'request', method: 'POST', path: `/api/credential/${provider}` })

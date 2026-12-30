@@ -9,10 +9,10 @@ priv fn mcp_oauth_request(body: i32 = 0, form: bool = false) -> i32 needs { Host
         setstr(init, "method", "POST")
         if form {
             setstr(headers, "content-type", "application/x-www-form-urlencoded;charset=UTF-8")
-            put(init, "body", sync("encodeForm", body))
+            put(init, "body", Host.sync_encodeForm(body))
         } else {
             setstr(headers, "content-type", "application/json")
-            put(init, "body", sync("stringify", body))
+            put(init, "body", Host.sync_stringify(body))
         }
     }
     init
@@ -24,10 +24,10 @@ priv fn mcp_oauth_discover(urls: i32) -> i32 needs { Host } {
         if url < 0 { return url }
         let res = mcp_send(url, mcp_oauth_request())
         if res < 0 { return res }
-        if yes(sync("prop", res, js("ok"))) { return mcp_read(res, 0) }
-        let canceled = wait("body.cancel", res)
+        if yes(Host.sync_prop(res, js("ok"))) { return mcp_read(res, 0) }
+        let canceled = Host.wait_body_cancel(res)
         if canceled < 0 { return canceled }
-        let status = num(sync("prop", res, js("status")))
+        let status = num(Host.sync_prop(res, js("status")))
         if status != 404 && status != 405 { break }
     }
     mcp_error("OAuth discovery failed")
@@ -52,12 +52,12 @@ priv fn mcp_oauth_client(endpoint: i32, redirect: str) -> i32 needs { Host } {
     put(body, "response_types", responses)
     let res = mcp_send(url, mcp_oauth_request(body))
     if res < 0 { return res }
-    if yes(sync("prop", res, js("ok"))) {
+    if yes(Host.sync_prop(res, js("ok"))) {
         let registration = mcp_read(res, 0)
         if registration < 0 { return registration }
         let id = get(registration, "client_id")
         let method = get(registration, "token_endpoint_auth_method")
-        if !text(id).is_empty() && yes(sync("trim", id)) && (!yes(method) || text(method) == "none") { return id }
+        if !text(id).is_empty() && yes(Host.sync_trim(id)) && (!yes(method) || text(method) == "none") { return id }
     }
     mcp_error("OAuth public client registration failed")
 }
@@ -67,7 +67,7 @@ priv fn mcp_begin(target: i32, redirectUri: str) -> i32 needs { Host } {
     if field(target, "type") != "http" || field(auth, "type") != "oauth" { return mcp_error("Expected OAuth connection") }
     let server = mcp_endpoint(get(target, "url"))
     if server < 0 { return server }
-    let redirect = sync("url", js(redirectUri))
+    let redirect = Host.sync_url(js(redirectUri))
     if redirect <= 1 { return mcp_error("Invalid OAuth redirect URI") }
     let host = field(redirect, "hostname")
     let scheme = field(redirect, "protocol")
@@ -81,12 +81,12 @@ priv fn mcp_begin(target: i32, redirectUri: str) -> i32 needs { Host } {
     let probe = mcp_send(server, init)
     if probe < 0 { return probe }
     let challenge = js("")
-    if num(sync("prop", probe, js("status"))) == 401 {
-        challenge = js(text(sync("header", probe, js("www-authenticate"))))
+    if num(Host.sync_prop(probe, js("status"))) == 401 {
+        challenge = js(text(Host.sync_header(probe, js("www-authenticate"))))
     }
-    let canceled = wait("body.cancel", probe)
+    let canceled = Host.wait_body_cancel(probe)
     if canceled < 0 { return canceled }
-    let hint = sync("match", challenge, js("\\bresource_metadata\\s*=\\s*\"([^\"]+)\""), js("i"))
+    let hint = Host.sync_match(challenge, js("\\bresource_metadata\\s*=\\s*\"([^\"]+)\""), js("i"))
     let urls = arr()
     let serverOrigin = field(server, "origin")
     let serverPath = field(server, "pathname")
@@ -114,7 +114,7 @@ priv fn mcp_begin(target: i32, redirectUri: str) -> i32 needs { Host } {
     if yes(get(authority, "search")) { return mcp_error("Invalid OAuth issuer") }
     let base = field(authority, "origin")
     let tenant = field(authority, "pathname")
-    if tenant.ends_with("/") { tenant = text(sync("slice", get(authority, "pathname"), int(0), int(-1))) }
+    if tenant.ends_with("/") { tenant = text(Host.sync_slice(get(authority, "pathname"), int(0), int(-1))) }
     let candidates = arr()
     Host.push(candidates, js("${base}/.well-known/oauth-authorization-server${tenant}"))
     Host.push(candidates, js("${base}/.well-known/openid-configuration${tenant}"))
@@ -130,25 +130,25 @@ priv fn mcp_begin(target: i32, redirectUri: str) -> i32 needs { Host } {
     let token = mcp_endpoint(get(config, "token_endpoint"))
     if token < 0 { return token }
     let supplied = get(auth, "clientId")
-    let client = if supplied > 1 { sync("trim", supplied) } else { 0 }
+    let client = if supplied > 1 { Host.sync_trim(supplied) } else { 0 }
     if client < 0 { return mcp_error("Invalid OAuth client ID") }
     if !yes(client) {
         client = mcp_oauth_client(get(config, "registration_endpoint"), redirectUri)
         if client < 0 { return client }
     }
-    let verifier = sync("randomUrl", int(32))
+    let verifier = Host.sync_randomUrl(int(32))
     if verifier < 0 { return verifier }
-    let hash = wait("sha256Url", verifier)
+    let hash = Host.wait_sha256Url(verifier)
     if hash < 0 { return hash }
     let pending = obj()
     put(pending, "clientId", client)
     put(pending, "resource", get(server, "href"))
     put(pending, "tokenUrl", get(token, "href"))
     put(pending, "issuer", issuer)
-    put(pending, "requireIssuer", sync("equal", get(config, "authorization_response_iss_parameter_supported"), flag(true)))
+    put(pending, "requireIssuer", Host.sync_equal(get(config, "authorization_response_iss_parameter_supported"), flag(true)))
     setstr(pending, "redirectUri", redirectUri)
     put(pending, "verifier", verifier)
-    put(pending, "state", sync("uuid"))
+    put(pending, "state", Host.sync_uuid())
     put(pending, "expires", Host.number(now() + 600000.0))
     let params = obj()
     setstr(params, "response_type", "code")
@@ -158,15 +158,15 @@ priv fn mcp_begin(target: i32, redirectUri: str) -> i32 needs { Host } {
     put(params, "code_challenge", hash)
     setstr(params, "code_challenge_method", "S256")
     put(params, "resource", get(server, "href"))
-    let scopeMatch = sync("match", challenge, js("\\bscope\\s*=\\s*\"([^\"]+)\""), js("i"))
+    let scopeMatch = Host.sync_match(challenge, js("\\bscope\\s*=\\s*\"([^\"]+)\""), js("i"))
     let scopes = get(metadata, "scopes_supported")
     if yes(scopeMatch) { put(params, "scope", Host.at(scopeMatch, 1)) }
     else if mcp_array(scopes) {
-        let scope = sync("join", scopes, js(" "))
+        let scope = Host.sync_join(scopes, js(" "))
         if scope < 0 { return scope }
         if yes(scope) { put(params, "scope", scope) }
     }
-    let href = sync("urlSet", get(authorize, "href"), params)
+    let href = Host.sync_urlSet(get(authorize, "href"), params)
     if href < 0 { return href }
     let result = obj()
     put(result, "authorizeUrl", href)

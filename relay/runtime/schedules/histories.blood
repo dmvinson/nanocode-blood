@@ -1,0 +1,145 @@
+namespace relay.schedules
+
+@derive(Copy, Eq, std.Json)
+priv enum Op { Edit, Commit, Partition, Rejoin, Read, Deliver, Poll, Expire, Login, Evict, Propose, Approve, Send }
+@derive(Copy, std.Json)
+priv struct Input { op: Op, peer: u64 }
+@derive(Copy, Eq)
+priv enum Link { Online, Offline, Expired }
+@derive(Copy)
+priv struct Device { link: Link = .Online, draft: u64 = 0, seen: u64 = 1, held: u64 = 0 }
+@derive(Copy, Eq, std.Json)
+priv enum Authority { None, Pending, Approved, Invalidated, Sent }
+@derive(std.Json)
+priv struct Oracle { version: u64 = 1, note: u64 = 0, proposals: u64 = 0, last: Authority = .None }
+@derive(std.Json)
+priv struct Observation { input: Input, owner: Oracle, seen: u64 }
+
+// Versions start at one for the fixture snapshot; zero means no session.
+// A draft names the Edit that produced it, independent of commit order.
+priv fn choices(d: Device, owner: Oracle) -> Vec<Op> {
+    if d.link == Link.Expired { return [Op.Login] }
+    let ops = Vec.new<Op>()
+    if d.draft == 0 { ops.push(.Edit) }
+    if d.link == Link.Offline {
+        ops.push(.Rejoin)
+        return move ops
+    }
+    if d.draft != 0 { ops.push(.Commit) }
+    ops.push(.Partition)
+    ops.push(if d.held == 0 { Op.Read } else { Op.Deliver })
+    ops.push(.Poll)
+    ops.push(.Expire)
+    ops.push(.Evict)
+    if d.seen == owner.version && owner.note != 0 {
+        match owner.last {
+            .Pending => ops.push(.Approve),
+            .Approved => ops.push(.Send),
+            .None | .Invalidated | .Sent => ops.push(.Propose),
+        }
+    }
+    move ops
+}
+
+priv fn advance_history(mut d: Device, mut owner: Oracle, op: Op, index: u64) {
+    match op {
+        .Edit => { d.draft = index },
+        .Commit => {
+            owner.note = d.draft
+            d.draft = 0
+            if owner.last == Authority.Pending || owner.last == Authority.Approved { owner.last = .Invalidated }
+        },
+        .Partition => { d.link = .Offline },
+        .Rejoin | .Login => { d.link = .Online; d.seen = owner.version },
+        .Read => { d.held = owner.version },
+        .Deliver => {
+            if d.held > d.seen { d.seen = d.held }
+            d.held = 0
+        },
+        .Poll => { d.seen = owner.version },
+        .Expire => { d.link = .Expired; d.seen = 0; d.draft = 0; d.held = 0 },
+        .Evict => {},
+        .Propose => { owner.proposals += 1; owner.last = .Pending },
+        .Approve => { owner.last = .Approved },
+        .Send => { owner.last = .Sent },
+    }
+    if op == Op.Commit || op == Op.Propose || op == Op.Approve || op == Op.Send {
+        owner.version += 1
+        d.seen = owner.version
+    }
+}
+
+@derive(std.Json)
+priv struct Generate { seed: u32, steps: u32 }
+@derive(std.Json)
+priv struct Replay { inputs: Vec<Input>, start: u32, count: u32 }
+
+@export("history")
+pub fn history(raw: [u8], mut out: [u8]) -> i32 {
+    let request = try { std.json.decode<Generate>(std.text.from_utf8_slice(raw) ?? "")? }
+        catch { std.json.Bad { .. } => { return -1 } }
+    let tape = std.tape.fresh(request.seed.to_u64())
+    let devices = [Device {}, Device {}, Device {}]
+    let owner = Oracle {}
+    let inputs = Vec.new<Input>()
+    for i in 0..request.steps.to_u64() {
+        let peer = tape.pick(3)
+        let ops = choices(devices[peer], owner)
+        let op = ops[tape.pick(ops.len())]
+        inputs.push(Input { op, peer })
+        advance_history(mut devices[peer], mut owner, op, i + 1)
+    }
+    let json = std.json.encode(inputs)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}
+
+// Follow dependencies in the original order. Otherwise deleting the middle
+// Commit/Edit in Edit Commit Edit Commit silently retargets the last write.
+priv struct Removed { edit: bool = false, read: bool = false, partition: bool = false, expiry: bool = false }
+
+// A zero deletion validates the unmodified replay. A cut also removes its
+// consumers; reject any remaining state mismatch instead of inventing inputs.
+@export("shrink_history")
+pub fn shrink_history(raw: [u8], mut out: [u8]) -> i32 {
+    let request = try { std.json.decode<Replay>(std.text.from_utf8_slice(raw) ?? "")? }
+        catch { std.json.Bad { .. } => { return -1 } }
+    let devices = [Device {}, Device {}, Device {}]
+    let owner = Oracle {}
+    let plan = Vec.new<Observation>()
+    let removed = [Removed {}, Removed {}, Removed {}]
+    let note = false
+    let proposal = false
+    let approval = false
+    let start = request.start.to_u64()
+    for i in 0..request.inputs.len() {
+        let input = request.inputs[i]
+        let peer = input.peer
+        if peer >= 3 { return -1 }
+        let cut = i >= start && i < start + request.count.to_u64()
+        match input.op {
+            .Edit => { removed[peer].edit = cut },
+            .Commit => { cut = cut || removed[peer].edit; note = cut },
+            .Propose => { cut = cut || note; proposal = cut },
+            .Approve => { cut = cut || proposal; approval = cut },
+            .Send => { cut = cut || approval },
+            .Read => { removed[peer].read = cut },
+            .Deliver => { cut = cut || removed[peer].read },
+            .Partition => { removed[peer].partition = cut },
+            .Rejoin => { cut = cut || removed[peer].partition },
+            .Expire => { removed[peer].expiry = cut },
+            .Login => { cut = cut || removed[peer].expiry },
+            .Evict | .Poll => {},
+        }
+        if cut { continue }
+        if !choices(devices[peer], owner).contains(input.op) {
+            if out.len() >= 4 { out.copy_from("null") }
+            return 4
+        }
+        advance_history(mut devices[peer], mut owner, input.op, plan.len() + 1)
+        plan.push(Observation { input, owner: owner.clone(), seen: devices[peer].seen })
+    }
+    let json = std.json.encode(plan)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

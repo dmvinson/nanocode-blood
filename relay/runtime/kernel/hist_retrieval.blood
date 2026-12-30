@@ -49,7 +49,7 @@ priv fn history_tools() -> i32 needs { Host } {
 }
 
 priv fn hist_high(value: i32, index: i32) -> bool needs { Host } {
-    let unit = num(sync("charCodeAt", value, int(index)))
+    let unit = num(Host.sync_charCodeAt(value, int(index)))
     unit >= 55296 && unit <= 56319
 }
 
@@ -73,11 +73,11 @@ priv fn hist_rows(messages: i32, zoom: bool, query: i32, cursor: i32) -> i32 nee
         let length = Host.length(value)
         let offset = position
         if query != 0 {
-            let hit = num(sync("literalIndex", value, query))
+            let hit = num(Host.sync_literalIndex(value, query))
             if hit > 120 { offset = hit - 120 }
         }
         if offset > 0 && hist_high(value, offset - 1) {
-            let unit = num(sync("charCodeAt", value, int(offset)))
+            let unit = num(Host.sync_charCodeAt(value, int(offset)))
             if unit >= 56320 && unit <= 57343 {
                 if zoom { return js(invalid) }
                 offset -= 1
@@ -91,7 +91,7 @@ priv fn hist_rows(messages: i32, zoom: bool, query: i32, cursor: i32) -> i32 nee
         setstr(row, "role", if field(m, "author") == "user" { "user" } else { "assistant" })
         put(row, "date", hist_stamp(m))
         put(row, "offset", int(offset))
-        put(row, "text", sync("slice", value, int(offset), int(end)))
+        put(row, "text", Host.sync_slice(value, int(offset), int(end)))
         used += hist_cost(row) + 1
         let next = page(used, if zoom { 1 } else { 0 }, end, length)
         if next < 0 { break }
@@ -102,7 +102,7 @@ priv fn hist_rows(messages: i32, zoom: bool, query: i32, cursor: i32) -> i32 nee
     let result = obj()
     put(result, "messages", rows)
     if i < Host.length(messages) { setstr(result, "cursor", "${i}:${position}") }
-    sync("stringify", result)
+    Host.sync_stringify(result)
 }
 
 priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
@@ -111,10 +111,10 @@ priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
     let zoom = name == "history_zoom"
     let date = name == "history_date"
     let search = name == "history_search"
-    if (!zoom && !date && !search) || args <= 1 || text(sync("typeof", args)) != "object" || yes(sync("isArray", args)) {
+    if (!zoom && !date && !search) || args <= 1 || text(Host.sync_typeof(args)) != "object" || yes(Host.sync_isArray(args)) {
         return js(invalid)
     }
-    let keys = sync("keys", args)
+    let keys = Host.sync_keys(args)
     let cursor: i32 = 0
     let byId = zoom
     for k in 0..Host.length(keys) {
@@ -122,7 +122,7 @@ priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
         if key == "cursor" {
             let raw = get(args, key)
             if !hist_string(raw) { return js(invalid) }
-            cursor = sync("match", raw, js(hist_cursor_pattern()))
+            cursor = Host.sync_match(raw, js(hist_cursor_pattern()), 0)
             if cursor <= 1 { return js(invalid) }
         } else if key == "id" && !search { byId = true }
         else if !(date && key == "date") && !(search && key == "query") { return js(invalid) }
@@ -134,7 +134,7 @@ priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
     let day = get(args, "date")
     if byId {
         let id = get(args, "id")
-        if !hist_string(id) || !yes(sync("match", id, js(hist_zoom_pattern()), js("u"))) { return js(invalid) }
+        if !hist_string(id) || !yes(Host.sync_match(id, js(hist_zoom_pattern()), js("u"))) { return js(invalid) }
         let ids = text(id).split(":")
         if date && (ids.len() > 1 || Host.length(keys) != 1) { return js(invalid) }
         if ids.len() == 1 {
@@ -173,20 +173,20 @@ priv fn hist_retrieve(turns: i32, name: str, args: i32) -> i32 needs { Host } {
                 Host.push(children, js(hist_summary(turns, begin, end)))
                 begin = end
             }
-            return sync("join", children, js("\n"))
+            return Host.sync_join(children, js("\n"))
         }
     } else if date {
-        if !hist_string(day) || !yes(sync("match", day, js(hist_date_pattern()))) || !text(sync("iso", day)).starts_with(text(day)) {
+        if !hist_string(day) || !yes(Host.sync_match(day, js(hist_date_pattern()), 0)) || !text(Host.sync_iso(day)).starts_with(text(day)) {
             return js(invalid)
         }
-    } else if !hist_string(query) || Host.length(query) > 512 || !yes(sync("trim", query)) ||
-        !yes(sync("match", query, js("^.{1,256}$"), js("su"))) { return js(invalid) }
+    } else if !hist_string(query) || Host.length(query) > 512 || !yes(Host.sync_trim(query)) ||
+        !yes(Host.sync_match(query, js("^.{1,256}$"), js("su"))) { return js(invalid) }
     for i in begin..stop {
         let turn = Host.at(turns, i)
         for j in 0..Host.length(turn) {
             let m = Host.at(turn, j)
             if date && !text(hist_stamp(m)).starts_with(text(day)) { continue }
-            if search && num(sync("literalIndex", get(m, "text"), query)) < 0 { continue }
+            if search && num(Host.sync_literalIndex(get(m, "text"), query)) < 0 { continue }
             Host.push(messages, m)
         }
     }

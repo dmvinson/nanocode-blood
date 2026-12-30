@@ -1,7 +1,7 @@
 namespace relay.kernel
 
 priv fn credentials_init() -> i32 needs { Host } {
-    if yes(sync("isLocal")) { put(sync("local"), "session", kv("local-session")) }
+    if yes(Host.sync_isLocal()) { put(Host.sync_local(), "session", kv("local-session")) }
     // Legacy grants lack a verified subject. Retain only an issued client ID.
     let legacy = kv("grant")
     if yes(legacy) {
@@ -24,14 +24,14 @@ priv fn credentials_key(provider: i32) -> i32 needs { Host } {
 
 priv fn credentials_reject(provider: i32, key: i32) -> i32 needs { Host } {
     let name = text(provider)
-    if yes(sync("same", kv("key:${name}"), key)) { drop_key("key:${name}") }
+    if yes(Host.sync_same(kv("key:${name}"), key)) { drop_key("key:${name}") }
     0
 }
 
 priv fn cred_reply(body: i32, status: i32 = 200) -> i32 needs { Host } {
     let headers = obj()
     setstr(headers, "cache-control", "no-store")
-    sync("response.json", body, int(status), headers)
+    Host.sync_response_json(body, int(status), headers)
 }
 
 priv fn cred_error(status: i32, message: str) -> i32 needs { Host } {
@@ -41,11 +41,11 @@ priv fn cred_error(status: i32, message: str) -> i32 needs { Host } {
 }
 
 priv fn cred_login() -> i32 needs { Host } {
-    let verifier = sync("randomUrl", int(32))
+    let verifier = Host.sync_randomUrl(int(32))
     if verifier < 0 { return verifier }
-    let state = sync("uuid")
-    let nonce = sync("uuid")
-    let challenge = wait("sha256Url", verifier)
+    let state = Host.sync_uuid()
+    let nonce = Host.sync_uuid()
+    let challenge = Host.wait_sha256Url(verifier)
     if challenge < 0 { return challenge }
     let saved = kv("device")
     let device = if saved <= 1 { uuid() } else { text(saved) }
@@ -63,7 +63,7 @@ priv fn cred_login() -> i32 needs { Host } {
     put(params, "code_challenge", challenge)
     setstr(params, "code_challenge_method", "S256")
     if !yes(registration) { setstr(params, "agent_name_hint", "Relay") }
-    let query = text(sync("encodeForm", params))
+    let query = text(Host.sync_encodeForm(params))
     let pending = obj()
     put(pending, "state", state)
     put(pending, "nonce", nonce)
@@ -86,19 +86,19 @@ priv fn credentials_callback(body: i32) -> i32 needs { Host } {
     let invalid = "Invalid ChatGPT callback"
     if !yes(nonce) || Host.numeric(get(pending, "expires")) <= now() ||
         !url.starts_with("http://127.0.0.1:1455/auth/callback?") || url.contains("#") { return cred_error(400, invalid) }
-    let states = sync("paramsAll", raw, js("state"))
-    if states <= 1 || Host.length(states) != 1 || !yes(sync("same", Host.at(states, 0), get(pending, "state"))) {
+    let states = Host.sync_paramsAll(raw, js("state"))
+    if states <= 1 || Host.length(states) != 1 || !yes(Host.sync_same(Host.at(states, 0), get(pending, "state"))) {
         return cred_error(400, invalid)
     }
     drop_key("pending")
-    let codes = sync("paramsAll", raw, js("code"))
-    let clients = sync("paramsAll", raw, js("client_id"))
+    let codes = Host.sync_paramsAll(raw, js("code"))
+    let clients = Host.sync_paramsAll(raw, js("client_id"))
     let saved = get(pending, "registration")
     let client = if Host.length(clients) == 0 { get(saved, "clientId") } else { Host.at(clients, 0) }
-    if Host.length(sync("paramsAll", raw, js("error"))) != 0 || Host.length(codes) != 1 ||
+    if Host.length(Host.sync_paramsAll(raw, js("error"))) != 0 || Host.length(codes) != 1 ||
         !cred_nonblank(Host.at(codes, 0)) || Host.length(clients) > 1 || !yes(client) ||
-        Host.length(sync("words", client)) != 1 || text(client) == "dynamic_agent_client" ||
-        (yes(saved) && !yes(sync("same", client, get(saved, "clientId")))) { return cred_error(400, invalid) }
+        Host.length(Host.sync_words(client)) != 1 || text(client) == "dynamic_agent_client" ||
+        (yes(saved) && !yes(Host.sync_same(client, get(saved, "clientId")))) { return cred_error(400, invalid) }
     let form = obj()
     setstr(form, "grant_type", "authorization_code")
     put(form, "code", Host.at(codes, 0))
@@ -133,7 +133,7 @@ priv fn credentials_callback(body: i32) -> i32 needs { Host } {
 }
 
 priv fn cred_valid_key(value: i32) -> bool needs { Host } {
-    if value <= 1 || Host.length(sync("keys", value)) != 1 { return false }
+    if value <= 1 || Host.length(Host.sync_keys(value)) != 1 { return false }
     let key = field(value, "key")
     if key.is_empty() || key.len() > 1024 { return false }
     for i in 0..key.len() {
@@ -143,26 +143,26 @@ priv fn cred_valid_key(value: i32) -> bool needs { Host } {
 }
 
 priv fn credentials_fetch(request: i32) -> i32 needs { Host } {
-    let path = field(sync("url", sync("prop", request, js("url"))), "pathname")
-    let method = text(sync("prop", request, js("method")))
+    let path = field(Host.sync_url(Host.sync_prop(request, js("url"))), "pathname")
+    let method = text(Host.sync_prop(request, js("method")))
     let provider = if path == "/api/credential/zen" { "zen" } else if path == "/api/credential/anthropic" { "anthropic" } else { "" }
     if !provider.is_empty() {
         if method == "DELETE" { drop_key("key:${provider}") }
         else if method == "POST" {
             let raw = limited_text(request, 4096)
             if raw == 1 { return cred_error(413, "Request too large") }
-            let value = if raw < 0 { 0 } else { sync("parse", raw) }
+            let value = if raw < 0 { 0 } else { Host.sync_parse(raw) }
             if !cred_valid_key(value) { return cred_error(400, "Invalid API key") }
             save("key:${provider}", get(value, "key"))
-        } else { return sync("response", 1, int(404)) }
+        } else { return Host.sync_response(1, int(404), 0) }
     }
-    let session = get(sync("local"), "session")
+    let session = get(Host.sync_local(), "session")
     let grant = get(session, "grant")
     let body = obj()
     if (method == "GET" && path == "/api/credential") || !provider.is_empty() {
         put(body, "connected", flag(yes(grant)))
         put(body, "expires", get(grant, "expires"))
-        put(body, "local", sync("isLocal"))
+        put(body, "local", Host.sync_isLocal())
         put(body, "zen", flag(yes(kv("key:zen"))))
         put(body, "anthropic", flag(yes(kv("key:anthropic"))))
         return cred_reply(body)
@@ -178,33 +178,33 @@ priv fn credentials_fetch(request: i32) -> i32 needs { Host } {
     }
     if method == "POST" && path == "/api/credential/login" { return cred_login() }
     if method == "POST" && path == "/api/credential/callback" {
-        let data = wait("json", request)
-        return wait("exclusive", js("callback"), if data < 0 { 1 } else { data })
+        let data = Host.wait_json(request)
+        return Host.wait_exclusive(js("callback"), if data < 0 { 1 } else { data })
     }
-    sync("response", 1, int(404))
+    Host.sync_response(1, int(404), 0)
 }
 
 @export("relay_credential_route")
 pub fn credential_route(request: i32) -> i32 needs { Host } {
     let binding = js("CREDENTIALS")
-    if !yes(sync("bound", binding)) || env("RELAY_FIXTURES") == "1" {
+    if !yes(Host.sync_bound(binding)) || env("RELAY_FIXTURES") == "1" {
         let body = obj()
         put(body, "connected", flag(false))
         return response(body, 503)
     }
-    wait("do.fetch", binding, js("chatgpt"), request)
+    Host.wait_do_fetch(binding, js("chatgpt"), request)
 }
 
 // Only standalone workerd enters here. TLS terminates at the private Access
 // ingress; never derive the workspace origin from forwarded headers.
 @export("relay_local_fetch")
 pub fn cred_local_fetch(request: i32) -> i32 needs { Host } {
-    let href = sync("urlProtocol", sync("prop", request, js("url")), js("https:"))
-    if href <= 1 || field(sync("url", href), "origin") != env("WORKSPACE_ORIGIN") ||
+    let href = Host.sync_urlProtocol(Host.sync_prop(request, js("url")), js("https:"))
+    if href <= 1 || field(Host.sync_url(href), "origin") != env("WORKSPACE_ORIGIN") ||
         env("ACCESS_TEAM").is_empty() || env("ACCESS_AUD").is_empty() || env("OWNER_EMAIL").is_empty() {
-        return sync("response", 1, int(403))
+        return Host.sync_response(1, int(403), 0)
     }
-    let forwarded = sync("request", href, request)
+    let forwarded = Host.sync_request(href, request)
     if forwarded < 0 { return forwarded }
     route(forwarded)
 }

@@ -1,0 +1,95 @@
+// Replay the generated Worker twice with two interleaved hosts. No global
+// overrides: the clock, ID, signature and outbound response must all come
+// from the same world, including after suspensions and actor reconstruction.
+import assert from 'node:assert/strict'
+import { context, simulation } from './simulation.mjs'
+import { cancellation, identity, notification, stdio } from './effects-boundaries.mjs'
+import { run } from './world.mjs'
+
+const request = () => new Request('https://relay.test/api/command', {
+  method: 'POST', body: JSON.stringify({ type: 'pack.add', label: 'Gloves' }),
+})
+
+async function replay(id, time, status) {
+  const trace = [], calls = [], signatures = [], deadlines = []
+  const { Workspace, invoke } = simulation({
+    now: () => time,
+    uuid: () => id,
+    signJWT(_, header, claims) { signatures.push([header.kid, claims.iat]); return id },
+    timeout(ms) { deadlines.push(ms); return new AbortController().signal },
+    async fetch(req) {
+      calls.push([new URL(req.url).pathname, req.headers.get('authorization')])
+      return new Response(null, { status })
+    },
+    observe(name, phase, group) { trace.push([name, phase, group]) },
+  })
+  const ctx = context()
+  const env = { RELAY_FIXTURES: '1', APNS_TOPIC: 'test', APNS_TEAM_ID: 'test', APNS_KEY_ID: id, APNS_PRIVATE_KEY: 'synthetic' }
+  const state = await (await new Workspace(ctx, env).fetch(request())).json()
+  assert.deepEqual(state.pack, [{ id, label: 'Gloves', done: false }])
+  ctx.storage.kv.put('apns', [{ token: id, registration: id }])
+  const outcome = await invoke(new Workspace(ctx, env), 'notify', ['thread'])
+  assert.deepEqual(signatures, [[id, Math.floor(time / 1000)]])
+  assert.deepEqual(deadlines, [10000])
+  assert.deepEqual(calls, [[`/3/device/${id}`, `bearer ${id}`]])
+  assert.equal(outcome, status === 410 ? 'failed' : 'ok')
+  assert.equal(ctx.storage.kv.get('apns').length, status === 410 ? 0 : 1)
+  for (const [name, group] of Object.entries({ now: 'clock', uuid: 'entropy', 'kv.put': 'storage',
+    signJWT: 'identity', timeout: 'clock', fetchAllSettled: 'network' })) {
+    const events = trace.filter(event => event[0] === name)
+    assert.ok(events.length > 0 && events.length % 2 === 0, name)
+    events.forEach((event, i) => assert.deepEqual(event, [name, i % 2 ? 'return' : 'start', group]))
+  }
+  return trace
+}
+
+const pair = () => Promise.all([replay('east', 1800000000123, 410), replay('west', 1900000000456, 200)])
+assert.deepEqual(await pair(), await pair())
+
+// A missing provider must escape the kernel rather than becoming an
+// application error handle. KV failures must still abort the transaction.
+assert.throws(() => simulation({ fecht() {} }), /Invalid world binding: fecht/)
+assert.throws(() => simulation({ now: null }), /Invalid world binding: now/)
+const { Workspace: MissingClock } = simulation({})
+await assert.rejects(new MissingClock(context(), {}).fetch(request()), /Unbound world effect: now/)
+const { Workspace: BadClock } = simulation({ now: () => NaN })
+await assert.rejects(new BadClock(context(), {}).fetch(request()), /Invalid world result: now/)
+const events = []
+const { Workspace } = simulation({
+  now: () => 1234,
+  'kv.get'() { throw Error('storage unavailable') },
+  observe(name, phase) { if (name === 'kv.get') events.push(phase) },
+})
+await assert.rejects(new Workspace(context(), { RELAY_FIXTURES: '1' }).fetch(request()), /storage unavailable/)
+assert.deepEqual(events, ['start', 'throw'])
+
+// Require one designated witness per injectable operation. A successful call
+// elsewhere cannot cover a skipped boundary or a rejected operation here.
+const { effectImports } = await import('./dist/simulation.mjs')
+const scenarios = [
+  ['world', observe => run(42, [], observe), `abort.new aborted alarm.delete alarm.set alarm.start any background
+    bound cancel deferred env fetch fetchAllSettled isLocal json kv.delete kv.get kv.list kv.put local now read
+    reader resolve rpc rpc.start settle signJWT signal socket.broadcast socket.open timeout uuid`],
+  ['identity', identity, 'assets do.fetch exclusive jose.verify jwt.verify randomUrl sleep'],
+  ['cancellation', cancellation, 'abort alarm.get socket.close waitUntil'],
+  ['notification', notification, 'body.cancel'],
+  ['stdio', stdio, `container container.destroy container.exec container.start pipes sandbox.run service writer.close writer.write`],
+]
+const assigned = scenarios.flatMap(([, , names]) => names.split(/\s+/))
+assert.deepEqual(assigned.sort(), Object.keys(effectImports).sort(), 'Every effect needs exactly one witness')
+
+for (const [scenario, execute, names] of scenarios) {
+  const pending = new Map(), returned = new Set()
+  await execute((name, phase, group, symbol) => {
+    assert.deepEqual(effectImports[name], [symbol, group], `Misattributed ${scenario} effect: ${name}`)
+    const count = pending.get(name) ?? 0
+    if (phase === 'start') return pending.set(name, count + 1)
+    assert.ok(count > 0 && (phase === 'return' || phase === 'throw'), `Unpaired ${name} ${phase}`)
+    if (count === 1) pending.delete(name)
+    else pending.set(name, count - 1)
+    if (phase === 'return') returned.add(name)
+  })
+  assert.equal(pending.size, 0, `Unfinished ${scenario} effects: ${[...pending.keys()]}`)
+  for (const name of names.split(/\s+/)) assert.ok(returned.has(name), `Missing ${scenario} witness: ${name}`)
+}
+console.log(`Worker effects: ${assigned.length} checked across ${scenarios.length} scenarios`)

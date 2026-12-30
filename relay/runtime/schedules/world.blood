@@ -1,0 +1,159 @@
+namespace relay.schedules
+
+// Build 8 tapes encode the site in the low nibble. Only the wire codec
+// knows those numbers; experiments use names, including on failure reports.
+@derive(Copy, Eq, std.Json)
+priv enum FaultSite {
+    @std.Json(rename: "lostAck") LostAck,
+    @std.Json(rename: "restart") Restart,
+    @std.Json(rename: "alarmFailure") AlarmFailure,
+    @std.Json(rename: "dispatch") Dispatch,
+    @std.Json(rename: "duplicateAlarm") DuplicateAlarm,
+    @std.Json(rename: "publish") Publish,
+    @std.Json(rename: "jitter") Jitter,
+    @std.Json(rename: "progress") Progress,
+    @std.Json(rename: "approvalWake") ApprovalWake,
+    @std.Json(rename: "permission") Permission,
+    @std.Json(rename: "lostWriteReply") LostWriteReply,
+    @std.Json(rename: "replayApproval") ReplayApproval,
+    @std.Json(rename: "staleRead") StaleRead,
+    @std.Json(rename: "deadline") Deadline,
+    @std.Json(rename: "reconnect") Reconnect,
+    @std.Json(rename: "expiredPush") ExpiredPush,
+}
+
+priv fn sites() -> [FaultSite; 16] {
+    [.LostAck, .Restart, .AlarmFailure, .Dispatch, .DuplicateAlarm, .Publish, .Jitter, .Progress,
+     .ApprovalWake, .Permission, .LostWriteReply, .ReplayApproval, .StaleRead, .Deadline, .Reconnect, .ExpiredPush]
+}
+
+@derive(Copy, std.Json)
+priv struct Fault { site: FaultSite, variant: u8 = 0 }
+
+priv service FaultSource { fn draw() -> Vec<Fault> }
+
+priv layer Sample(seed: u32): FaultSource {
+    fn draw() -> Vec<Fault> {
+        let tape = std.tape.fresh(seed.to_u64())
+        let draws = Vec.new<Fault>()
+        for site in sites() {
+            if tape.bool() { draws.push(Fault { site, variant: tape.pick(16).to_u8() }) }
+        }
+        draws
+    }
+}
+
+priv layer ReplayFaults(draws: Vec<Fault>): FaultSource {
+    fn draw() -> Vec<Fault> { draws.clone() }
+}
+
+@derive(Copy, std.Json)
+priv enum Loss {
+    @std.Json(rename: "before") Before,
+    @std.Json(rename: "after") After,
+}
+@derive(Copy, Eq, std.Json)
+priv enum Permission {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "reject") Reject,
+    @std.Json(rename: "revoke") Revoke,
+    @std.Json(rename: "race") Race,
+}
+@derive(Copy, std.Json)
+priv enum Phase {
+    @std.Json(rename: "submit") Submit,
+    @std.Json(rename: "restart") Restart,
+    @std.Json(rename: "acknowledge") Acknowledge,
+    @std.Json(rename: "retry") Retry,
+    @std.Json(rename: "review") Review,
+    @std.Json(rename: "failWake") FailWake,
+    @std.Json(rename: "revoke") Revoke,
+    @std.Json(rename: "race") Race,
+    @std.Json(rename: "decide") Decide,
+    @std.Json(rename: "replay") Replay,
+    @std.Json(rename: "finish") Finish,
+    @std.Json(rename: "reconnect") Reconnect,
+    @std.Json(rename: "deliver") Deliver,
+}
+@derive(Copy, std.Json)
+priv struct Injection {
+    lostAck: bool = false, restart: bool = false, alarmFailure: bool = false,
+    dispatch: Option<Loss> = .None, duplicateParity: Option<u8> = .None, publish: Option<Loss> = .None,
+    delayMs: u64 = 0, reorder: bool = false, progress: bool = false,
+    approvalWake: bool = false, permission: Permission = .Allow,
+    lostWriteReply: bool = false, replayApproval: bool = false, staleRead: bool = false,
+    deadline: bool = false, reconnect: bool = false, expiredPush: bool = false,
+}
+@derive(std.Json)
+priv struct WorldPlan {
+    faults: Vec<Fault>, inject: Injection, account: str, phases: Vec<Phase>,
+    send: Vec<Step>, retry: Vec<Step>, approval: Vec<Step>,
+}
+
+priv fn plan(seed: u32) -> WorldPlan needs { FaultSource } {
+    let faults = FaultSource.draw()
+    let inject = Injection {}
+    for f in faults {
+        let loss = if f.variant % 2 == 0 { Loss.Before } else { Loss.After }
+        match f.site {
+            .LostAck => { inject.lostAck = true },
+            .Restart => { inject.restart = true },
+            .AlarmFailure => { inject.alarmFailure = true },
+            .Dispatch => { inject.dispatch = .Some(loss) },
+            .DuplicateAlarm => { inject.duplicateParity = .Some(f.variant % 2) },
+            .Publish => { inject.publish = .Some(loss) },
+            .Jitter => { inject.delayMs = f.variant.to_u64() * 101; inject.reorder = f.variant > 7 },
+            .Progress => { inject.progress = true },
+            .ApprovalWake => { inject.approvalWake = true },
+            .Permission => { inject.permission = match f.variant % 4 { 0 => .Revoke, 2 => .Race, _ => .Reject } },
+            .LostWriteReply => { inject.lostWriteReply = true },
+            .ReplayApproval => { inject.replayApproval = true },
+            .StaleRead => { inject.staleRead = true },
+            .Deadline => { inject.deadline = true },
+            .Reconnect => { inject.reconnect = true },
+            .ExpiredPush => { inject.expiredPush = true },
+        }
+    }
+    let phases = Vec.new<Phase>()
+    phases.push(.Submit)
+    if inject.restart { phases.push(.Restart) }
+    phases.push(.Acknowledge)
+    if inject.deadline { phases.push(.Retry) }
+    phases.push(.Review)
+    if inject.approvalWake { phases.push(.FailWake) }
+    match inject.permission {
+        .Allow | .Reject => {},
+        .Revoke => { phases.push(.Revoke) },
+        .Race => { phases.push(.Race) },
+    }
+    phases.push(.Decide)
+    if inject.replayApproval { phases.push(.Replay) }
+    phases.push(.Finish)
+    phases.push(if inject.reconnect { Phase.Reconnect } else { Phase.Deliver })
+    let retry = if inject.deadline { interleave(seed, 1) } else { Vec.new<Step>() }
+    WorldPlan { faults: move faults, inject, phases: move phases,
+        account: match seed % 3 { 0 => "chatgpt", 1 => "zen", _ => "anthropic" },
+        send: interleave(seed, 0), retry: move retry, approval: interleave(seed, 2) }
+}
+
+@derive(std.Json)
+priv struct WorldInput { seed: u32, faults: Option<Vec<Fault>>, legacy: Option<Vec<u8>> }
+
+@export("world")
+pub fn world(input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let req = try { std.json.decode<WorldInput>(raw)? } catch { std.json.Bad { .. } => { return -1 } }
+    let seed = req.seed
+    let replay = if req.legacy is .Some(bytes) {
+        let draws = Vec.new<Fault>()
+        for byte in bytes { draws.push(Fault { site: sites()[(byte % 16).to_u64()], variant: byte / 16 }) }
+        Option.Some(move draws)
+    } else { req.faults.clone() }
+    let result = if replay is .Some(draws) {
+        for f in draws { if f.variant > 15 { return -1 } }
+        provide { ReplayFaults(draws) } { plan(seed) }
+    } else { provide { Sample(seed) } { plan(seed) } }
+    let json = std.json.encode(result)
+    if json.len() <= out.len() { out.copy_from(json) }
+    json.len().to_i32()
+}

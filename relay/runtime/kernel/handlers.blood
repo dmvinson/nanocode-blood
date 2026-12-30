@@ -2,6 +2,8 @@ namespace relay.kernel
 
 @export("relay_workspace_fetch")
 pub fn handle_workspace(request: i32) -> i32 needs { Host } { workspace_fetch(request) }
+@export("relay_socket_close")
+pub fn handle_socket_close(socket: i32) -> i32 needs { Host } { Host.sync_socket_close(socket, int(1000)) }
 @export("relay_workspace_alarm")
 pub fn handle_dispatch() -> i32 needs { Host } { workspace_alarm() }
 @export("relay_claim")

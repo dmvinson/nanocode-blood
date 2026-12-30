@@ -3,6 +3,7 @@
 import { generate } from 'astring'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { inventory } from './effects.mjs'
 
 const dir = import.meta.dir
 const out = join(dir, 'dist')
@@ -147,7 +148,7 @@ const mappings = {
   'kv.delete': call('actor.ctx.storage.kv.delete', 'a'),
   'kv.list': call('Array.from', call('actor.ctx.storage.kv.list', obj({ prefix: 'a' }))),
   url: block(
-    bind('u', construct('URL', 'a', 'b')),
+    bind('u', url),
     result(
       obj({
         ...Object.fromEntries(
@@ -200,6 +201,7 @@ const mappings = {
   waitUntil: call('actor.ctx.waitUntil', 'a'),
   background: call('actor.ctx.waitUntil', call('invoke', 'actor', 'a', list('b', 'c'))),
   'alarm.start': call('actor.ctx.waitUntil', call('actor.ctx.storage.setAlarm', 'a')),
+  'socket.close': call('a.close', 'b'),
   'socket.broadcast': method(
     call('actor.ctx.getWebSockets'),
     'forEach',
@@ -259,17 +261,85 @@ const value = (h) => call('value', h)
 const store = (v) => call('store', v)
 const span = bytes('e', 'p', 'n')
 const key = call('decoder.decode', span)
-function syscall(async) {
-  const run = call(at(async ? 'suspending' : 'immediate', 'name'), ...args.map(value))
+// Check the simulation result before Blood can consume it. Keep these checks
+// outside the exception-to-handle conversion: a broken host must stop replay.
+const syncResult = unary('!', op('instanceof', 'output', 'Promise'))
+const objectResult = op('&&', op('!=', 'output', null), op('===', unary('typeof', 'output'), literal('object')))
+const stringResult = op('===', unary('typeof', 'output'), literal('string'))
+const responseResult = op('&&', objectResult, call('Number.isInteger', 'output.status'))
+const booleanResult = op('===', unary('typeof', 'output'), literal('boolean'))
+const claims = op('||', op('===', 'output', 'undefined'), objectResult)
+const noResult = op('==', 'output', null)
+const dataResult = method(list(...['object', 'number', 'boolean', 'string', 'undefined'].map(literal)),
+  'includes', unary('typeof', 'output'))
+// Workerd returns an RpcPromise, which is thenable but not a native Promise.
+const pending = op('&&', op('!=', 'output', null), op('===', unary('typeof', 'output.then'), literal('function')))
+const policies = [
+  ['provider', 'handle', 'clock', {
+    now: call('Number.isFinite', 'output'), timeout: op('instanceof', 'output', 'AbortSignal'), sleep: noResult,
+  }],
+  ['provider', 'handle', 'entropy', { uuid: stringResult, randomUrl: stringResult }],
+  ['provider', 'handle', 'identity', { signJWT: stringResult, 'jwt.verify': claims, 'jose.verify': claims }],
+  ['provider', 'handle', 'network', {
+    fetch: responseResult,
+    fetchAllSettled: op('&&', call('Array.isArray', 'output'), op('===', 'output.length', prop(value('a'), 'length'))),
+  }],
+  ['provider', 'handle', 'socket', { 'socket.open': responseResult }],
+  ['port', 'handle', 'socket', { 'socket.close': syncResult, 'socket.broadcast': syncResult }],
+  ['port', 'trap', 'storage', {
+    'kv.get': syncResult, 'kv.list': call('Array.isArray', 'output'),
+  }],
+  // Throwing alone can commit earlier SQLite writes in the same turn.
+  ['port', 'abort', 'storage', { 'kv.put': syncResult, 'kv.delete': syncResult }],
+  ['port', 'handle', 'actor', {
+    local: objectResult, env: syncResult, bound: booleanResult, isLocal: booleanResult,
+    'rpc.start': pending, rpc: dataResult, 'do.fetch': responseResult,
+    service: dataResult, assets: responseResult, exclusive: responseResult,
+  }],
+  ['port', 'handle', 'schedule', {
+    'alarm.start': syncResult, 'alarm.get': op('||', op('===', 'output', null), call('Number.isFinite', 'output')),
+    'alarm.set': noResult, 'alarm.delete': noResult, waitUntil: syncResult, background: syncResult,
+    deferred: objectResult, resolve: syncResult, settle: dataResult,
+  }],
+  ['port', 'handle', 'stream', {
+    abort: syncResult, 'abort.new': objectResult, aborted: booleanResult, any: objectResult, signal: objectResult,
+    reader: objectResult, cancel: syncResult, 'body.cancel': noResult, json: dataResult,
+    read: op('||', op('===', 'output', 'undefined'), op('instanceof', 'output', 'Uint8Array')),
+  }],
+  ['port', 'handle', 'sandbox', {
+    container: syncResult, 'container.start': syncResult, 'container.exec': objectResult,
+    'container.destroy': noResult, pipes: objectResult, 'writer.write': noResult, 'writer.close': noResult,
+    'sandbox.run': dataResult,
+  }],
+]
+function syscall(symbol, { name, async, live, binding, failure, observable, check }) {
+  const key = literal(name)
+  const implementation = fn(args, live, async)
+  const injected = at('host', key)
+  const provider = binding === 'provider'
+  const observe = phase => binding === 'intrinsic' ? [] : [
+    guard('host', call('host.observe', key, literal(phase), literal(observable), literal(symbol))),
+  ]
+  const target = binding === 'intrinsic' ? implementation : provider
+    ? choose('host', injected, implementation)
+    : op('??', op('&&', 'host', injected), implementation)
+  const run = call(target, ...args.map(value))
   const body = block(
-    bind('name', key),
+    ...observe('start'),
+    ...(provider ? [guard(op('&&', 'host', unary('!', injected)), call('host.deny', key),
+      fail(construct('Error', key)))] : []),
+    { ...bind('output', 'undefined'), kind: 'let' },
     attempt(
-      block(result(store(async ? awaited(run) : run))),
-      guard(call('name.startsWith', literal('kv.')), fail('error')),
-      result(unary('-', store('error'))),
+      block({ type: 'AssignmentExpression', operator: '=', left: id('output'), right: async ? awaited(run) : run }),
+      ...observe('throw'),
+      ...(failure === 'abort' ? [call('actor.ctx.abort', literal('Storage write failed'))] : []),
+      failure === 'handle' ? result(unary('-', store('error'))) : fail('error'),
     ),
+    ...(check ? [guard(op('&&', 'host', unary('!', check)), fail(construct('Error', literal(`Invalid world result: ${name}`))))] : []),
+    ...observe('return'),
+    result(store('output')),
   )
-  const f = fn(['p', 'n', ...args], body, async)
+  const f = fn(args, body, async)
   return async ? construct('WebAssembly.Suspending', f) : f
 }
 const abi = {
@@ -296,15 +366,10 @@ const abi = {
       obj({ value: value('v'), writable: true, enumerable: true, configurable: true }),
     ),
   ),
-  sync: syscall(false),
-  wait: syscall(true),
 }
-const imports = WebAssembly.Module.imports(kernel).map(({ module, name }) => {
-  if (module !== 'env' || !name.startsWith('cf_') || !Object.hasOwn(abi, name.slice(3)))
-    throw Error(`Unbound Wasm import ${module}.${name}`)
-  return [name, abi[name.slice(3)]]
-})
-const table = (ops, async) => obj(Object.fromEntries(Object.entries(ops).map(([k, v]) => [k, fn(args, v, async)])))
+const symbols = WebAssembly.Module.imports(kernel)
+const effects = inventory(symbols, abi, mappings, asyncMappings, policies)
+const imports = symbols.map(({ name }) => [name, effects.has(name) ? syscall(name, effects.get(name)) : abi[name.slice(3)]])
 const invoke = fn(
   ['actor', 'entry', 'input'],
   block(
@@ -328,8 +393,6 @@ const invoke = fn(
         ),
       ),
     ),
-    bind('immediate', table(mappings, false)),
-    bind('suspending', table(asyncMappings, true)),
     bind(
       'e',
       prop(construct('WebAssembly.Instance', 'kernel', obj({ env: obj(Object.fromEntries(imports)) })), 'exports'),
@@ -412,13 +475,15 @@ emit(
   bind('resolvers', construct('Map')),
   bind('verify', verify),
   bind('dispatch', dispatch),
-  named(bind('invoke', invoke)),
+  named(bind('makeInvoke', fn(['host'], block(bind('invoke', invoke), result('invoke'))))),
+  named(bind('invoke', call('makeInvoke'))),
 )
 
 // Only the public RPC methods listed here are callable by another object.
 const classes = {
   Workspace: {
     fetch: 'workspace_fetch',
+    webSocketClose: 'socket_close',
     alarm: 'workspace_alarm',
     claim: 'claim',
     progress: 'progress',
@@ -452,7 +517,6 @@ function durable(name, methods, local) {
   add('constructor', [id('ctx'), id('env')], block(...setup))
   for (const [key, symbol] of Object.entries(methods))
     add(key, [{ type: 'RestElement', argument: id('args') }], block(result(entry(self, symbol, 'args'))))
-  if (name === 'Workspace') add('webSocketClose', [id('socket')], block(call('socket.close', 1000)))
   const service = name === 'Stdio'
   const declaration = {
     type: 'ClassDeclaration',
@@ -462,6 +526,33 @@ function durable(name, methods, local) {
   }
   return service ? { type: 'ExportDefaultDeclaration', declaration } : named(declaration)
 }
+const injectable = [...effects].filter(([, e]) => e.binding !== 'intrinsic')
+const world = block(
+  bind('allowed', list(...[...injectable.map(([, e]) => e.name), 'observe', 'deny'].map(literal))),
+  method(call('Object.keys', 'providers'), 'forEach', fn(['name'], block(
+    guard(op('||', unary('!', call('allowed.includes', 'name')),
+      op('!==', unary('typeof', at('providers', 'name')), literal('function'))),
+      fail(construct('Error', op('+', literal('Invalid world binding: '), 'name')))),
+  ))),
+  bind('host', obj({
+    observe: fn([], 'undefined'),
+    deny: fn(['name'], block(fail(construct('Error', op('+', literal('Unbound world effect: '), 'name'))))),
+    fetchAllSettled: op('&&', 'providers.fetch', fn(['requests'], call('Promise.all', call('requests.map',
+      fn(['r'], block(attempt(block(result(awaited(call('host.fetch', 'r')))), result(null))), true))))),
+  })),
+  call('Object.assign', 'host', 'providers'),
+  bind('invoke', call('makeInvoke', 'host')),
+  ...Object.entries(classes).map(([name, methods]) => durable(name, methods, false).declaration),
+  result(obj({
+    invoke: 'invoke', Workspace: 'Workspace', Run: 'Run', RelayCredentials: 'RelayCredentials',
+    worker: obj({ fetch: fn(['request', 'env', 'ctx'],
+      entry(obj({ env: 'env', ctx: 'ctx', standalone: false }), 'fetch', list('request'))) }),
+  })),
+)
+emit('simulation.mjs', from('cloudflare:workers', ['DurableObject']), from('./bridge.mjs', ['makeInvoke']),
+  named(bind('effectImports', obj(Object.fromEntries(injectable.map(([symbol, e]) =>
+    [e.name, list(literal(symbol), literal(e.observable))]))))),
+  named(bind('simulation', fn(['providers'], world))))
 for (const local of [false, true]) {
   const handler = fn(
     ['request', 'env', 'ctx'],

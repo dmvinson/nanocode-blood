@@ -5,9 +5,9 @@ priv struct StdioSession {
 }
 
 priv fn stdio_write(writer: i32, message: i32) -> i32 needs { Host } {
-    let line = sync("stringify", message)
+    let line = Host.sync_stringify(message)
     if line < 0 { return line }
-    wait("writer.write", writer, js("${text(line)}\n"))
+    Host.wait_writer_write(writer, js("${text(line)}\n"))
 }
 
 // Charge bytes once per chunk across the entire session. A read can contain
@@ -15,19 +15,19 @@ priv fn stdio_write(writer: i32, message: i32) -> i32 needs { Host } {
 priv fn stdio_frame(mut session: StdioSession) -> i32 needs { Host } {
     let parts = arr()
     while true {
-        let end = num(sync("indexOf", session.buffer, js("\n")))
+        let end = num(Host.sync_indexOf(session.buffer, js("\n")))
         if end >= 0 {
-            Host.push(parts, sync("slice", session.buffer, int(0), int(end)))
-            session.buffer = sync("slice", session.buffer, int(end + 1))
-            return sync("parse", sync("join", parts, js("")))
+            Host.push(parts, Host.sync_slice(session.buffer, int(0), int(end)))
+            session.buffer = Host.sync_slice(session.buffer, int(end + 1), 0)
+            return Host.sync_parse(Host.sync_join(parts, js("")))
         }
         Host.push(parts, session.buffer)
-        let chunk = wait("read", session.reader)
+        let chunk = Host.wait_read(session.reader)
         if chunk < 0 { return chunk }
         if chunk == 0 { return mcp_error("MCP server closed stdout") }
         session.remaining -= Host.length(chunk)
         if session.remaining < 0 { return mcp_error("MCP output too large") }
-        session.buffer = sync("decode", session.decoder, chunk, flag(true))
+        session.buffer = Host.sync_decode(session.decoder, chunk, flag(true))
         if session.buffer < 0 { return session.buffer }
     }
     mcp_error("Invalid MCP response")
@@ -53,7 +53,7 @@ priv fn stdio_exchange(mut session: StdioSession, message: i32) -> i32 needs { H
             continue
         }
         let result = get(frame, "result")
-        if !yes(sync("same", id, get(message, "id"))) || yes(get(frame, "error")) || !mcp_object(result) {
+        if !yes(Host.sync_same(id, get(message, "id"))) || yes(get(frame, "error")) || !mcp_object(result) {
             return mcp_error("MCP request failed")
         }
         return result

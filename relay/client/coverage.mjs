@@ -1,50 +1,36 @@
 import { execFileSync } from 'node:child_process'
+import { blood, inventory } from '../runtime/inventory.mjs'
 import { isDeepStrictEqual } from 'node:util'
 import { dlopen, suffix } from 'bun:ffi'
 import { bind, load, clientStep } from './web/view.mjs'
 import { check, host } from '../runtime/world-host.mjs'
 import { exercise } from './commands.sim.mjs'
 
-// Ask the compiler for the actual declaration, not a second list of action
-// names in the driver. Refuse new syntax rather than silently skipping it.
-function blood(...args) {
-  return JSON.parse(execFileSync('blood', [...args, '--json'], {
-    cwd: import.meta.dirname, encoding: 'utf8',
-  }))
-}
-
-function inventory(name) {
-  const { text } = blood('show', `relay.view.${name}`)
-  const body = text.slice(text.indexOf('{') + 1, text.lastIndexOf('}')).replaceAll(/\/\/[^\n]*/g, '')
-  const tags = new Set()
-  for (const arm of body.split(',').filter(s => s.trim())) {
-    const match = arm.trim().match(/^@std\.Json\(\s*rename:\s*"([\w.-]+)"\s*\)\s+\w+$/)
-    check(match && !tags.has(match[1]), `Expected a unique JSON name on every ${name} variant`)
-    tags.add(match[1])
-  }
-  check(tags.size > 0, `Empty ${name} declaration`)
-  return tags
-}
-
 const module = await WebAssembly.compile(await Bun.file(`${import.meta.dirname}/dist/view.wasm`).arrayBuffer())
 const domains = WebAssembly.Module.exports(module).map(e => e.name)
   .filter(name => name.startsWith('relay_') && !['relay_view', 'relay_sync', 'relay_diagnostic_hint'].includes(name))
   .map(name => name.slice(6)).sort()
-const enums = blood('map', 'relay.view', '--kind', 'type', '--all', '--names')
-  .filter(t => t.kind === 'enum').map(t => t.name.slice('relay.view.'.length))
+const symbols = blood(import.meta.dirname, 'map', 'relay.view', '--kind', 'type', '--all', '--names')
+  .filter(t => t.kind === 'enum' && /(?:\.RowCommand|Event|Action|Capability)$/.test(t.name)).map(t => t.name)
+const variants = new Map(blood(import.meta.dirname, 'show', ...symbols).items.map(({ name, text }) =>
+  [name.slice('relay.view.'.length), inventory(name, text)]))
+check(variants.size === symbols.length && variants.has('RowCommand'), 'Incomplete client inventory')
+const enums = [...variants.keys()]
 const declared = enums.filter(name => name.endsWith('Event')).map(name => name.slice(0, -5).toLowerCase()).sort()
 check(domains.length && isDeepStrictEqual(domains, declared),
   `Client event domains (${declared}) differ from Wasm exports (${domains})`)
-const commands = inventory('RowCommand')
+const commands = variants.get('RowCommand')
 const expected = new Set(commands)
 const journeys = new Map()
-for (const name of enums.filter(n => n.endsWith('Action'))) {
-  const domain = name.slice(0, -6).toLowerCase()
-  check(domains.includes(domain), `Missing event domain for ${name}`)
-  for (const tag of inventory(name)) expected.add(`${domain}:action:${tag}`)
+for (const kind of ['Action', 'Capability']) {
+  for (const name of enums.filter(n => n.endsWith(kind))) {
+    const domain = name.slice(0, -kind.length).toLowerCase()
+    check(domains.includes(domain), `Missing event domain for ${name}`)
+    for (const tag of variants.get(name)) expected.add(`${domain}:${kind.toLowerCase()}:${tag}`)
+  }
 }
 for (const domain of domains) {
-  const tags = inventory(`${domain[0].toUpperCase()}${domain.slice(1)}Event`)
+  const tags = variants.get(`${domain[0].toUpperCase()}${domain.slice(1)}Event`)
   for (const tag of tags) expected.add(`${domain}:${tag}`)
   const { journey } = await import(`./${domain}.sim.mjs`)
   journeys.set(domain, journey)
@@ -52,14 +38,24 @@ for (const domain of domains) {
 
 async function replay(view) {
   const seen = new Set(), trace = []
-  using world = host({ env: { RELAY_FIXTURES: '1' } }, new Map(), trace)
+  using world = host({ env: { RELAY_FIXTURES: '1' } }, {}, trace)
   await world.drain()
   for (const [domain, journey] of journeys) {
-    await journey(input => {
+    await journey((input, want) => {
       const output = clientStep(domain, input)
       const key = `${domain}:${input.event}`
       check(expected.has(key), `Undeclared ${key}`)
       seen.add(key)
+      // An emitted effect only earns coverage when a journey predicts it.
+      const effect = output.effect ?? output.storage
+      if (effect !== undefined || want !== undefined) {
+        const capability = `${domain}:capability:${effect}`
+        check(expected.has(capability), `Undeclared ${capability}`)
+        if (want !== undefined) {
+          check(effect === want, `${key}: expected ${want}, got ${effect}`)
+          seen.add(capability)
+        }
+      }
       if (typeof input.action === 'string') {
         const action = `${domain}:action:${input.action}`
         check(expected.has(action), `Undeclared ${action}`)
@@ -105,4 +101,5 @@ try {
 } finally {
   native.close()
 }
-console.log(`Relay client: ${commands.size} commands and ${expected.size - commands.size} events/actions replayed on Wasm and native`)
+const capabilities = [...expected].filter(key => key.includes(':capability:')).length
+console.log(`Relay client: ${commands.size} commands, ${expected.size - commands.size - capabilities} events/actions and ${capabilities} capabilities replayed on Wasm and native`)

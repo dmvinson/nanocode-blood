@@ -3,13 +3,13 @@ namespace relay.kernel
 // Only an own property of the deployment's server table can supply argv.
 priv fn stdio_launch(server: i32, request: i32) -> i32 needs { Host } {
     if !mcp_http_string(server) { return mcp_error("Unknown stdio server") }
-    let argv = get(sync("env", js("SERVERS")), text(server))
+    let argv = get(Host.sync_env(js("SERVERS")), text(server))
     if argv == 0 { return mcp_error("Unknown stdio server") }
     if !mcp_array(argv) || Host.length(argv) == 0 { return mcp_error("Invalid stdio configuration") }
     for i in 0..Host.length(argv) {
         if !mcp_http_string(Host.at(argv, i)) { return mcp_error("Invalid stdio configuration") }
     }
-    wait("sandbox.run", argv, request)
+    Host.wait_sandbox_run(argv, request)
 }
 
 @export("relay_stdio_list")
@@ -31,14 +31,14 @@ pub fn handle_stdio_call(server: i32, tool: i32, args: i32) -> i32 needs { Host 
 
 priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Host } {
     let options = parse("{\"stdin\":\"pipe\",\"stdout\":\"pipe\",\"stderr\":\"ignore\"}")
-    let signal = sync("timeout", int(30000))
+    let signal = Host.sync_timeout(int(30000))
     if signal < 0 { return signal }
     put(options, "signal", signal)
-    let child = wait("container.exec", container, argv, options)
+    let child = Host.wait_container_exec(container, argv, options)
     if child < 0 { return child }
-    let pipes = sync("pipes", child)
+    let pipes = Host.sync_pipes(child)
     if pipes < 0 { return pipes }
-    let decoder = sync("fatalDecoder")
+    let decoder = Host.sync_fatalDecoder()
     if decoder < 0 { return decoder }
     let session = StdioSession {
         reader: get(pipes, "reader"), writer: get(pipes, "writer"), decoder: decoder,
@@ -46,26 +46,26 @@ priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Host 
     }
     let result = stdio_session(mut session, request)
     if result < 0 { return result }
-    let closed = wait("writer.close", session.writer)
+    let closed = Host.wait_writer_close(session.writer)
     if closed < 0 { return closed }
     result
 }
 
 @export("relay_stdio_run")
 pub fn handle_stdio_run(argv: i32, request: i32) -> i32 needs { Host } {
-    let container = sync("container")
+    let container = Host.sync_container()
     if container <= 1 { return mcp_error("Missing stdio container") }
-    let images = sync("prop", container, js("images"))
-    let image = sync("prop", images, js("stdio"))
+    let images = Host.sync_prop(container, js("images"))
+    let image = Host.sync_prop(images, js("stdio"))
     if image < 0 { return image }
     let options = obj()
     put(options, "image", image)
     put(options, "enableInternet", flag(false))
-    let started = sync("container.start", container, options)
+    let started = Host.sync_container_start(container, options)
     if started < 0 { return started }
     // All errors after start, including failed exec and protocol errors, pass through destroy.
     let result = stdio_exec(container, argv, request)
-    let destroyed = wait("container.destroy", container)
+    let destroyed = Host.wait_container_destroy(container)
     if destroyed < 0 { return destroyed }
     result
 }

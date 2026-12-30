@@ -20,7 +20,7 @@ export async function exercise(world, view, record) {
     const screen = view({ state, thread, page, connection, tool })
     const row = screen.rows.find(r => r.action.type === type && select(r))
     assert.ok(row, `${page} did not offer ${type}`)
-    const { command, effect } = submit(state, row, { clientId: crypto.randomUUID(), ...fields })
+    const { command, effect } = submit(state, row, { clientId: world.uuid(), ...fields })
     const before = state.revision
     if (effect === 'mcp') {
       await request('mcp', command)

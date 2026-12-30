@@ -1,6 +1,32 @@
 namespace relay.view
 
 @derive(Copy, Eq, std.Json)
+priv enum MediaCapability {
+    @std.Json(rename: "attach") Attach,
+    @std.Json(rename: "authorize") Authorize,
+    @std.Json(rename: "clear") Clear,
+    @std.Json(rename: "disconnect") Disconnect,
+    @std.Json(rename: "enable") Enable,
+    @std.Json(rename: "encode") Encode,
+    @std.Json(rename: "endAudio") EndAudio,
+    @std.Json(rename: "forget") Forget,
+    @std.Json(rename: "insert") Insert,
+    @std.Json(rename: "message") Message,
+    @std.Json(rename: "microphone") Microphone,
+    @std.Json(rename: "none") None,
+    @std.Json(rename: "open") Open,
+    @std.Json(rename: "read") Read,
+    @std.Json(rename: "record") Record,
+    @std.Json(rename: "register") Register,
+    @std.Json(rename: "release") Release,
+    @std.Json(rename: "remove") Remove,
+    @std.Json(rename: "settings") Settings,
+    @std.Json(rename: "speech") Speech,
+    @std.Json(rename: "unregister") Unregister,
+    @std.Json(rename: "upload") Upload,
+}
+
+@derive(Copy, Eq, std.Json)
 priv enum MediaEvent {
     @std.Json(rename: "read") Read,
     @std.Json(rename: "photo") Photo,
@@ -45,7 +71,7 @@ priv struct MediaInput {
 }
 @derive(std.Json)
 priv struct MediaResult {
-    effect: str = "none", message: str = "", voice: MediaVoice = MediaVoice {},
+    effect: MediaCapability = MediaCapability.None, message: str = "", voice: MediaVoice = MediaVoice {},
     draft: str = "", seconds: i32 = 0, limit: i32 = 0, attempt: i32 = 0,
     size: i32 = 0, quality: i32 = 0, name: str = "", mime: str = "",
 }
@@ -69,20 +95,20 @@ fn clientTrim(text: str) -> str {
 
 priv fn mediaFinish(req: MediaInput, transcript: str) -> MediaResult {
     let text = clientTrim(transcript)
-    if text.is_empty() { return MediaResult { effect: "release", message: "No speech recognized. Please try again." } }
+    if text.is_empty() { return MediaResult { effect: MediaCapability.Release, message: "No speech recognized. Please try again." } }
     let space = if req.draft.is_empty() || std.text.is_whitespace(std.text.decode_char(req.draft, req.draft.floor_char_boundary(req.draft.len() - 1)).c) { "" } else { " " }
-    MediaResult { effect: "insert", draft: "${req.draft}${space}${text}" }
+    MediaResult { effect: MediaCapability.Insert, draft: "${req.draft}${space}${text}" }
 }
 
 priv fn mediaEncode(attempt: i32) -> MediaResult {
     if attempt < 0 || attempt >= 10 { return MediaResult { message: "Couldn’t prepare this photo. Try another image." } }
     let size = if attempt < 2 { 1600 } else if attempt < 4 { 1024 } else if attempt < 6 { 768 }
         else if attempt < 8 { 512 } else { 320 }
-    MediaResult { effect: "encode", attempt: attempt, size: size, quality: if attempt % 2 == 0 { 82 } else { 55 } }
+    MediaResult { effect: MediaCapability.Encode, attempt: attempt, size: size, quality: if attempt % 2 == 0 { 82 } else { 55 } }
 }
 
 priv fn mediaDisable(req: MediaInput) -> MediaResult {
-    MediaResult { effect: if req.enabled || req.installed { "unregister" } else { "disconnect" } }
+    MediaResult { effect: if req.enabled || req.installed { MediaCapability.Unregister } else { MediaCapability.Disconnect } }
 }
 
 priv fn mediaStep(req: MediaInput) -> MediaResult {
@@ -91,10 +117,10 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
     let listening = v.phase == "listening"
     let stopping = v.phase == "stopping"
     match req.event {
-        .Read => { return MediaResult { effect: "read", limit: 131073 } },
+        .Read => { return MediaResult { effect: MediaCapability.Read, limit: 131073 } },
         .Photo => { return mediaEncode(0) },
-        .Remove => { return MediaResult { effect: "remove" } },
-        .CancelImport => { return MediaResult { effect: "clear" } },
+        .Remove => { return MediaResult { effect: MediaCapability.Remove } },
+        .CancelImport => { return MediaResult { effect: MediaCapability.Clear } },
         .ImportError => {
             if req.cancelled { return MediaResult {} }
             return MediaResult { message: if req.error.is_empty() { "Couldn’t open the selected file." } else { req.error.clone() } }
@@ -103,41 +129,41 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             if req.cancelled || req.attached { return MediaResult {} }
             if req.bytes > 131072 { return MediaResult { message: "Choose a text file no larger than 128 KiB." } }
             if req.bytes <= 0 || req.nul || !req.utf8 { return MediaResult { message: "Choose a nonempty UTF-8 text file." } }
-            return MediaResult { effect: "attach", name: req.name.clone(), mime: "text/plain" }
+            return MediaResult { effect: MediaCapability.Attach, name: req.name.clone(), mime: "text/plain" }
         },
         .Jpeg => {
             if req.cancelled || req.attached { return MediaResult {} }
             if req.failed { return mediaEncode(10) }
             if req.bytes <= 0 || req.bytes > 131072 { return mediaEncode(req.attempt + 1) }
-            return MediaResult { effect: "attach", name: "Photo.jpg", mime: "image/jpeg" }
+            return MediaResult { effect: MediaCapability.Attach, name: "Photo.jpg", mime: "image/jpeg" }
         },
         .Start => {
             if v.phase == "idle" && req.session != "" {
                 if !req.available { return MediaResult { message: "On-device dictation isn’t available for this language." } }
-                return MediaResult { effect: "speech", voice: MediaVoice { phase: "speech", session: req.session.clone() } }
+                return MediaResult { effect: MediaCapability.Speech, voice: MediaVoice { phase: "speech", session: req.session.clone() } }
             }
         },
         .Speech => {
             if same && v.phase == "speech" {
-                if !req.allowed { return MediaResult { effect: "release", message: if req.restricted { "Speech recognition is restricted on this device." } else { "Allow Speech Recognition for Relay in Settings to dictate." } } }
-                return MediaResult { effect: "microphone", voice: MediaVoice { phase: "microphone", session: req.session.clone() } }
+                if !req.allowed { return MediaResult { effect: MediaCapability.Release, message: if req.restricted { "Speech recognition is restricted on this device." } else { "Allow Speech Recognition for Relay in Settings to dictate." } } }
+                return MediaResult { effect: MediaCapability.Microphone, voice: MediaVoice { phase: "microphone", session: req.session.clone() } }
             }
         },
         .Microphone => {
             if same && v.phase == "microphone" {
-                if !req.allowed { return MediaResult { effect: "release", message: "Allow microphone access for Relay in Settings to dictate." } }
-                if !req.available { return MediaResult { effect: "release", message: "Dictation is currently unavailable." } }
-                return MediaResult { effect: "open", voice: MediaVoice { phase: "opening", session: req.session.clone() } }
+                if !req.allowed { return MediaResult { effect: MediaCapability.Release, message: "Allow microphone access for Relay in Settings to dictate." } }
+                if !req.available { return MediaResult { effect: MediaCapability.Release, message: "Dictation is currently unavailable." } }
+                return MediaResult { effect: MediaCapability.Open, voice: MediaVoice { phase: "opening", session: req.session.clone() } }
             }
         },
         .Audio => {
             if same && v.phase == "opening" {
-                if !req.available { return MediaResult { effect: "release", message: "No microphone is available." } }
-                return MediaResult { effect: "record", voice: MediaVoice { phase: "listening", session: req.session.clone() } }
+                if !req.available { return MediaResult { effect: MediaCapability.Release, message: "No microphone is available." } }
+                return MediaResult { effect: MediaCapability.Record, voice: MediaVoice { phase: "listening", session: req.session.clone() } }
             }
         },
         .AudioError => {
-            if same { return MediaResult { effect: "release", message: "Couldn’t start the microphone. Please try again." } }
+            if same { return MediaResult { effect: MediaCapability.Release, message: "Couldn’t start the microphone. Please try again." } }
         },
         .Result => {
             if same && (listening || stopping) {
@@ -147,44 +173,44 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             }
         },
         .Stop => {
-            if same && listening { return MediaResult { effect: "endAudio", seconds: 3,
+            if same && listening { return MediaResult { effect: MediaCapability.EndAudio, seconds: 3,
                 voice: MediaVoice { phase: "stopping", session: v.session.clone(), transcript: v.transcript.clone() } } }
         },
         .Timeout => { if same && stopping { return mediaFinish(req, v.transcript) } },
         .Leave => {
             if same && stopping && !clientTrim(v.transcript).is_empty() { return mediaFinish(req, v.transcript) }
-            if same { return MediaResult { effect: "release" } }
+            if same { return MediaResult { effect: MediaCapability.Release } }
         },
         .Interrupt => {
-            if same && listening { return MediaResult { effect: "release", message: "Dictation was interrupted. Please try again." } }
+            if same && listening { return MediaResult { effect: MediaCapability.Release, message: "Dictation was interrupted. Please try again." } }
         },
-        .Cancel => { if same { return MediaResult { effect: "release" } } },
+        .Cancel => { if same { return MediaResult { effect: MediaCapability.Release } } },
         .Restore => {
-            if req.enabled { return MediaResult { effect: "settings" } }
+            if req.enabled { return MediaResult { effect: MediaCapability.Settings } }
             if req.installed { return mediaDisable(req) }
         },
         .Settings => {
             if req.current && req.enabled {
                 if !req.allowed && !req.provisional { return mediaDisable(req) }
-                if !req.expired { return MediaResult { effect: "register" } }
+                if !req.expired { return MediaResult { effect: MediaCapability.Register } }
             }
         },
-        .Enable => { return MediaResult { effect: "authorize" } },
+        .Enable => { return MediaResult { effect: MediaCapability.Authorize } },
         .Authorization => {
             if req.current && !req.expired {
-                if req.allowed { return MediaResult { effect: "enable", message: "Registering this iPhone…" } }
-                return MediaResult { effect: "message", message: "Allow notifications for Relay in iPhone Settings." }
+                if req.allowed { return MediaResult { effect: MediaCapability.Enable, message: "Registering this iPhone…" } }
+                return MediaResult { effect: MediaCapability.Message, message: "Allow notifications for Relay in iPhone Settings." }
             }
         },
         .Disable => { return mediaDisable(req) },
-        .Token => { if req.enabled && req.current && !req.expired { return MediaResult { effect: "upload" } } },
+        .Token => { if req.enabled && req.current && !req.expired { return MediaResult { effect: MediaCapability.Upload } } },
         .RegistrationError => {
-            if req.enabled { return MediaResult { effect: "message", message: "Registration failed. Turn alerts off and on to retry." } }
+            if req.enabled { return MediaResult { effect: MediaCapability.Message, message: "Registration failed. Turn alerts off and on to retry." } }
         },
         .Response => {
             if req.removing != req.enabled {
-                if req.status == 204 { return MediaResult { effect: if req.removing { "forget" } else { "message" } } }
-                return MediaResult { effect: "message", message: if req.removing { "Removal pending. Relay will retry at next sign-in." } else { "Alerts unavailable. Turn alerts off and on to retry." } }
+                if req.status == 204 { return MediaResult { effect: if req.removing { MediaCapability.Forget } else { MediaCapability.Message } } }
+                return MediaResult { effect: MediaCapability.Message, message: if req.removing { "Removal pending. Relay will retry at next sign-in." } else { "Alerts unavailable. Turn alerts off and on to retry." } }
             }
         },
     }

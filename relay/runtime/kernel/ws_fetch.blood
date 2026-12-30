@@ -3,11 +3,11 @@ namespace relay.kernel
 priv fn ws_private(body: i32) -> i32 needs { Host } {
     let headers = obj()
     setstr(headers, "cache-control", "no-store")
-    sync("response.json", body, int(200), headers)
+    Host.sync_response_json(body, int(200), headers)
 }
 
 priv fn ws_owner(state: i32) -> i32 needs { Host } {
-    let view = sync("assign", obj(), state)
+    let view = Host.sync_assign(obj(), state)
     let fixtures = ws_fixtures()
     if !fixtures { put(view, "approvals", arr()) }
     put(view, "launcher", launcher(fixtures))
@@ -17,13 +17,13 @@ priv fn ws_owner(state: i32) -> i32 needs { Host } {
 
 priv fn ws_reply(state: i32, wake: bool, stop: str) -> i32 needs { Host } {
     if wake {
-        let alarm = wait("alarm.set", sync("now"))
+        let alarm = Host.wait_alarm_set(Host.sync_now())
         if alarm < 0 { return alarm }
     }
     if !stop.is_empty() {
         let call = arr()
         Host.push(call, js("cancel"))
-        let _ = sync("waitUntil", sync("rpc.start", js("RUNS"), js(stop), call))
+        let _ = Host.sync_waitUntil(Host.sync_rpc_start(js("RUNS"), js(stop), call))
     }
     ws_owner(state)
 }
@@ -41,12 +41,12 @@ priv fn ws_bots(state: i32) -> i32 needs { Host } {
 }
 
 priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Host } {
-    let cmd = wait("json", request)
-    if cmd <= 1 || text(sync("typeof", get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
+    let cmd = Host.wait_json(request)
+    if cmd <= 1 || text(Host.sync_typeof(get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
     let state = workspace_state()
     let deciding = field(cmd, "type") == "decide"
     let id = field(cmd, "requestId")
-    let local = sync("local")
+    let local = Host.sync_local()
     if deciding {
         if yes(get(local, "deciding:$id")) { return problem(400, "Decision in progress") }
         put(local, "deciding:$id", flag(true))
@@ -56,7 +56,7 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Host } {
             if field(task, "status") != "waiting" || field(task, "requestId") != id { continue }
             // Retry only the wakeup. A decision can perform a non-repeatable write.
             for attempt in 0..3 {
-                if wait("alarm.set", sync("now")) >= 0 { break }
+                if Host.wait_alarm_set(Host.sync_now()) >= 0 { break }
                 if attempt == 2 {
                     Host.remove(local, "deciding:$id")
                     return problem(503, "Could not schedule approval. Try again.")
@@ -77,21 +77,21 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Host } {
 }
 
 priv fn workspace_fetch(request: i32) -> i32 needs { Host } {
-    let url = sync("url", sync("prop", request, js("url")))
+    let url = Host.sync_url(Host.sync_prop(request, js("url")))
     let path = field(url, "pathname")
     let started = now()
     if path == "/api/diagnostics" { return diagnostics_response() }
     if path == "/api/notifications" { return notifications_fetch(request) }
     if path == "/api/events" {
-        if text(sync("header", request, js("Upgrade"))) != "websocket" { return problem(426, "Expected WebSocket") }
-        let socket = wait("socket.open", ws_revision(workspace_state()))
+        if text(Host.sync_header(request, js("Upgrade"))) != "websocket" { return problem(426, "Expected WebSocket") }
+        let socket = Host.wait_socket_open(ws_revision(workspace_state()))
         if socket >= 0 { record("socket", "ok") }
         return socket
     }
     if path == "/api/mcp" { return ws_mcp(request, field(url, "origin"), started) }
-    if text(sync("prop", request, js("method"))) != "GET" { return ws_command(request, started) }
+    if text(Host.sync_prop(request, js("method"))) != "GET" { return ws_command(request, started) }
     let state = workspace_state()
-    if field(get(url, "params"), "since") == json(get(state, "revision")) { return sync("response", 1, int(204)) }
+    if field(get(url, "params"), "since") == json(get(state, "revision")) { return Host.sync_response(1, int(204), 0) }
     record("sync", "ok")
     ws_owner(state)
 }

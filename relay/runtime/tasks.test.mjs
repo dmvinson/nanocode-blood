@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { load, syncDecision } from '../client/web/view.mjs'
-import { Workspace, Run, context } from './simulation.mjs'
+import { context, simulation } from './simulation.mjs'
+import { clock } from './clock.mjs'
 
 function stream(...parts) {
   return new Response(new ReadableStream({
@@ -22,14 +23,18 @@ function call(body, name, args) {
   return stream({ type: 'function_call', name: tool.name, call_id: name + body.input.length, arguments: JSON.stringify(args) })
 }
 
-function provider(t, respond) {
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    assert.equal(url, 'https://api.openai.com/v1/responses')
-    return respond(JSON.parse(init.body))
-  })
+function timeline() {
+  let serial = 0
+  return { ...clock(1700000000000), uuid: () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}` }
 }
 
-function setup({ fixtures = '1', host = context(), pack } = {}) {
+function setup({ fixtures = '1', host = context(), pack, respond, time = timeline() } = {}) {
+  const providers = { now: time.now, timeout: time.timeout, uuid: time.uuid }
+  if (respond) providers.fetch = async (url, init) => {
+    assert.equal(url, 'https://api.openai.com/v1/responses')
+    return respond(JSON.parse(init.body))
+  }
+  const { Workspace, Run } = simulation(providers)
   const attempts = new Map()
   // Keep the sample workspace and MCP server, but run the live account adapter.
   const env = { CREDENTIALS: { getByName: () => ({ accessToken: () => 'simulation' }) },
@@ -59,8 +64,7 @@ function setup({ fixtures = '1', host = context(), pack } = {}) {
   return { get workspace() { return workspace }, request, restart, attempts, latest: () => [...attempts.values()].at(-1) }
 }
 
-test('a launcher deployment wakes an idle client once and rollback preserves workspace data', async t => {
-  t.mock.method(crypto, 'randomUUID', () => '00000000-0000-4000-8000-000000000001')
+test('a launcher deployment wakes an idle client once and rollback preserves workspace data', async () => {
   const client = setup()
   const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
   const tiles = (state, page = 'apps') => view({ state, page, thread: 'scout' }).rows.filter(r => r.kind === 'tile')
@@ -125,15 +129,12 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
 test('seeded transcript simulation', async t => {
   const wasm = await readFile(new URL('../client/dist/view.wasm', import.meta.url))
   const { default: schedules } = await import('./dist/schedules.wasm')
-  let now, serial, phase, respond
-  provider(t, body => respond(body))
-  t.mock.method(Date, 'now', () => now)
-  t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
-  async function recover(delays, trace) {
+  let phase
+  async function recover(delays, trace, time) {
     let delivery = 0
     let calls = 0
-    const recovery = setup({ pack: () => calls === 2 ? ['Boots', ''] : ['Boots'] })
-    respond = body => {
+    const recovery = setup({ time, respond, pack: () => calls === 2 ? ['Boots', ''] : ['Boots'] })
+    function respond(body) {
       calls++
       const last = body.input.at(-1)
       return last.type === 'function_call_output' ? stream(last.output) : call(body, 'post_note', { text: 'Trip' })
@@ -151,11 +152,11 @@ test('seeded transcript simulation', async t => {
       const due = await object.ctx.storage.getAlarm()
       assert.notEqual(due, null)
       assert.ok(delivery < delays.length)
-      now = Math.max(now, due) + delays[delivery++]
+      time.advance(Math.max(0, due - time.now()) + delays[delivery++])
       await object.ctx.storage.deleteAlarm()
       await object.alarm()
       const state = await request()
-      trace.push(['recovery', now, state.runs, state.messages, state.mcp.requests])
+      trace.push(['recovery', time.now(), state.runs, state.messages, state.mcp.requests])
       return state
     }
     await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
@@ -218,11 +219,9 @@ test('seeded transcript simulation', async t => {
     w.blood_free(output, 4096)
     assert.deepEqual(schedule.turns.map(turn => turn.fault ?? null), ['cancel', 'reassign', 'fail', null])
     const view = await load(wasm)
-    now = 1700000000000
-    serial = 0
+    const time = timeline()
     const trace = [], turns = [], submitted = []
-    const host = setup()
-    respond = ({ input, instructions }) => stream('Reply: ', async () => {
+    const respond = ({ input, instructions }) => stream('Reply: ', async () => {
       const prompt = input.at(-1).content
       const bot = instructions.match(/^You are (.*?),/)[1]
       const turn = turns.find(turn => turn.text === prompt)
@@ -238,6 +237,7 @@ test('seeded transcript simulation', async t => {
       } else turn.expected = 'completed'
       return `${bot}/${prompt}`
     })
+    const host = setup({ time, respond })
     async function check(event) {
       const state = await host.request()
       // Simulate a restarted client that missed every POST reply. Only commands
@@ -263,7 +263,7 @@ test('seeded transcript simulation', async t => {
         keys.push(run.messageId, replies[0]?.id ?? run.id)
       }
       assert.deepEqual(rows.filter(r => r.key && r.kind !== 'compose').map(r => r.key), keys)
-      trace.push([event, now, state.revision, state.runs, state.messages, rows])
+      trace.push([event, time.now(), state.revision, state.runs, state.messages, rows])
       return state
     }
     for (const { fault, dispatch } of schedule.turns) {
@@ -291,7 +291,7 @@ test('seeded transcript simulation', async t => {
       }
       if (!pending.length) break
       const { object, due } = pending[rank % pending.length]
-      now = Math.max(now, due) + delay
+      time.advance(Math.max(0, due - time.now()) + delay)
       await object.ctx.storage.deleteAlarm()
       await object.alarm()
       const state = await check('alarm')
@@ -313,7 +313,7 @@ test('seeded transcript simulation', async t => {
     assert.deepEqual(final.runs.map(r => r.status), Array(4).fill('completed'))
     assert.deepEqual(turns.map(turn => turn.calls), [2, 2, 2, 1])
     phase = 'recovery setup'
-    await recover(schedule.recovery, trace)
+    await recover(schedule.recovery, trace, time)
     return { schedule, trace }
   }
   const seeds = process.env.RELAY_SEED === undefined ? Array.from({ length: 16 }, (_, i) => i + 1) : [Number(process.env.RELAY_SEED)]
@@ -331,11 +331,11 @@ test('seeded transcript simulation', async t => {
   }
 })
 
-test('partial revoke removes echoed replies from bot reads but not the owner transcript', async t => {
+test('partial revoke removes echoed replies from bot reads but not the owner transcript', async () => {
   const inputs = []
-  const { request, workspace, latest } = setup()
+  const { request, workspace, latest } = setup({ respond })
   let search
-  provider(t, body => {
+  function respond(body) {
     const { input } = body
     if (input.at(-1).type === 'function_call_output') {
       search = JSON.parse(input.at(-1).output).messages
@@ -344,7 +344,7 @@ test('partial revoke removes echoed replies from bot reads but not the owner tra
     inputs.push(input)
     if (input.at(-1).content === 'Again') return call(body, 'history_search', { query: 'echo' })
     return stream(`Echo: ${JSON.parse(input[0].content.split('\n')[1]).join(' ')}`)
-  })
+  }
   const send = async text => {
     await request({ type: 'message.send', threadId: 'writer', botId: 'writer', text })
     await workspace.alarm()
@@ -369,10 +369,10 @@ test('partial revoke removes echoed replies from bot reads but not the owner tra
   assert.ok(!next.some(m => m.content.includes(budget.text)))
 })
 
-test('early approval, lost progress and repeated alarm delivery preserve distinct tool steps', async t => {
+test('early approval, lost progress and repeated alarm delivery preserve distinct tool steps', async () => {
   const inputs = []
-  const { workspace, latest, request } = setup({ pack: () => ['Rain shell', 'Map'] })
-  provider(t, body => {
+  const { workspace, latest, request } = setup({ respond, pack: () => ['Rain shell', 'Map'] })
+  function respond(body) {
     const last = body.input.at(-1)
     if (last.type !== 'function_call_output' || last.call_id.startsWith('post_note')) {
       inputs.push(body.input)
@@ -381,7 +381,7 @@ test('early approval, lost progress and repeated alarm delivery preserve distinc
     if (inputs.length === 1) return call(body, 'post_note', { text: 'Trip' })
     if (inputs.length === 2) throw new Error('Provider disconnected after resumed tool')
     return stream(last.output)
-  })
+  }
   await request({ type: 'connect', target: { type: 'fixture' }, name: 'Sample' }, 'mcp')
   const connectionId = (await request()).mcp.connections[0].id
   const grant = { type: 'grant', connectionId, botId: 'scout' }
@@ -418,9 +418,8 @@ test('early approval, lost progress and repeated alarm delivery preserve distinc
   assert.deepEqual(state.pack.map(i => i.label), ['Rain shell', 'Map'])
 })
 
-test('a provider failure before publishing approval leaves the retry cancellable', async t => {
-  const { workspace, latest, request } = setup()
-  provider(t, body => call(body, 'post_note', { text: 'Trip' }))
+test('a provider failure before publishing approval leaves the retry cancellable', async () => {
+  const { workspace, latest, request } = setup({ respond: body => call(body, 'post_note', { text: 'Trip' }) })
   const invoke = workspace.invoke.bind(workspace)
   workspace.invoke = async (...args) => {
     await invoke(...args)
@@ -441,17 +440,15 @@ test('a provider failure before publishing approval leaves the retry cancellable
   assert.equal(cancelled.runs[0].status, 'cancelled')
 })
 
-test('reassignment fences the open stream even when the replacement has the same DM grants', async t => {
-  let now = 1700000000000, serial = 0
-  t.mock.method(Date, 'now', () => now)
-  t.mock.method(crypto, 'randomUUID', () => `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`)
+test('reassignment fences the open stream even when the replacement has the same DM grants', async () => {
+  const time = timeline()
   let opened
-  const { request, workspace, latest } = setup()
-  provider(t, () => stream('Reading', () => {
+  const respond = () => stream('Reading', () => {
     const close = Promise.withResolvers()
     opened.resolve(close.resolve)
     return close.promise
-  }))
+  })
+  const { request, workspace, latest } = setup({ time, respond })
   async function start() {
     await workspace.alarm()
     opened = Promise.withResolvers()
@@ -482,7 +479,7 @@ test('reassignment fences the open stream even when the replacement has the same
   assert.equal(await workspace.claim(old.assignment), null)
   await assert.rejects(old.search(), /Inactive assignment/)
   await assert.rejects(old.weather('Monterey'), /Inactive assignment/)
-  now += 250
+  time.advance(250)
   old.close(' stale')
   await old.done
   // Abort may stop the reader before the last delta. Replay already in-flight RPCs too.
@@ -500,13 +497,13 @@ test('reassignment fences the open stream even when the replacement has the same
   assert.deepEqual(final.messages.slice(sent.messages.length).map(m => m.text), [`Reading ${weather.result}`])
 })
 
-test('connect failure retries the same message; DM handoff receives only the prompt', async t => {
+test('connect failure retries the same message; DM handoff receives only the prompt', async () => {
   const inputs = []
-  const { request, workspace, latest } = setup()
-  provider(t, body => {
+  const { request, workspace, latest } = setup({ respond })
+  function respond(body) {
     inputs.push(body)
     return inputs.length === 1 ? new Response(null, { status: 401 }) : stream('Done')
-  })
+  }
   const attachment = { name: 'plan.txt', type: 'text/plain', data: btoa('private') }
   await request({ type: 'bot.update', botId: 'scout', name: 'Scout', instructions: 'Be brief', model: 'gpt-5' })
   const prior = await request({ type: 'message.send', threadId: 'scout', botId: 'scout', text: 'Private' })
@@ -547,15 +544,15 @@ test('connect failure retries the same message; DM handoff receives only the pro
   ])
 })
 
-test('group retry orders late replies by prompt and excludes later turns and private DMs', async t => {
+test('group retry orders late replies by prompt and excludes later turns and private DMs', async () => {
   const inputs = []
-  const { request, workspace, latest } = setup()
-  provider(t, ({ input }) => {
+  const { request, workspace, latest } = setup({ respond })
+  function respond({ input }) {
     const prompt = input.at(-1).content
     inputs.push(input)
     if (prompt === 'retry me' && !inputs.slice(0, -1).some(i => i.at(-1).content === prompt)) throw new Error('offline')
     return stream(`reply to ${prompt}`)
-  })
+  }
   const send = async (text, botId = 'scout', threadId = 'big-sur') => {
     await request({ type: 'message.send', threadId, botId, text })
     await workspace.alarm()
@@ -579,13 +576,13 @@ test('group retry orders late replies by prompt and excludes later turns and pri
   ])
 })
 
-test('shared memory is separate from history and revocation removes it on the next claim', async t => {
+test('shared memory is separate from history and revocation removes it on the next claim', async () => {
   const inputs = []
-  const { request, workspace, latest } = setup()
-  provider(t, ({ input }) => {
+  const { request, workspace, latest } = setup({ respond })
+  function respond({ input }) {
     inputs.push(input)
     return stream('ok')
-  })
+  }
   const { memories } = await request()
   for (const type of ['memory.share', 'memory.revoke']) {
     await request({ type, memoryId: 'shortlist', botId: 'writer' })

@@ -13,14 +13,14 @@ export function journey(step, view) {
     const { action, selected, recipients, detail } = view({ state, page, thread }).rows.find(r => r.kind === kind)
     return { action, kind, selected, recipients, detail }
   }
-  const submit = input => step({ event: 'submit', ...input })
+  const submit = (input, effect) => step({ event: 'submit', ...input }, effect)
   const group = { ...row('new', 'group'), bots, text: 'Team' }
   assert.equal(step({ event: 'ready', ...group }).ready, false)
   const one = step({ event: 'select', bots, toggle: 'writer' })
   const both = step({ event: 'select', bots, members: one.members, toggle: 'scout' })
   assert.deepEqual(both.members, bots)
   assert.deepEqual(step({ event: 'select', bots, members: both.members, toggle: 'writer' }).members, ['scout'])
-  const created = submit({ ...group, members: [...both.members, 'gone', 'writer'] })
+  const created = submit({ ...group, members: [...both.members, 'gone', 'writer'] }, 'request')
   assert.deepEqual(created.command, { type: 'group.create', name: 'Team', botIds: bots })
   const opened = step({ event: 'complete', ...group, page: 'new', known: ['scout'], rooms: ['scout', 'team'],
     accepted: true, submitted: group, current: group })
@@ -28,8 +28,8 @@ export function journey(step, view) {
   state.threads.push({ id: opened.open, name: 'Team', botIds: created.command.botIds })
   const compose = row('chat', 'compose', opened.open)
   const recipient = step({ event: 'select', recipients: compose.recipients, recipient: 'writer' }).recipient
-  assert.equal(submit({ ...compose, recipient, text: '\u2003' }).effect, 'none')
-  assert.deepEqual(submit({ ...compose, recipient, text: ' hi ' }).command,
+  submit({ ...compose, recipient, text: '\u2003' }, 'none')
+  assert.deepEqual(submit({ ...compose, recipient, text: ' hi ' }, 'send').command,
     { type: 'message.send', threadId: 'team', botId: 'writer', text: ' hi ' })
   // Restore after membership changes. A stale selection must not address a removed bot.
   state.threads[1].botIds = ['scout']
@@ -94,6 +94,6 @@ export function journey(step, view) {
     }
   }
   const disconnect = { kind: 'mcp', action: { type: 'disconnect', connectionId: 'demo' } }
-  assert.equal(submit(disconnect).effect, 'confirm')
-  assert.equal(submit({ ...disconnect, confirmed: true }).effect, 'mcp')
+  submit(disconnect, 'confirm')
+  submit({ ...disconnect, confirmed: true }, 'mcp')
 }

@@ -1,5 +1,27 @@
 namespace relay.view
 
+@derive(Copy, Eq, std.Json)
+priv enum TransportCapability {
+    @std.Json(rename: "accept") Accept,
+    @std.Json(rename: "apply") Apply,
+    @std.Json(rename: "check") Check,
+    @std.Json(rename: "clear") Clear,
+    @std.Json(rename: "close") Close,
+    @std.Json(rename: "connect") Connect,
+    @std.Json(rename: "decode") Decode,
+    @std.Json(rename: "fail") Fail,
+    @std.Json(rename: "hint") Hint,
+    @std.Json(rename: "redirect") Redirect,
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "reload") Reload,
+    @std.Json(rename: "request") Request,
+    @std.Json(rename: "save") Save,
+    @std.Json(rename: "schedule") Schedule,
+    @std.Json(rename: "signOut") SignOut,
+    @std.Json(rename: "snapshot") Snapshot,
+    @std.Json(rename: "stop") Stop,
+}
+
 // The revision and receipt decisions come from relay_sync. Never send credentials,
 // draft contents or a second copy of the workspace through this projection.
 @derive(Copy, std.Json)
@@ -40,20 +62,20 @@ priv struct TransportInput {
 }
 @derive(std.Json)
 priv struct TransportEffect {
-    effect: str, path: str = "", ms: i32 = 0, exclusive: bool = false, chat: bool = false,
+    effect: TransportCapability, path: str = "", ms: i32 = 0, exclusive: bool = false, chat: bool = false,
     notice: str = "", feedback: str = "", route: str = "", unchanged: bool = false,
     wake: bool = false, target: i64 = -1, ready: bool = false, timeout: i32 = 0,
 }
 
 priv fn transportRelease(req: TransportInput, uncertain: str) -> TransportEffect {
-    let stop = TransportEffect { effect: "stop" }
+    let stop = TransportEffect { effect: TransportCapability.Stop }
     if req.status < 200 || req.status >= 300 || req.next.len() != 64 { return stop }
     for i in 0..req.next.len() {
         let c = req.next.byte(i)
         if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return stop }
     }
     if req.release == req.next {
-        if req.lastTarget == req.release { return TransportEffect { effect: "clear" } }
+        if req.lastTarget == req.release { return TransportEffect { effect: TransportCapability.Clear } }
         return stop
     }
     if req.lastTarget == req.next || req.lastFrom == req.next || !req.idle || req.current < 0 ||
@@ -64,14 +86,14 @@ priv fn transportRelease(req: TransportInput, uncertain: str) -> TransportEffect
         if d.key.starts_with("recipient:") || (d.key.starts_with("compose:") && !d.text) { continue }
         return stop
     }
-    if !req.refreshed { return TransportEffect { effect: "refresh" } }
+    if !req.refreshed { return TransportEffect { effect: TransportCapability.Refresh } }
     if !req.ok { return stop }
-    TransportEffect { effect: "save" }
+    TransportEffect { effect: TransportCapability.Save }
 }
 
 priv fn transport(req: TransportInput) -> TransportEffect {
     let uncertain = "Could not confirm this change. Check your connection and try again."
-    let stop = TransportEffect { effect: "stop" }
+    let stop = TransportEffect { effect: TransportCapability.Stop }
     if req.signedOut || (req.event == .Failure && req.cancelled && !req.command) { return stop }
     match req.event {
         .Begin => {
@@ -79,68 +101,68 @@ priv fn transport(req: TransportInput) -> TransportEffect {
             let exclusive = req.command && !(req.apple && chat)
             if exclusive && req.busy {
                 if req.apple { return stop }
-                return TransportEffect { effect: "stop", feedback: "notice", notice: "Another change is saving. Try again in a moment." }
+                return TransportEffect { effect: TransportCapability.Stop, feedback: "notice", notice: "Another change is saving. Try again in a moment." }
             }
             let path = if req.mcp { "/api/mcp" } else if req.command { "/api/command" }
                 else if req.current >= 0 { "/api/state?since=${req.current}" } else { "/api/state" }
-            TransportEffect { effect: "request", path: path, exclusive: exclusive, chat: chat,
+            TransportEffect { effect: TransportCapability.Request, path: path, exclusive: exclusive, chat: chat,
                 ms: if req.mcp { 90000 } else { 20000 } }
         },
         .Response | .Failure => {
             if req.plan.signOut {
-                return TransportEffect { effect: "signOut", notice: if req.apple { req.message.clone() } else { "Sign in and reload Relay." } }
+                return TransportEffect { effect: TransportCapability.SignOut, notice: if req.apple { req.message.clone() } else { "Sign in and reload Relay." } }
             }
             let response = req.event == TransportEvent.Response
             let ok = req.status >= 200 && req.status < 300
             if response && req.status != 204 && !req.body && !(req.apple && req.mcp && ok) {
-                return TransportEffect { effect: if req.status == 200 && !req.mcp { "snapshot" } else { "decode" } }
+                return TransportEffect { effect: if req.status == 200 && !req.mcp { TransportCapability.Snapshot } else { TransportCapability.Decode } }
             }
             let feedback = if !req.apple && !req.command && req.current < 0 && req.status != 204 { "clearAll" }
                 else if (req.status != 204 && (req.command || req.current < 0)) || req.pollFailed { "clear" }
                 else if !req.command { "recover" } else { "" }
             if response && ok && req.status != 204 && req.mcp {
                 if req.redirect && !req.apple {
-                    if req.protocol != "https:" { return TransportEffect { effect: "fail", feedback: "notice", notice: "Expected a secure OAuth URL." } }
-                    return TransportEffect { effect: "redirect", feedback: feedback }
+                    if req.protocol != "https:" { return TransportEffect { effect: TransportCapability.Fail, feedback: "notice", notice: "Expected a secure OAuth URL." } }
+                    return TransportEffect { effect: TransportCapability.Redirect, feedback: feedback }
                 }
-                return TransportEffect { effect: "refresh", feedback: feedback }
+                return TransportEffect { effect: TransportCapability.Refresh, feedback: feedback }
             }
             if req.plan.accepted {
-                if !response || !ok { return TransportEffect { effect: "accept" } }
-                return TransportEffect { effect: if req.plan.apply { "apply" } else { "accept" },
+                if !response || !ok { return TransportEffect { effect: TransportCapability.Accept } }
+                return TransportEffect { effect: if req.plan.apply { TransportCapability.Apply } else { TransportCapability.Accept },
                     feedback: feedback, unchanged: req.status == 204 && !req.command }
             }
             if !req.apple && !req.command {
-                return TransportEffect { effect: "fail", feedback: "syncError", notice: "Unable to refresh Relay. Retrying…" }
+                return TransportEffect { effect: TransportCapability.Fail, feedback: "syncError", notice: "Unable to refresh Relay. Retrying…" }
             }
             let poll = req.apple && (!req.command || (req.chat && (!response || req.status == 200 || req.status == 204)))
-            if poll && !req.pollFailed && req.hasNotice { return TransportEffect { effect: "fail" } }
+            if poll && !req.pollFailed && req.hasNotice { return TransportEffect { effect: TransportCapability.Fail } }
             let lost = req.errorName == "TypeError" || req.errorName == "SyntaxError" ||
                 req.errorName == "TimeoutError" || req.message == "Unexpected workspace data"
             let message = if !req.apple && (if response { ok } else { lost }) { uncertain }
                 else if !req.apple && response && req.op == "connect" { "Could not connect. Check your server and authentication." }
                 else if req.message == "" { "Unable to sync" } else { req.message.clone() }
-            TransportEffect { effect: "fail", feedback: if poll { "poll" } else { "notice" }, notice: message }
+            TransportEffect { effect: TransportCapability.Fail, feedback: if poll { "poll" } else { "notice" }, notice: message }
         },
-        .Refresh => if req.refreshing { stop } else { TransportEffect { effect: "refresh" } },
-        .Poll => if req.plan.signOut { stop } else { TransportEffect { effect: "schedule", ms: req.plan.pollMs, ready: req.ok && !req.plan.refresh } },
+        .Refresh => if req.refreshing { stop } else { TransportEffect { effect: TransportCapability.Refresh } },
+        .Poll => if req.plan.signOut { stop } else { TransportEffect { effect: TransportCapability.Schedule, ms: req.plan.pollMs, ready: req.ok && !req.plan.refresh } },
         .Subscribe => {
             let local = req.hostname == "localhost" || req.hostname == "127.0.0.1"
             if !req.available || (req.apple && req.protocol != "https:" && !local) { return stop }
-            TransportEffect { effect: "connect", path: "/api/events", route: if req.protocol == "https:" { "wss" } else { "ws" } }
+            TransportEffect { effect: TransportCapability.Connect, path: "/api/events", route: if req.protocol == "https:" { "wss" } else { "ws" } }
         },
         .Hint => {
-            if req.revision < 0 || req.revision > 9007199254740991 || req.plan.signOut { return TransportEffect { effect: "close" } }
-            TransportEffect { effect: "hint", target: req.plan.target, wake: req.plan.refresh }
+            if req.revision < 0 || req.revision > 9007199254740991 || req.plan.signOut { return TransportEffect { effect: TransportCapability.Close } }
+            TransportEffect { effect: TransportCapability.Hint, target: req.plan.target, wake: req.plan.refresh }
         },
-        .Close => if req.plan.signOut { stop } else { TransportEffect { effect: "schedule", ms: req.plan.reconnectMs, wake: true } },
+        .Close => if req.plan.signOut { stop } else { TransportEffect { effect: TransportCapability.Schedule, ms: req.plan.reconnectMs, wake: true } },
         .Check => {
             if req.checking || req.hidden { return stop }
             let local = req.hostname == "localhost" || req.hostname == "127.0.0.1"
-            TransportEffect { effect: "check", path: "/release.txt", timeout: 10000, ms: if local { 2000 } else { 60000 } }
+            TransportEffect { effect: TransportCapability.Check, path: "/release.txt", timeout: 10000, ms: if local { 2000 } else { 60000 } }
         },
         .Release => transportRelease(req, uncertain),
-        .Saved => if req.ok { TransportEffect { effect: "reload" } } else { stop },
+        .Saved => if req.ok { TransportEffect { effect: TransportCapability.Reload } } else { stop },
     }
 }
 

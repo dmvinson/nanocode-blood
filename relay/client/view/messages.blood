@@ -1,5 +1,14 @@
 namespace relay.view
 
+@derive(Copy, Eq, std.Json)
+priv enum MessagesCapability {
+    @std.Json(rename: "clipboard") Clipboard,
+    @std.Json(rename: "draft") Draft,
+    @std.Json(rename: "label") Label,
+    @std.Json(rename: "notice") Notice,
+    @std.Json(rename: "share") Share,
+}
+
 @derive(Copy, std.Json)
 priv enum MessagesEvent {
     @std.Json(rename: "quote") Quote,
@@ -11,20 +20,20 @@ priv enum MessagesEvent {
 @derive(std.Json)
 priv struct MessageInput { event: MessagesEvent, text: str = "", draft: str = "", ok: bool = false }
 @derive(std.Json)
-priv struct MessageEffect { effect: str, value: str, delay: u64 = 0 }
+priv struct MessageEffect { effect: MessagesCapability, value: str, delay: u64 = 0 }
 
 priv fn message_effect(req: MessageInput) -> MessageEffect {
     let prefix = if req.draft.is_empty() { "" } else { "${req.draft}\n" }
     match req.event {
         .Quote => {
             let quote = req.text.replace("\n", "\n> ")
-            MessageEffect { effect: "draft", value: "${prefix}> ${quote}\n\n" }
+            MessageEffect { effect: MessagesCapability.Draft, value: "${prefix}> ${quote}\n\n" }
         },
-        .Edit => MessageEffect { effect: "draft", value: "${prefix}${req.text}" },
-        .Copy => MessageEffect { effect: "clipboard", value: req.text.clone() },
-        .Share => MessageEffect { effect: "share", value: req.text.clone() },
-        .Clipboard => if req.ok { MessageEffect { effect: "label", value: "Copied", delay: 1600 } }
-            else { MessageEffect { effect: "notice", value: "Clipboard unavailable. Select the message text to copy it." } },
+        .Edit => MessageEffect { effect: MessagesCapability.Draft, value: "${prefix}${req.text}" },
+        .Copy => MessageEffect { effect: MessagesCapability.Clipboard, value: req.text.clone() },
+        .Share => MessageEffect { effect: MessagesCapability.Share, value: req.text.clone() },
+        .Clipboard => if req.ok { MessageEffect { effect: MessagesCapability.Label, value: "Copied", delay: 1600 } }
+            else { MessageEffect { effect: MessagesCapability.Notice, value: "Clipboard unavailable. Select the message text to copy it." } },
     }
 }
 

@@ -17,7 +17,7 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
     let request = obj()
     if deciding {
         request = kv("mcp:request:${field(cmd, "requestId")}")
-        if request <= 1 || text(sync("typeof", get(cmd, "approve"))) != "boolean" {
+        if request <= 1 || text(Host.sync_typeof(get(cmd, "approve"))) != "boolean" {
             return mcp_error("Not a pending request")
         }
     } else {
@@ -50,14 +50,14 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
         if !prior.is_empty() {
             let saved = kv("mcp:request:${prior}")
             if field(saved, "connectionId") != id || field(saved, "botId") != bot || field(saved, "tool") != tool ||
-                !mcp_subset(get(saved, "memoryIds"), memories) || !yes(sync("equal", get(saved, "args"), args)) {
+                !mcp_subset(get(saved, "memoryIds"), memories) || !yes(Host.sync_equal(get(saved, "args"), args)) {
                 return mcp_error("Invocation changed during recovery")
             }
             return mcp_reply(saved)
         }
     }
     if args == 0 { return mcp_error("Invalid tool arguments") }
-    let valid = sync("schema", get(spec, "inputSchema"), args)
+    let valid = Host.sync_schema(get(spec, "inputSchema"), args)
     if valid < 0 || !yes(valid) { return mcp_error("Invalid tool arguments") }
     if !invocationKey.is_empty() { save(ledger, get(request, "id")) }
     let key = "mcp:request:${field(request, "id")}"
@@ -95,9 +95,9 @@ priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, t
     // Serialize token rotation per connection. Revocation never joins this queue.
     let queue = mcp_local("mcpQueue")
     let previous = get(queue, id)
-    let ticket = sync("deferred")
+    let ticket = Host.sync_deferred()
     put(queue, id, ticket)
-    if previous > 1 { let _ = wait("settle", get(previous, "promise")) }
+    if previous > 1 { let _ = Host.wait_settle(get(previous, "promise")) }
     let target = kv("mcp:target:${id}")
     let reply = if !mcp_available(target) { mcp_error("Server unavailable in this workspace") } else {
         let result = if kind == "refresh" { mcp_refresh(id, target) }
@@ -106,7 +106,7 @@ priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, t
         if kv("mcp:connection:${id}") > 1 { save("mcp:target:${id}", target) }
         result
     }
-    if yes(sync("same", get(queue, id), ticket)) { Host.remove(queue, id) }
-    let _ = sync("resolve", ticket)
+    if yes(Host.sync_same(get(queue, id), ticket)) { Host.remove(queue, id) }
+    let _ = Host.sync_resolve(ticket, 0)
     reply
 }
