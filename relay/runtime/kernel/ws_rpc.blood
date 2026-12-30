@@ -1,32 +1,32 @@
 namespace relay.kernel
 
-priv fn ws_current(a: i32) -> i32 needs { Host } {
-    ws_bit(field(kv(field(a, "id")), "attempt") == field(a, "attempt"))
+priv fn ws_current(a: i32) -> bool needs { Values, StorageRead } {
+    field(kv(field(a, "id")), "attempt") == field(a, "attempt")
 }
 
-priv fn ws_advance(state: i32, a: i32, event: i32) -> i32 needs { Host } {
+priv fn ws_advance(state: i32, a: i32, event: WsAction) -> i32 needs { Values, StorageRead } {
     let task = ws_find(get(state, "runs"), field(a, "id"))
-    let dest = transition(ws_status(task), event, ws_current(a))
-    if task == 0 || dest < 0 { return 0 }
+    let dest = transition(read_status<RunStatus>(task), event, ws_current(a))
+    if dest is .None { return 0 }
     task
 }
 
-priv fn ws_tools(bot: str) -> i32 needs { Host } {
+priv fn ws_tools(bot: str) -> i32 needs { Values, StorageRead, Environment } {
     let tools = arr()
     let connections = get(mcp_snapshot(), "connections")
-    for i in 0..Host.length(connections).to_u64() {
-        let connection = Host.at(connections, i.to_i32())
+    for i in 0..Values.length(connections).to_u64() {
+        let connection = Values.at(connections, i.to_i32())
         let available = get(connection, "tools")
         let grants = get(connection, "grants")
-        for j in 0..Host.length(available).to_u64() {
-            let tool = Host.at(available, j.to_i32())
-            for k in 0..Host.length(grants).to_u64() {
-                let grant = Host.at(grants, k.to_i32())
+        for j in 0..Values.length(available).to_u64() {
+            let tool = Values.at(available, j.to_i32())
+            for k in 0..Values.length(grants).to_u64() {
+                let grant = Values.at(grants, k.to_i32())
                 if field(grant, "botId") != bot || field(grant, "tool") != field(tool, "name") { continue }
-                let copy = Host.sync_assign(obj(), tool)
+                let copy = Values.sync_assign(obj(), tool)
                 put(copy, "connectionId", get(connection, "id"))
                 put(copy, "connection", get(connection, "name"))
-                Host.push(tools, copy)
+                Values.push(tools, copy)
                 break
             }
         }
@@ -34,30 +34,30 @@ priv fn ws_tools(bot: str) -> i32 needs { Host } {
     tools
 }
 
-priv fn ws_revoked(ids: i32, grants: i32) -> bool needs { Host } {
-    for i in 0..Host.length(ids).to_u64() {
-        let id = text(Host.at(ids, i.to_i32()))
+priv fn ws_revoked(ids: i32, grants: i32) -> bool needs { Values } {
+    for i in 0..Values.length(ids).to_u64() {
+        let id = text(Values.at(ids, i.to_i32()))
         let found = false
-        for j in 0..Host.length(grants).to_u64() {
-            if text(Host.at(grants, j.to_i32())) == id { found = true; break }
+        for j in 0..Values.length(grants).to_u64() {
+            if text(Values.at(grants, j.to_i32())) == id { found = true; break }
         }
         if !found { return true }
     }
     false
 }
 
-priv fn workspace_claim(a: i32) -> i32 needs { Host } {
+priv fn workspace_claim(a: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let state = workspace_state()
     let id = field(a, "id")
-    let recovering = field(ws_find(get(state, "runs"), id), "status") == "running"
-    let task = ws_advance(state, a, 1)
+    let task = ws_advance(state, a, .Start)
+    let recovering = read_status<RunStatus>(task) == .Some(.Running)
     record("claim", if task == 0 { "stale" } else if recovering { "recovered" } else { "started" }, a)
     if task == 0 { return 1 }
     checkpoint()
     let messages = get(state, "messages")
     let mid = field(task, "messageId")
     let origin = ws_index(messages, mid)
-    let message = Host.at(messages, origin)
+    let message = Values.at(messages, origin)
     let thread = field(task, "threadId")
     let bot_id = field(task, "botId")
     let context = context_for(state, thread, bot_id)
@@ -79,9 +79,9 @@ priv fn workspace_claim(a: i32) -> i32 needs { Host } {
     let bot = ws_find(get(state, "bots"), bot_id)
     // Group membership does not confer private tool grants.
     let tools = if thread == bot_id { ws_tools(bot_id) } else { arr() }
-    if member && Host.length(history) > 0 {
+    if member && Values.length(history) > 0 {
         let extra = history_tools()
-        for i in 0..Host.length(extra).to_u64() { Host.push(tools, Host.at(extra, i.to_i32())) }
+        for i in 0..Values.length(extra).to_u64() { Values.push(tools, Values.at(extra, i.to_i32())) }
     }
     let input = obj()
     put(input, "bot", get(bot, "name"))
@@ -95,27 +95,27 @@ priv fn workspace_claim(a: i32) -> i32 needs { Host } {
         let file = get(message, "attachment")
         if file > 1 { put(file, "data", kv("file:$mid")) }
         put(input, "attachment", file)
-        if saved > 1 { let _ = Host.sync_assign(input, saved) }
+        if saved > 1 { let _ = Values.sync_assign(input, saved) }
     }
     input
 }
 
-priv fn workspace_progress(a: i32, body: i32) -> i32 needs { Host } {
+priv fn workspace_progress(a: i32, body: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let state = workspace_state()
-    let task = ws_advance(state, a, 4)
+    let task = ws_advance(state, a, .Progress)
     if task == 0 { return flag(false) }
     put(task, "text", body)
     ws_run_commit(state, field(task, "id"), .Progress)
     flag(true)
 }
 
-priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Host } {
+priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let state = workspace_state()
-    let task = ws_advance(state, a, 4)
-    if task == 0 { return -Host.sync_error(js("Inactive assignment")) }
+    let task = ws_advance(state, a, .Progress)
+    if task == 0 { return host_error("Inactive assignment") }
     let context = context_for(state, field(task, "threadId"), field(task, "botId"))
     if context < 0 { return context }
-    if !yes(get(context, "member")) { return -Host.sync_error(js("History unavailable")) }
+    if !yes(get(context, "member")) { return host_error("History unavailable") }
     let result = recall_for(state, context, task, name, args)
     if result < 0 { return result }
     let reply = obj()
@@ -125,10 +125,10 @@ priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Host } {
     reply
 }
 
-priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Host } {
+priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let state = workspace_state()
-    let task = ws_advance(state, a, 4)
-    if task == 0 || field(task, "threadId") != field(task, "botId") { return -Host.sync_error(js("Inactive assignment")) }
+    let task = ws_advance(state, a, .Progress)
+    if task == 0 || field(task, "threadId") != field(task, "botId") { return host_error("Inactive assignment") }
     // Fence cancellation through the gap between pending invocation and publication.
     let id = field(task, "id")
     save("invoking:$id", flag(true))
@@ -146,7 +146,7 @@ priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i3
         drop_key("invoking:$id")
         record("tool", "failed", a, now() - started)
         if reply < 0 { return reply }
-        return -Host.sync_error(js("Missing tool response"))
+        return host_error("Missing tool response")
     }
     let status = field(request, "status")
     if status != "pending" { drop_key("invoking:$id") }
@@ -158,64 +158,62 @@ priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i3
     result
 }
 
-priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Host } {
+priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Values, Plugins, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
     let state = workspace_state()
     let id = field(a, "id")
     let task = ws_find(get(state, "runs"), id)
     let approval_data = get(output, "approval")
-    let dest = publish(ws_status(task), ws_current(a), ws_bit(yes(approval_data)),
-        ws_bit(yes(Host.sync_same(get(task, "requestId"), get(approval_data, "requestId")))), ws_bit(yes(get(output, "failed"))))
-    if task == 0 || dest < 0 {
-        record("publish", "stale", a)
-        if dest == -2 { return Host.wait_alarm_set(Host.sync_now()) }
-        return 0
+    let (action, status) = match publish(read_status<RunStatus>(task), ws_current(a), yes(approval_data),
+        yes(Values.sync_same(get(task, "requestId"), get(approval_data, "requestId"))), yes(get(output, "failed"))) {
+        .Stale => { record("publish", "stale", a); return 0 },
+        .Rearm => { record("publish", "stale", a); return Schedule.wait_alarm_set(Clock.sync_now()) },
+        .Commit(event, dest) => (event, dest),
     }
-    let status = ws_status_name(dest)
     if yes(recovered) { record("publish", "recovered", a) }
     let timing = get(output, "timing")
     if timing > 1 {
-        let start = Host.numeric(get(timing, "start"))
-        let end = Host.numeric(get(timing, "end"))
+        let start = Values.numeric(get(timing, "start"))
+        let end = Values.numeric(get(timing, "end"))
         if get(timing, "first") != 0 {
-            let first = Host.numeric(get(timing, "first"))
+            let first = Values.numeric(get(timing, "first"))
             record("firstDelta", "ok", a, first - start, first)
         }
         if yes(get(timing, "lostProgress")) { record("progress", "uncertain", a) }
-        record("provider", if yes(get(timing, "connect")) { "connect" } else { status.clone() }, a, end - start, end)
+        record("provider", if yes(get(timing, "connect")) { "connect" } else { ws_status_name(status) }, a, end - start, end)
     }
     drop_key("invoking:$id")
     let pack = ws_fixtures() && yes(get(output, "pack"))
     let body = get(output, "text")
     let code = get(output, "code")
-    if status == "completed" && pack {
+    if status == .Completed && pack {
         let cmd = obj()
         setstr(cmd, "type", "pack.create")
         put(cmd, "items", get(output, "items"))
         if app_apply(state, cmd) < 0 {
-            status = ws_status_name(transition(ws_status(task), 6, 1))
+            action = .Fail
+            status = .Failed
             body = js("Could not create the packing list. Try again.")
             code = 0
         }
     }
     put(task, "text", body)
-    if status == "waiting" {
+    if status == .Waiting {
         put(task, "requestId", get(approval_data, "requestId"))
         save("pending:$id", approval_data)
     } else { put(task, "code", code) }
-    if status == "completed" {
+    if status == .Completed {
         drop_key("resume:$id")
         let message = ws_message(state, uuid(), get(task, "threadId"), get(task, "botId"), body)
         put(message, "replyTo", get(task, "messageId"))
         let ids = get(task, "memoryIds")
-        if Host.length(ids) > 0 { put(message, "memoryIds", ids) }
+        if Values.length(ids) > 0 { put(message, "memoryIds", ids) }
         if pack { setstr(message, "app", "pack") }
-        Host.remove(task, "memoryIds")
+        Values.remove(task, "memoryIds")
     }
-    let action: WsAction = if status == "waiting" { .Wait } else if status == "completed" { .Complete } else { .Fail }
     ws_run_commit(state, id, action)
-    record("publish", status, a)
+    record("publish", ws_status_name(status), a)
     checkpoint()
-    if status == "waiting" { return Host.wait_alarm_set(Host.sync_now()) }
-    if status == "completed" { let _ = Host.sync_background(js("notify"), get(task, "threadId"), a) }
+    if status == .Waiting { return Schedule.wait_alarm_set(Clock.sync_now()) }
+    if status == .Completed { let _ = Schedule.sync_background(js("notify"), get(task, "threadId"), a) }
     0
 }

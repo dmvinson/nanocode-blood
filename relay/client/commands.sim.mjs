@@ -23,12 +23,14 @@ export async function exercise(world, view, record) {
     assert.ok(row, `${page} did not offer ${type}`)
     const { command, effect } = submit(state, row, { clientId: world.uuid(), ...fields })
     const before = state.revision
+    let reply
     if (effect === 'mcp') {
-      await request('mcp', command)
+      reply = await request('mcp', command)
       state = await request('state')
     } else state = await request('command', command)
     assert.ok(state.revision > before, `${type} did not advance the workspace`)
     record(type, state, input)
+    return reply
   }
 
   await act('new', 'bot.create', { text: 'Guide', model: 'gpt-5' })
@@ -86,10 +88,17 @@ export async function exercise(world, view, record) {
   await act('inspect', 'refresh')
   tool = 'post_note'
   await act('inspect', 'grant', { mode: 'ask' })
+  const ids = []
   for (const approve of [false, true]) {
-    await act('inspect', 'call', { text: '{"text":"Only a fixture"}' })
-    await act('approvals', 'decide', {}, r => r.action.approve === approve)
-    assert.equal(state.mcp.requests.at(-1).status, approve ? 'completed' : 'rejected')
+    const { request: { id } } = await act('inspect', 'call', { text: '{"text":"Only a fixture"}' })
+    ids.push(id)
+    assert.deepEqual(state.mcp.requests.map(r => r.id), ids)
+    const rows = view({ state, thread, page: 'approvals' }).rows
+    assert.deepEqual(rows.filter(r => r.kind === 'info' && ids.includes(r.key)).map(r => r.key), ids.toReversed())
+    await act('approvals', 'decide', {}, r => r.action.requestId === id && r.action.approve === approve)
+    assert.equal(state.mcp.requests.find(r => r.id === id).status, approve ? 'completed' : 'rejected')
+    await restart()
+    assert.deepEqual(await request('state'), state)
   }
   tool = ''
   await act('inspect', 'disconnect', { confirmed: true })

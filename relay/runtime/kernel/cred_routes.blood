@@ -1,7 +1,7 @@
 namespace relay.kernel
 
-priv fn credentials_init() -> i32 needs { Host } {
-    if yes(Host.sync_isLocal()) { put(Host.sync_local(), "session", kv("local-session")) }
+priv fn credentials_init() -> i32 needs { Values, StorageRead, StorageWrite, ActorState } {
+    if yes(ActorState.sync_isLocal()) { put(ActorState.sync_local(), "session", kv("local-session")) }
     // Legacy grants lack a verified subject. Retain only an issued client ID.
     let legacy = kv("grant")
     if yes(legacy) {
@@ -16,36 +16,36 @@ priv fn credentials_init() -> i32 needs { Host } {
     0
 }
 
-priv fn credentials_key(provider: i32) -> i32 needs { Host } {
+priv fn credentials_key(provider: i32) -> i32 needs { Values, StorageRead } {
     let name = text(provider)
     let value = kv("key:${name}")
     if value == 0 { 1 } else { value }
 }
 
-priv fn credentials_reject(provider: i32, key: i32) -> i32 needs { Host } {
+priv fn credentials_reject(provider: i32, key: i32) -> i32 needs { Values, StorageRead, StorageWrite } {
     let name = text(provider)
-    if yes(Host.sync_same(kv("key:${name}"), key)) { drop_key("key:${name}") }
+    if yes(Values.sync_same(kv("key:${name}"), key)) { drop_key("key:${name}") }
     0
 }
 
-priv fn cred_reply(body: i32, status: i32 = 200) -> i32 needs { Host } {
+priv fn cred_reply(body: i32, status: i32 = 200) -> i32 needs { Values } {
     let headers = obj()
     setstr(headers, "cache-control", "no-store")
-    Host.sync_response_json(body, int(status), headers)
+    Values.sync_response_json(body, int(status), headers)
 }
 
-priv fn cred_error(status: i32, message: str) -> i32 needs { Host } {
+priv fn cred_error(status: i32, message: str) -> i32 needs { Values } {
     let body = obj()
     setstr(body, "error", message)
     cred_reply(body, status)
 }
 
-priv fn cred_login() -> i32 needs { Host } {
-    let verifier = Host.sync_randomUrl(int(32))
+priv fn cred_login() -> i32 needs { Values, Clock, Entropy, StorageRead, StorageWrite } {
+    let verifier = Entropy.sync_randomUrl(int(32))
     if verifier < 0 { return verifier }
-    let state = Host.sync_uuid()
-    let nonce = Host.sync_uuid()
-    let challenge = Host.wait_sha256Url(verifier)
+    let state = Entropy.sync_uuid()
+    let nonce = Entropy.sync_uuid()
+    let challenge = Values.wait_sha256Url(verifier)
     if challenge < 0 { return challenge }
     let saved = kv("device")
     let device = if saved <= 1 { uuid() } else { text(saved) }
@@ -63,13 +63,13 @@ priv fn cred_login() -> i32 needs { Host } {
     put(params, "code_challenge", challenge)
     setstr(params, "code_challenge_method", "S256")
     if !yes(registration) { setstr(params, "agent_name_hint", "Relay") }
-    let query = text(Host.sync_encodeForm(params))
+    let query = text(Values.sync_encodeForm(params))
     let pending = obj()
     put(pending, "state", state)
     put(pending, "nonce", nonce)
     put(pending, "verifier", verifier)
     put(pending, "registration", registration)
-    put(pending, "expires", Host.number(now() + 600000.0))
+    put(pending, "expires", Values.number(now() + 600000.0))
     save("device", js(device))
     save("pending", pending)
     let body = obj()
@@ -78,30 +78,30 @@ priv fn cred_login() -> i32 needs { Host } {
 }
 
 // Called under blockConcurrencyWhile. Only a matching state consumes the attempt.
-priv fn credentials_callback(body: i32) -> i32 needs { Host } {
+priv fn credentials_callback(body: i32) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Streams } {
     let raw = get(body, "url")
     let url = text(raw)
     let pending = kv("pending")
     let nonce = get(pending, "nonce")
     let invalid = "Invalid ChatGPT callback"
-    if !yes(nonce) || Host.numeric(get(pending, "expires")) <= now() ||
+    if !yes(nonce) || Values.numeric(get(pending, "expires")) <= now() ||
         !url.starts_with("http://127.0.0.1:1455/auth/callback?") || url.contains("#") { return cred_error(400, invalid) }
-    let states = Host.sync_paramsAll(raw, js("state"))
-    if states <= 1 || Host.length(states) != 1 || !yes(Host.sync_same(Host.at(states, 0), get(pending, "state"))) {
+    let states = Values.sync_paramsAll(raw, js("state"))
+    if states <= 1 || Values.length(states) != 1 || !yes(Values.sync_same(Values.at(states, 0), get(pending, "state"))) {
         return cred_error(400, invalid)
     }
     drop_key("pending")
-    let codes = Host.sync_paramsAll(raw, js("code"))
-    let clients = Host.sync_paramsAll(raw, js("client_id"))
+    let codes = Values.sync_paramsAll(raw, js("code"))
+    let clients = Values.sync_paramsAll(raw, js("client_id"))
     let saved = get(pending, "registration")
-    let client = if Host.length(clients) == 0 { get(saved, "clientId") } else { Host.at(clients, 0) }
-    if Host.length(Host.sync_paramsAll(raw, js("error"))) != 0 || Host.length(codes) != 1 ||
-        !cred_nonblank(Host.at(codes, 0)) || Host.length(clients) > 1 || !yes(client) ||
-        Host.length(Host.sync_words(client)) != 1 || text(client) == "dynamic_agent_client" ||
-        (yes(saved) && !yes(Host.sync_same(client, get(saved, "clientId")))) { return cred_error(400, invalid) }
+    let client = if Values.length(clients) == 0 { get(saved, "clientId") } else { Values.at(clients, 0) }
+    if Values.length(Values.sync_paramsAll(raw, js("error"))) != 0 || Values.length(codes) != 1 ||
+        !cred_nonblank(Values.at(codes, 0)) || Values.length(clients) > 1 || !yes(client) ||
+        Values.length(Values.sync_words(client)) != 1 || text(client) == "dynamic_agent_client" ||
+        (yes(saved) && !yes(Values.sync_same(client, get(saved, "clientId")))) { return cred_error(400, invalid) }
     let form = obj()
     setstr(form, "grant_type", "authorization_code")
-    put(form, "code", Host.at(codes, 0))
+    put(form, "code", Values.at(codes, 0))
     put(form, "code_verifier", get(pending, "verifier"))
     setstr(form, "redirect_uri", "http://127.0.0.1:1455/auth/callback")
     let failed = "ChatGPT authorization failed"
@@ -132,9 +132,7 @@ priv fn credentials_callback(body: i32) -> i32 needs { Host } {
     cred_reply(result)
 }
 
-priv fn cred_valid_key(value: i32) -> bool needs { Host } {
-    if value <= 1 || Host.length(Host.sync_keys(value)) != 1 { return false }
-    let key = field(value, "key")
+priv fn cred_valid_key(key: str) -> bool {
     if key.is_empty() || key.len() > 1024 { return false }
     for i in 0..key.len() {
         if key.byte(i) < 33 || key.byte(i) > 126 { return false }
@@ -142,69 +140,92 @@ priv fn cred_valid_key(value: i32) -> bool needs { Host } {
     true
 }
 
-priv fn credentials_fetch(request: i32) -> i32 needs { Host } {
-    let path = field(Host.sync_url(Host.sync_prop(request, js("url"))), "pathname")
-    let method = text(Host.sync_prop(request, js("method")))
+priv enum CredentialRoute { Status, Save(str), Remove(str), Disconnect, Login, Callback, Missing }
+
+priv fn cred_route(path: str, method: str) -> CredentialRoute {
     let provider = if path == "/api/credential/zen" { "zen" } else if path == "/api/credential/anthropic" { "anthropic" } else { "" }
     if !provider.is_empty() {
-        if method == "DELETE" { drop_key("key:${provider}") }
-        else if method == "POST" {
+        if method == "DELETE" { return .Remove(provider) }
+        if method == "POST" { return .Save(provider) }
+    }
+    if path == "/api/credential" {
+        if method == "GET" { return .Status }
+        if method == "DELETE" { return .Disconnect }
+    }
+    if method == "POST" && path == "/api/credential/login" { return .Login }
+    if method == "POST" && path == "/api/credential/callback" { return .Callback }
+    .Missing
+}
+
+priv fn cred_status() -> i32 needs { Values, StorageRead, ActorState } {
+    let grant = get(get(ActorState.sync_local(), "session"), "grant")
+    let body = obj()
+    put(body, "connected", flag(yes(grant)))
+    put(body, "expires", get(grant, "expires"))
+    put(body, "local", ActorState.sync_isLocal())
+    put(body, "zen", flag(yes(kv("key:zen"))))
+    put(body, "anthropic", flag(yes(kv("key:anthropic"))))
+    cred_reply(body)
+}
+
+priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Network, StorageRead, StorageWrite, ActorState, Dispatch, Streams } {
+    let path = field(Values.sync_url(Values.sync_prop(request, js("url"))), "pathname")
+    let method = text(Values.sync_prop(request, js("method")))
+    match cred_route(path, method) {
+        .Status => cred_status(),
+        .Remove(provider) => { drop_key("key:${provider}"); cred_status() },
+        .Save(provider) => {
             let raw = limited_text(request, 4096)
             if raw == 1 { return cred_error(413, "Request too large") }
-            let value = if raw < 0 { 0 } else { Host.sync_parse(raw) }
-            if !cred_valid_key(value) { return cred_error(400, "Invalid API key") }
+            let value = if raw < 0 { 0 } else { Values.sync_parse(raw) }
+            if value <= 1 || Values.length(Values.sync_keys(value)) != 1 || !cred_valid_key(field(value, "key")) {
+                return cred_error(400, "Invalid API key")
+            }
             save("key:${provider}", get(value, "key"))
-        } else { return Host.sync_response(1, int(404), 0) }
+            cred_status()
+        },
+        .Disconnect => {
+            let session = get(ActorState.sync_local(), "session")
+            let grant = get(session, "grant")
+            let rotating = yes(get(session, "refreshing"))
+            cred_save(0)
+            drop_key("pending")
+            let revoked = yes(session) && cred_revoke(grant)
+            let body = obj()
+            put(body, "connected", flag(false))
+            put(body, "revoked", flag(revoked && !rotating))
+            cred_reply(body)
+        },
+        .Login => cred_login(),
+        .Callback => {
+            let data = Streams.wait_json(request)
+            Dispatch.wait_exclusive(js("callback"), if data < 0 { 1 } else { data })
+        },
+        .Missing => Values.sync_response(1, int(404), 0),
     }
-    let session = get(Host.sync_local(), "session")
-    let grant = get(session, "grant")
-    let body = obj()
-    if (method == "GET" && path == "/api/credential") || !provider.is_empty() {
-        put(body, "connected", flag(yes(grant)))
-        put(body, "expires", get(grant, "expires"))
-        put(body, "local", Host.sync_isLocal())
-        put(body, "zen", flag(yes(kv("key:zen"))))
-        put(body, "anthropic", flag(yes(kv("key:anthropic"))))
-        return cred_reply(body)
-    }
-    if method == "DELETE" && path == "/api/credential" {
-        let rotating = yes(get(session, "refreshing"))
-        cred_save(0)
-        drop_key("pending")
-        let revoked = yes(session) && cred_revoke(grant)
-        put(body, "connected", flag(false))
-        put(body, "revoked", flag(revoked && !rotating))
-        return cred_reply(body)
-    }
-    if method == "POST" && path == "/api/credential/login" { return cred_login() }
-    if method == "POST" && path == "/api/credential/callback" {
-        let data = Host.wait_json(request)
-        return Host.wait_exclusive(js("callback"), if data < 0 { 1 } else { data })
-    }
-    Host.sync_response(1, int(404), 0)
 }
 
 @export("relay_credential_route")
-pub fn credential_route(request: i32) -> i32 needs { Host } {
+pub fn credential_route(request: i32) -> i32 needs { Values, Environment, Dispatch } {
     let binding = js("CREDENTIALS")
-    if !yes(Host.sync_bound(binding)) || env("RELAY_FIXTURES") == "1" {
+    if !yes(Environment.sync_bound(binding)) || env("RELAY_FIXTURES") == "1" {
         let body = obj()
         put(body, "connected", flag(false))
         return response(body, 503)
     }
-    Host.wait_do_fetch(binding, js("chatgpt"), request)
+    Dispatch.wait_do_fetch(binding, js("chatgpt"), request)
 }
 
 // Only standalone workerd enters here. TLS terminates at the private Access
 // ingress; never derive the workspace origin from forwarded headers.
 @export("relay_local_fetch")
-pub fn cred_local_fetch(request: i32) -> i32 needs { Host } {
-    let href = Host.sync_urlProtocol(Host.sync_prop(request, js("url")), js("https:"))
-    if href <= 1 || field(Host.sync_url(href), "origin") != env("WORKSPACE_ORIGIN") ||
+pub fn cred_local_fetch(request: i32) -> i32 needs { Values, Clock, Identity, Environment, Dispatch } {
+    let href = Values.sync_urlProtocol(Values.sync_prop(request, js("url")), js("https:"))
+    if href <= 1 || field(Values.sync_url(href), "origin") != env("WORKSPACE_ORIGIN") ||
         env("ACCESS_TEAM").is_empty() || env("ACCESS_AUD").is_empty() || env("OWNER_EMAIL").is_empty() {
-        return Host.sync_response(1, int(403), 0)
+        return Values.sync_response(1, int(403), 0)
     }
-    let forwarded = Host.sync_request(href, request)
+    let forwarded = Values.sync_request(href, request)
     if forwarded < 0 { return forwarded }
     route(forwarded)
 }

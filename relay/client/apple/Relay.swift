@@ -227,6 +227,7 @@ private struct Diagnostic: Decodable {
   #endif
   func refreshCredential() async {
     let start = ContinuousClock.now
+    let connected = credentials?.connected
     if let check = try? clientStep("accounts", ["event": "credential", "action": "check"]),
       let path = check["path"] as? String, let (data, code) = try? await request(path),
       let plan = try? clientStep("accounts", ["event": "settings", "status": code ?? 0]),
@@ -238,6 +239,7 @@ private struct Diagnostic: Decodable {
       credentials = nil
       record(.auth, start, false)
     }
+    if credentials?.connected != connected { try? render() }
   }
   private var state: [String: Any] = [:]
   private(set) var busy = false
@@ -421,6 +423,7 @@ private struct Diagnostic: Decodable {
     defer { record(.blood, start, rendered, run: run) }
     let data = try JSONSerialization.data(withJSONObject: [
       "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
+      "chatGPTConnected": credentials?.connected == true,
     ])
     #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
       let relay_view = preview?.view ?? relay_view

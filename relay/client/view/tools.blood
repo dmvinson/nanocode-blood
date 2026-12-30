@@ -1,0 +1,90 @@
+namespace relay.view
+
+priv fn access(t: Tool) -> str { if t.readOnly { "Read only" } else { "Can make changes" } }
+
+priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
+    let server = r.connectionId.clone()
+    for c in s.mcp.connections {
+        if c.id == r.connectionId { server = c.name.clone() }
+    }
+    let bot = name(s, r.botId)
+    rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
+    rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
+    if r.status == "pending" {
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
+        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
+    }
+    if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
+}
+
+priv fn connections(mut v: Screen, s: State) {
+    v.title = "Connections"
+    v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
+    for i in 0..s.mcp.connections.len() {
+        let c = s.mcp.connections[i]
+        v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${plural(c.tools.len(), "tool")} · ${plural(c.grants.len(), "permission")}", key: c.id.clone(), target: "inspect" })
+    }
+    if s.mcp.fixtures {
+        if s.mcp.connections.is_empty() {
+            v.rows.push(Row { kind: "info", title: "Try a demo server", detail: "Discover weather and post_note. Both run locally with simulated data. No credentials needed." })
+            v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: .Some(RowCommand.Connect) } })
+        }
+    } else {
+        v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
+    }
+}
+
+priv fn inspect(mut v: Screen, req: Request) {
+    let s = req.state
+    v.title = "Tools"
+    v.rows.push(Row { kind: "link", title: "← Connections", target: "connections" })
+    for i in 0..s.mcp.connections.len() {
+        let c = s.mcp.connections[i]
+        if c.id != req.connection { continue }
+        v.title = c.name.clone()
+        if req.tool == "" {
+            v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
+            v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(RowCommand.Refresh), connectionId: c.id.clone() } })
+            v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(RowCommand.Disconnect), connectionId: c.id.clone() } })
+            for j in 0..c.tools.len() {
+                let t = c.tools[j]
+                v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
+            }
+        } else {
+            v.rows.push(Row { kind: "link", title: "All tools", target: "inspect", key: c.id.clone() })
+            for j in 0..c.tools.len() {
+                let t = c.tools[j]
+                if t.name != req.tool { continue }
+                v.rows.push(Row { kind: "info", title: "${t.name} · ${access(t)}", detail: t.description.clone() })
+                v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
+                v.rows.push(Row { kind: "heading", title: "Bot access" })
+                let modes = Map.new<str, str>()
+                for grant in c.grants {
+                    if grant.tool == t.name { modes.insert(grant.botId.clone(), grant.mode.clone()) }
+                }
+                for k in 0..s.bots.len() {
+                    let b = s.bots[k]
+                    let mode = modes.lookup(b.id) ?? "off"
+                    v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(RowCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
+                    if mode != "off" {
+                        let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
+                        let call = Action { op: .Some(RowCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
+                        v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
+                    }
+                }
+                v.rows.push(Row { kind: "link", title: "Review requests", target: "approvals" })
+            }
+        }
+    }
+    if v.rows.len() <= 2 { v.rows.push(Row { kind: "info", title: "No longer available", detail: "Return to Connections to check for changes." }) }
+}
+
+priv fn approvals(mut v: Screen, s: State) {
+    v.title = "Approvals"
+    if v.pending == 0 { v.rows.push(Row { kind: "heading", title: "Nothing waiting for approval" }) }
+    if !s.mcp.requests.is_empty() { v.rows.push(Row { kind: "heading", title: "Tool requests" }) }
+    for i in 0..s.mcp.requests.len() {
+        tool_request(mut v.rows, s, s.mcp.requests[s.mcp.requests.len() - 1 - i])
+    }
+    if s.mcp.fixtures { demo_approvals(mut v, s) }
+}

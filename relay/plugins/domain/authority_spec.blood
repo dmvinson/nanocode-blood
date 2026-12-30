@@ -76,7 +76,7 @@ test "grant and delivery conformance" {
                     let eligible = action >= 4 || (id == "send-0" && (note == "A" || replay))
                     let dest: i32 = if eligible { edges[source][action] } else { -1 }
                     assert apply(mut r, cmd).is_empty() == (dest >= 0)
-                    assert r.note == (if action == 4 { "C" } else { note.clone() })
+                    assert r.note == (if action == 4 { "C" } else { note })
                     assert r.approvals.len() == 1
                     assert r.approvals[0].id == "send-0" && r.approvals[0].text == body
                     assert r.approvals[0].status == states[if dest < 0 { source } else { dest.to_u64() }]

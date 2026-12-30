@@ -34,7 +34,7 @@ For a local Worker outside the demo, the native host defaults to `http://localho
 
 ## Screen contract
 
-`view/view.blood` decodes the owner's state and route, projects thread and app rows, calculates summaries and binds commands. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding Wasm module and native static libraries. Blood handles navigation, forms, messages, drafts, transport, accounts, media and diagnostics decisions. DOM and SwiftUI render controls, collect input and execute effects such as storage, clipboard access and HTTP.
+`view/view.blood` routes the owner's state and current account status to `chat.blood`, `apps.blood` and `tools.blood`. Fixture screens live in `demo.blood`. Reproject after an account change even when the transcript revision stays the same. `relay_view` returns the UTF-8 byte count, writes only when the buffer fits, and returns a negative value on invalid input. The same package builds to a freestanding Wasm module and native static libraries. Blood handles navigation, forms, messages, drafts, transport, accounts, media and diagnostics decisions. DOM and SwiftUI render controls, collect input and execute effects such as storage, clipboard access and HTTP.
 
 Hosts watch `/api/events` for revisions and poll when disconnected. The demo uses polling only. The signed iPhone app saves chat drafts and unconfirmed sends in a protected file excluded from backups. Web saves them in tab-scoped session storage when available. Retry uses the original client ID; reopening a chat never automatically resubmits an uncertain action. Save a note before proposing it.
 

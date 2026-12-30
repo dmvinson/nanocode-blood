@@ -114,11 +114,10 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
     if req.event == DraftsEvent.Enqueue && req.intent is .Some(intent) {
         // A retry identifies the original item, including any transferred file,
         // by receipt. The current composer may be empty or hold another file.
-        if !req.retry && !draftValid(intent) { return move plan }
-        let decision = decide(SyncInput { signedOut: req.signedOut, intent: req.intent.clone(), state: Option.None,
-            fresh: (req.apple || intent.attached) && req.composing && !req.retry, retry: req.retry, outbox: req.outbox.clone() })
-        if decision.send == "" { return move plan }
-        plan.send = decision.send.clone()
+        if req.signedOut || (!req.retry && !draftValid(intent)) { return move plan }
+        let fresh = (req.apple || intent.attached) && req.composing && !req.retry
+        plan.send = dispatch(req.outbox, intent, fresh, req.retry)
+        if plan.send == "" { return move plan }
         plan.append = !seen.contains(plan.send)
         if plan.append { plan.outbox.push(intent.clone()) }
         if req.composing && !req.retry && intent.op == "message.send" && (plan.append || !req.apple) {

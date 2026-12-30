@@ -1,0 +1,179 @@
+namespace relay.view
+
+priv fn direct(room: Room) -> bool { room.botIds.len() == 1 && room.botIds[0] == room.id }
+
+// Keep detail untouched for copy/share. Only project blocks when a fence opens.
+priv fn assistant(title: str, detail: str, key: str) -> Row {
+    let row = Row { kind: "message", title: title.clone(), detail: detail.clone(), key: key.clone() }
+    if !detail.contains("```") && !detail.contains("~~~") { return row }
+    let lines = detail.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let body = Vec.new<str>()
+    let marker = 0u8
+    let width = 0u64
+    let strip = 0u64
+    let language: Option<str> = Option.None
+    for line in lines {
+        let indent = 0u64
+        while indent < line.len() && line.byte(indent) == 32u8 { indent += 1 }
+        let trimmed = line[indent..line.len()]
+        if indent <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            let first = line.byte(indent)
+            let end = indent + 3
+            while end < line.len() && line.byte(end) == first { end += 1 }
+            let run = end - indent
+            let info = line[end..line.len()]
+            let opens = marker == 0 && (trimmed.starts_with("~") || !info.contains("`"))
+            let closes = first == marker && run >= width && info.trim().is_empty()
+            if opens || closes {
+                if !body.is_empty() || closes {
+                    row.blocks.push(Block { text: std.text.join(body, "\n"), language: language.clone() })
+                    body.clear()
+                }
+                marker = if opens { first } else { 0u8 }
+                width = run
+                strip = if opens { indent } else { 0u64 }
+                language = if opens { Option.Some(info.trim().replace("\t", " ").split(" ")[0].clone()) } else { Option.None }
+                continue
+            }
+        }
+        let start = if indent < strip { indent } else { strip }
+        body.push(line[start..line.len()].clone())
+    }
+    if marker != 0 || (!row.blocks.is_empty() && !body.is_empty()) {
+        row.blocks.push(Block { text: std.text.join(body, "\n"), language: move language })
+    }
+    row
+}
+
+priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run, offerLogin: bool) {
+    let login = r.status == "failed" && r.code == "connect"
+    let detail = if login && !offerLogin { "ChatGPT wasn’t connected when you sent this." } else { r.text }
+    rows.push(assistant("${name(s, r.botId)} · ${r.status}", detail, r.id))
+    if r.status == "waiting" {
+        for call in s.mcp.requests {
+            if call.id == r.requestId && call.botId == r.botId && call.status == "pending" {
+                tool_request(mut rows, s, call)
+                break
+            }
+        }
+    }
+    if r.status == "queued" || r.status == "running" {
+        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: .Some(RowCommand.Cancel), runId: r.id.clone() } })
+        let dm = direct(room)
+        let members = membership(room.botIds)
+        for b in s.bots {
+            if b.id == r.botId { continue }
+            if !dm && !members.contains(b.id) { continue }
+            let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
+            rows.push(Row { kind: "button", title: move label, action: Action { op: .Some(RowCommand.Reassign), runId: r.id.clone(), botId: b.id.clone() } })
+        }
+    } else if r.status == "failed" || r.status == "cancelled" {
+        if login && offerLogin {
+            rows.push(Row { kind: "connectChatGPT", title: "Connect ChatGPT" })
+        }
+        rows.push(Row { kind: "button", title: "Retry", action: Action { op: .Some(RowCommand.Retry), runId: r.id.clone() } })
+    }
+}
+
+priv fn message_text(m: Message) -> str {
+    if m.attachment is .Some(file) {
+        if m.text.is_empty() { return file.name.clone() }
+        return "${m.text}\n${file.name}"
+    }
+    m.text.clone()
+}
+
+priv struct Turn { messages: Vec<u64> = Vec.new<u64>(), runs: Vec<u64> = Vec.new<u64>() }
+
+// Use transcript positions, not completion order. Unlinked messages stay in place;
+// unlinked active runs retain their legacy position after the transcript.
+priv fn turns(s: State, tid: str) -> (Vec<Turn>, Map<str, u64>) {
+    let slots = Vec.new<Turn>()
+    let prompts = Map.new<str, u64>()
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        if m.threadId != tid { continue }
+        if m.author == "user" { prompts.insert(m.id.clone(), slots.len()) }
+        slots.push(Turn {})
+    }
+    slots.push(Turn {})
+    let position = 0u64
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        if m.threadId != tid { continue }
+        let slot = if m.author == "user" { position } else { prompts.lookup(m.replyTo) ?? position }
+        slots[slot].messages.push(i)
+        position += 1
+    }
+    // A later reply from the same bot supersedes its old sign-in prompt,
+    // even on a device that has not refreshed the shared account yet.
+    let login = Map.new<str, u64>()
+    for i in 0..s.runs.len() {
+        let r = s.runs[i]
+        if r.threadId != tid { continue }
+        if r.status == "completed" { let _ = login.remove(r.botId); continue }
+        if r.status == "failed" && r.code == "connect" { login.insert(r.botId.clone(), i) }
+        let slot = prompts.lookup(r.messageId) ?? position
+        slots[slot].runs.push(i)
+    }
+    (move slots, move login)
+}
+
+priv fn inbox(mut v: Screen, s: State, tid: str) {
+    // All hosts show active rooms first, then unused rooms in creation order.
+    let rooms = Map.new<str, u64>()
+    for i in 0..s.threads.len() { rooms.insert(s.threads[i].id.clone(), i) }
+    let latest = Vec.filled(s.threads.len(), 0u64)
+    let order = Vec.new<u64>()
+    for offset in 0..s.messages.len() {
+        let j = s.messages.len() - offset - 1
+        if rooms.lookup(s.messages[j].threadId) is .Some(i) {
+            if latest[i] == 0 {
+                latest[i] = j + 1
+                order.push(i)
+            }
+        }
+    }
+    for i in 0..s.threads.len() { if latest[i] == 0 { order.push(i) } }
+    for i in order {
+        let room = s.threads[i]
+        let last = latest[i]
+        if !s.mcp.fixtures && room.id == "big-sur" && last == 0 { continue }
+        let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
+        let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
+        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), editorKey: "compose:${room.id}", selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
+    }
+}
+
+priv fn chat(mut v: Screen, s: State, tid: str, connected: bool) {
+    let demo = if s.mcp.fixtures { Option.Some(trip(s)) } else { Option.None<Trip> }
+    for i in 0..s.threads.len() {
+        let room = s.threads[i]
+        if room.id != tid || room.botIds.is_empty() { continue }
+        v.title = room.name.clone()
+        let (timeline, login) = turns(s, tid)
+        for turn in timeline {
+            for j in turn.messages {
+                let m = s.messages[j]
+                if m.author == "user" {
+                    v.rows.push(Row { kind: "mine", title: name(s, m.author), detail: message_text(m), key: m.id.clone() })
+                } else {
+                    v.rows.push(assistant(name(s, m.author), message_text(m), m.id))
+                }
+                if m.app != "" && demo is .Some(data) { demo_card(mut v.rows, data, m.app) }
+            }
+            for j in turn.runs {
+                let r = s.runs[j]
+                run_rows(mut v.rows, s, room, r, !connected && login.lookup(r.botId) == .Some(j))
+            }
+        }
+        if s.mcp.fixtures { demo_chat(mut v.rows, room) }
+        if v.rows.is_empty() {
+            v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
+        }
+        if s.mcp.fixtures && direct(room) {
+            v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: .Some(RowCommand.Read), threadId: tid.clone() } })
+        }
+        v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(RowCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } })
+    }
+}

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import { context, simulation } from './simulation.mjs'
 import { cancellation, identity, notification, stdio } from './effects-boundaries.mjs'
+import { blood } from './inventory.mjs'
 import { run } from './world.mjs'
 
 const request = () => new Request('https://relay.test/api/command', {
@@ -66,6 +67,31 @@ assert.deepEqual(events, ['start', 'throw'])
 // Require one designated witness per injectable operation. A successful call
 // elsewhere cannot cover a skipped boundary or a rejected operation here.
 const { effectImports } = await import('./dist/simulation.mjs')
+
+// Wasm preserves the import symbol, but erases which Blood service grants it.
+// Check that even an unused alias cannot give a value helper access to I/O.
+const services = blood(import.meta.dirname, 'map', '--sig', '--all', 'kernel').sigs
+  .filter(item => item.kind === 'service').map(item => item.name)
+const owners = new Map()
+for (const { name, text } of blood(import.meta.dirname, 'show', ...services).items) {
+  for (const [, symbol] of text.matchAll(/=\s*"(cf_\w+)"/g)) {
+    assert(!owners.has(symbol), `Duplicate service binding: ${symbol}`)
+    owners.set(symbol, name.split('.').at(-1))
+  }
+}
+const groups = { clock: 'Clock', entropy: 'Entropy', identity: 'Identity', network: 'Network',
+  socket: 'Sockets', actor: 'Dispatch', schedule: 'Schedule', stream: 'Streams', sandbox: 'Sandbox' }
+const specific = { local: 'ActorState', isLocal: 'ActorState', env: 'Environment', bound: 'Environment',
+  'kv.get': 'StorageRead', 'kv.list': 'StorageRead', 'kv.put': 'StorageWrite', 'kv.delete': 'StorageWrite' }
+for (const [name, [symbol, group]] of Object.entries(effectImports)) {
+  const expected = specific[name] ?? groups[group]
+  assert(expected, `Missing capability for ${name}`)
+  assert.equal(owners.get(symbol), expected, `Wrong Blood capability for ${name}`)
+  owners.delete(symbol)
+}
+for (const [symbol, owner] of owners)
+  assert.equal(owner, symbol === 'cf_sync_plugin' ? 'Plugins' : 'Values', `Unexpected capability for ${symbol}`)
+
 const scenarios = [
   ['world', observe => run(42, [], observe), `abort.new aborted alarm.delete alarm.set alarm.start any background
     bound cancel deferred env fetch fetchAllSettled isLocal json kv.delete kv.get kv.list kv.put local now read

@@ -1,0 +1,111 @@
+namespace relay.view
+
+priv fn money(n: f64) -> str {
+    let cents = (n * 100.0 + 0.5).to_u64()
+    let dollars = std.text.join(["$", "${cents / 100}"], "")
+    let rest = cents % 100
+    if rest == 0 { return dollars }
+    if rest < 10 { return "${dollars}.0${rest}" }
+    "${dollars}.${rest}"
+}
+
+priv fn demo_page(page: str) -> bool {
+    page == "trip" || page == "pack" || page == "expenses" || page == "notes"
+}
+
+priv struct Trip { tiles: Vec<Row>, site: str, packed: str, total: f64 }
+
+priv fn trip(s: State) -> Trip {
+    let count = 0u64
+    for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }
+    let packed = if s.pack.is_empty() { "No items yet" } else { "${count}/${s.pack.len()} packed" }
+    let site = "Choose a campsite"
+    for i in 0..s.camps.len() { if s.camps[i].id == s.campId { site = s.camps[i].name.clone() } }
+    let total = 0.0f64
+    for i in 0..s.expenses.len() { total += s.expenses[i].cost }
+    let tiles = Vec.new<Row>()
+    tiles.push(Row { kind: "tile", title: "Trip planner", detail: site.clone(), target: "trip" })
+    tiles.push(Row { kind: "tile", title: "Pack list", detail: packed.clone(), target: "pack" })
+    tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
+    tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
+    arrange(mut tiles, s.launcher)
+    Trip { tiles: move tiles, site: move site, packed: move packed, total: total }
+}
+
+priv fn demo_apps(mut v: Screen, s: State, page: str) {
+    let data = trip(s)
+    let tiles = data.tiles
+    let site = data.site
+    let packed = data.packed
+    let total = data.total
+    for tile in tiles { if tile.target == page { v.title = tile.title.clone() } }
+    if page == "apps" {
+        v.title = "Apps"
+        for i in 0..tiles.len() { v.rows.push(tiles[i].clone()) }
+        v.rows.push(Row { kind: "manage", title: "Connections", detail: "${s.mcp.connections.len()} connected · Manage tools and bot access", target: "connections" })
+    } else if page == "trip" {
+        v.title = "Big Sur weekend"
+        v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
+        for i in 0..s.camps.len() {
+            let c = s.camps[i]
+            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: .Some(RowCommand.SelectTrip), campId: c.id.clone() } })
+        }
+        for tile in tiles { if tile.target != "trip" { v.rows.push(tile.clone()) } }
+        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
+    } else if page == "pack" {
+        v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
+        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: .Some(RowCommand.Pack) } }) }
+        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: .Some(RowCommand.AddItem) } })
+        for i in 0..s.pack.len() {
+            let item = s.pack[i]
+            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: .Some(RowCommand.Toggle), itemId: item.id.clone(), done: Option.Some(!item.done) } })
+            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: .Some(RowCommand.RemoveItem), itemId: item.id.clone() } })
+        }
+    } else if page == "expenses" {
+        v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
+        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: .Some(RowCommand.AddExpense) } })
+        for i in 0..s.expenses.len() {
+            let e = s.expenses[i]
+            v.rows.push(Row { kind: "amount", title: e.label.clone(), detail: money(e.cost) })
+            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: .Some(RowCommand.RemoveExpense), expenseId: e.id.clone() } }) }
+        }
+    } else if page == "notes" {
+        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: .Some(RowCommand.Edit) } })
+        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: .Some(RowCommand.Propose) } })
+        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
+    }
+}
+
+priv fn demo_approvals(mut v: Screen, s: State) {
+    if !s.approvals.is_empty() { v.rows.push(Row { kind: "heading", title: "Simulated sends" }) }
+    for i in 0..s.approvals.len() {
+        let a = s.approvals[s.approvals.len() - 1 - i]
+        v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
+        if a.status == "pending" {
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(true) } })
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(false) } })
+        } else if a.status == "approved" {
+            v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: .Some(RowCommand.Simulate), approvalId: a.id.clone() } })
+        }
+    }
+    v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
+}
+
+priv fn demo_card(mut rows: Vec<Row>, data: Trip, app: str) {
+    for tile in data.tiles {
+        if tile.target != app { continue }
+        let card = tile.clone()
+        card.kind = "card"
+        if app == "trip" { card.detail = "${data.site} · ${data.packed}" }
+        rows.push(move card)
+    }
+}
+
+priv fn demo_chat(mut rows: Vec<Row>, room: Room) {
+    let tid = room.id
+    if rows.is_empty() && tid == "scout" {
+        rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
+        let prompt = "Make a packing list for Big Sur"
+        rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: .Some(RowCommand.Send), text: .Some(prompt.clone()), threadId: tid.clone(), botId: tid.clone() } })
+    }
+}

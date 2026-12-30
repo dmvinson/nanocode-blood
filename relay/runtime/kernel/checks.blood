@@ -3,31 +3,31 @@ namespace relay.kernel
 // Carry the invocation-local snapshot across the verification host's edit
 // boundary without adding it to the workspace or its stored representation.
 @export("relay_workspace_load")
-pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Host } {
+pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Values, Plugins, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let state = workspace_state()
-    let _ = Host.sync_assign(snapshot, Host.sync_metadata(state))
+    let _ = Values.sync_assign(snapshot, Values.sync_metadata(state))
     state
 }
 
 @export("relay_workspace_save")
-pub fn workspace_save_handle(state: i32, snapshot: i32, commit: i32) -> i32 needs { Host } {
-    let metadata = Host.sync_metadata(state)
-    let _ = Host.sync_assign(metadata, snapshot)
+pub fn workspace_save_handle(state: i32, snapshot: i32, commit: i32) -> i32 needs { Values, Sockets, StorageRead, StorageWrite } {
+    let metadata = Values.sync_metadata(state)
+    let _ = Values.sync_assign(metadata, snapshot)
     let event = try { std.json.decode<WsCommit>(json(commit))? } catch {
-        std.json.Bad { .. } => return -Host.sync_error(js("Invalid workspace commit"))
+        std.json.Bad { .. } => return host_error("Invalid workspace commit")
     }
     ws_commit(state, event.updates)
-    Host.sync_assign(snapshot, metadata)
+    Values.sync_assign(snapshot, metadata)
 }
 
 @export("relay_initial_state")
-pub fn initial_state_handle(fixtures: i32) -> i32 needs { Host } { initial_state(yes(fixtures)) }
+pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values, Plugins, Entropy } { initial_state(yes(fixtures)) }
 
 @export("relay_history_context")
-pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Host } {
+pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Values, Plugins } {
     let context = context_for(state, text(thread), text(bot))
     if context < 0 { return context }
-    let history = history_for(state, context, text(thread), Host.length(get(state, "messages")))
+    let history = history_for(state, context, text(thread), Values.length(get(state, "messages")))
     if history < 0 { return history }
     put(context, "history", history)
     context

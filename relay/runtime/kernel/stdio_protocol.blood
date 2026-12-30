@@ -4,44 +4,44 @@ priv struct StdioSession {
     reader: i32, writer: i32, decoder: i32, buffer: i32, remaining: i32,
 }
 
-priv fn stdio_write(writer: i32, message: i32) -> i32 needs { Host } {
-    let line = Host.sync_stringify(message)
+priv fn stdio_write(writer: i32, message: i32) -> i32 needs { Values, Sandbox } {
+    let line = Values.sync_stringify(message)
     if line < 0 { return line }
-    Host.wait_writer_write(writer, js("${text(line)}\n"))
+    Sandbox.wait_writer_write(writer, js("${text(line)}\n"))
 }
 
 // Charge bytes once per chunk across the entire session. A read can contain
 // several frames, or end inside a UTF-8 character or an unfinished line.
-priv fn stdio_frame(mut session: StdioSession) -> i32 needs { Host } {
+priv fn stdio_frame(mut session: StdioSession) -> i32 needs { Values, Streams } {
     let parts = arr()
     while true {
-        let end = num(Host.sync_indexOf(session.buffer, js("\n")))
+        let end = num(Values.sync_indexOf(session.buffer, js("\n")))
         if end >= 0 {
-            Host.push(parts, Host.sync_slice(session.buffer, int(0), int(end)))
-            session.buffer = Host.sync_slice(session.buffer, int(end + 1), 0)
-            return Host.sync_parse(Host.sync_join(parts, js("")))
+            Values.push(parts, Values.sync_slice(session.buffer, int(0), int(end)))
+            session.buffer = Values.sync_slice(session.buffer, int(end + 1), 0)
+            return Values.sync_parse(Values.sync_join(parts, js("")))
         }
-        Host.push(parts, session.buffer)
-        let chunk = Host.wait_read(session.reader)
+        Values.push(parts, session.buffer)
+        let chunk = Streams.wait_read(session.reader)
         if chunk < 0 { return chunk }
-        if chunk == 0 { return mcp_error("MCP server closed stdout") }
-        session.remaining -= Host.length(chunk)
-        if session.remaining < 0 { return mcp_error("MCP output too large") }
-        session.buffer = Host.sync_decode(session.decoder, chunk, flag(true))
+        if chunk == 0 { return host_error("MCP server closed stdout") }
+        session.remaining -= Values.length(chunk)
+        if session.remaining < 0 { return host_error("MCP output too large") }
+        session.buffer = Values.sync_decode(session.decoder, chunk, flag(true))
         if session.buffer < 0 { return session.buffer }
     }
-    mcp_error("Invalid MCP response")
+    host_error("Invalid MCP response")
 }
 
-priv fn stdio_exchange(mut session: StdioSession, message: i32) -> i32 needs { Host } {
+priv fn stdio_exchange(mut session: StdioSession, message: i32) -> i32 needs { Values, Streams, Sandbox } {
     let sent = stdio_write(session.writer, message)
     if sent < 0 { return sent }
     while true {
         let frame = stdio_frame(mut session)
         if frame < 0 { return frame }
-        if field(frame, "jsonrpc") != "2.0" { return mcp_error("Invalid MCP response") }
+        if field(frame, "jsonrpc") != "2.0" { return host_error("Invalid MCP response") }
         let id = get(frame, "id")
-        if mcp_http_string(get(frame, "method")) {
+        if is_string(get(frame, "method")) {
             if id == 0 { continue }
             let reply = obj()
             setstr(reply, "jsonrpc", "2.0")
@@ -53,15 +53,15 @@ priv fn stdio_exchange(mut session: StdioSession, message: i32) -> i32 needs { H
             continue
         }
         let result = get(frame, "result")
-        if !yes(Host.sync_same(id, get(message, "id"))) || yes(get(frame, "error")) || !mcp_object(result) {
-            return mcp_error("MCP request failed")
+        if !yes(Values.sync_same(id, get(message, "id"))) || yes(get(frame, "error")) || !is_object(result) {
+            return host_error("MCP request failed")
         }
         return result
     }
-    mcp_error("MCP request failed")
+    host_error("MCP request failed")
 }
 
-priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Host } {
+priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Values, Streams, Sandbox } {
     let tools = arr()
     let names = obj()
     let cursors = Vec.new<str>()
@@ -76,7 +76,7 @@ priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Host } {
         if cursor == 0 { return tools }
         let key = text(cursor)
         if key.is_empty() || cursors.contains(key) || cursors.len() >= 39 {
-            return mcp_error("Invalid or excessive MCP pagination")
+            return host_error("Invalid or excessive MCP pagination")
         }
         cursors.push(move key)
         put(params, "cursor", cursor)
@@ -84,12 +84,12 @@ priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Host } {
     tools
 }
 
-priv fn stdio_session(mut session: StdioSession, request: i32) -> i32 needs { Host } {
+priv fn stdio_session(mut session: StdioSession, request: i32) -> i32 needs { Values, Streams, Sandbox } {
     let info = stdio_exchange(mut session, mcp_initialize())
     if info < 0 { return info }
     let version = field(info, "protocolVersion")
     if version != "2025-11-25" && version != "2025-06-18" && version != "2025-03-26" && version != "2024-11-05" {
-        return mcp_error("Unsupported MCP protocol version")
+        return host_error("Unsupported MCP protocol version")
     }
     let sent = stdio_write(session.writer, parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
     if sent < 0 { return sent }

@@ -72,7 +72,7 @@ export function peer(name, trace) {
       target = -1
       outbox = drafts({ event: 'restore', outbox: JSON.parse(committed) }).outbox
     },
-    screen(page = 'chat') { return view({ state, page, thread: 'scout' }) },
+    screen(page = 'chat', chatGPTConnected = false) { return view({ state, page, thread: 'scout', chatGPTConnected }) },
   }
 }
 

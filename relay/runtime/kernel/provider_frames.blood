@@ -2,31 +2,31 @@ namespace relay.kernel
 
 // Each adapter returns 0 for another frame, 1 for a validated terminal
 // frame, or a negative error. Only terminal replies can dispatch a tool.
-priv fn provider_chat(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Host } {
+priv fn provider_chat(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch } {
     let kind = field(event, "type")
     if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
         let delta = get(event, "delta")
-        if provider_string(delta) && yes(delta) {
+        if is_string(delta) && yes(delta) {
             reply.shown = true
             return provider_delta(mut run, delta)
         }
     } else if kind == "response.completed" {
         let res = get(event, "response")
         let output = get(res, "output")
-        if !provider_array(output) || (yes(get(res, "status")) && field(res, "status") != "completed") { return provider_error("Incomplete ChatGPT reply") }
-        for i in 0..Host.length(output) {
-            let item = Host.at(output, i)
-            if field(item, "type") == "function_call" && yes(get(item, "status")) && field(item, "status") != "completed" { return provider_error("Incomplete ChatGPT reply") }
+        if !is_array(output) || (yes(get(res, "status")) && field(res, "status") != "completed") { return host_error("Incomplete ChatGPT reply") }
+        for i in 0..Values.length(output) {
+            let item = Values.at(output, i)
+            if field(item, "type") == "function_call" && yes(get(item, "status")) && field(item, "status") != "completed" { return host_error("Incomplete ChatGPT reply") }
         }
         if !reply.shown {
-            for i in 0..Host.length(output) {
-                let item = Host.at(output, i)
+            for i in 0..Values.length(output) {
+                let item = Values.at(output, i)
                 let content = get(item, "content")
-                if field(item, "type") != "message" || !provider_array(content) { continue }
-                for j in 0..Host.length(content) {
-                    let part = Host.at(content, j)
+                if field(item, "type") != "message" || !is_array(content) { continue }
+                for j in 0..Values.length(content) {
+                    let part = Values.at(content, j)
                     let value = get(part, if field(part, "type") == "refusal" { "refusal" } else { "text" })
-                    if provider_string(value) && yes(value) {
+                    if is_string(value) && yes(value) {
                         reply.shown = true
                         let result = provider_delta(mut run, value)
                         if result < 0 { return result }
@@ -36,17 +36,17 @@ priv fn provider_chat(mut run: ProviderRun, mut reply: ProviderReply, event: i32
         }
         reply.output = output
         return 1
-    } else if kind == "error" || kind == "response.failed" || kind == "response.incomplete" { return provider_error("Incomplete ChatGPT reply") }
+    } else if kind == "error" || kind == "response.failed" || kind == "response.incomplete" { return host_error("Incomplete ChatGPT reply") }
     0
 }
 
-priv fn provider_output(output: i32, content: i32) needs { Host } {
+priv fn provider_output(output: i32, content: i32) needs { Values } {
     let item = provider_message("assistant", provider_args(provider_part("output_text", content)))
     setstr(item, "type", "message")
-    Host.push(output, item)
+    Values.push(output, item)
 }
 
-priv fn provider_call(id: i32, name: i32, args: i32) -> i32 needs { Host } {
+priv fn provider_call(id: i32, name: i32, args: i32) -> i32 needs { Values } {
     let call = provider_typed("function_call")
     put(call, "call_id", id)
     put(call, "name", name)
@@ -54,119 +54,119 @@ priv fn provider_call(id: i32, name: i32, args: i32) -> i32 needs { Host } {
     call
 }
 
-priv fn provider_claude(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Host } {
+priv fn provider_claude(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch } {
     let kind = field(event, "type")
     let delta = get(event, "delta")
     let invalid = "Incomplete Claude reply"
-    if kind == "error" { return provider_error(invalid) }
+    if kind == "error" { return host_error(invalid) }
     if kind == "content_block_start" || kind == "content_block_delta" || kind == "content_block_stop" {
-        if !yes(Host.sync_same(get(event, "index"), int(reply.index))) { return provider_error(invalid) }
+        if !yes(Values.sync_same(get(event, "index"), int(reply.index))) { return host_error(invalid) }
         if kind == "content_block_start" {
-            if !reply.reason.is_empty() || reply.block != 0 { return provider_error(invalid) }
+            if !reply.reason.is_empty() || reply.block != 0 { return host_error(invalid) }
             reply.block = get(event, "content_block")
-            if !yes(reply.block) { return provider_error(invalid) }
+            if !yes(reply.block) { return host_error(invalid) }
             reply.partial = arr()
             if field(reply.block, "type") == "text" {
                 let initial = get(reply.block, "text")
-                if provider_string(initial) && yes(initial) {
-                    Host.push(reply.partial, initial)
+                if is_string(initial) && yes(initial) {
+                    Values.push(reply.partial, initial)
                     reply.shown = true
                     return provider_delta(mut run, initial)
                 }
             }
             return 0
         }
-        if reply.block == 0 { return provider_error(invalid) }
+        if reply.block == 0 { return host_error(invalid) }
         let block = field(reply.block, "type")
         if kind == "content_block_delta" {
             if block == "text" {
-                if field(delta, "type") != "text_delta" || !provider_string(get(delta, "text")) { return provider_error(invalid) }
+                if field(delta, "type") != "text_delta" || !is_string(get(delta, "text")) { return host_error(invalid) }
                 let part = get(delta, "text")
                 if yes(part) {
-                    Host.push(reply.partial, part)
+                    Values.push(reply.partial, part)
                     reply.shown = true
                     return provider_delta(mut run, part)
                 }
             } else if block == "tool_use" {
-                if field(delta, "type") != "input_json_delta" || !provider_string(get(delta, "partial_json")) { return provider_error(invalid) }
-                Host.push(reply.partial, get(delta, "partial_json"))
+                if field(delta, "type") != "input_json_delta" || !is_string(get(delta, "partial_json")) { return host_error(invalid) }
+                Values.push(reply.partial, get(delta, "partial_json"))
             }
         } else {
-            let partial = Host.sync_join(reply.partial, js(""))
-            if block == "text" && yes(Host.sync_trim(partial)) { provider_output(reply.output, partial) }
+            let partial = Values.sync_join(reply.partial, js(""))
+            if block == "text" && yes(Values.sync_trim(partial)) { provider_output(reply.output, partial) }
             else if block == "tool_use" {
-                let args = if !yes(partial) { get(reply.block, "input") } else { Host.sync_parse(partial) }
-                if !provider_object(args) { return provider_error(invalid) }
-                Host.push(reply.output, provider_call(get(reply.block, "id"), get(reply.block, "name"), Host.sync_stringify(args)))
+                let args = if !yes(partial) { get(reply.block, "input") } else { Values.sync_parse(partial) }
+                if !is_object(args) { return host_error(invalid) }
+                Values.push(reply.output, provider_call(get(reply.block, "id"), get(reply.block, "name"), Values.sync_stringify(args)))
                 reply.calling = true
             }
             reply.block = 0
             reply.index += 1
         }
     } else if kind == "message_delta" {
-        if reply.block != 0 { return provider_error(invalid) }
+        if reply.block != 0 { return host_error(invalid) }
         if get(delta, "stop_reason") > 1 { reply.reason = field(delta, "stop_reason") }
     } else if kind == "message_stop" {
-        if reply.block != 0 { return provider_error(invalid) }
+        if reply.block != 0 { return host_error(invalid) }
         if reply.calling && reply.reason == "tool_use" { return 1 }
         if !reply.calling && (reply.reason == "end_turn" || reply.reason == "stop_sequence") { return 1 }
-        return provider_error(invalid)
+        return host_error(invalid)
     }
     0
 }
 
-priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Host } {
+priv fn provider_zen(mut run: ProviderRun, mut reply: ProviderReply, event: i32) -> i32 needs { Values, Clock, Dispatch, Streams } {
     let choices = get(event, "choices")
     let invalid = "Incomplete OpenCode Zen reply"
-    if yes(get(event, "error")) || !provider_array(choices) { return provider_error(invalid) }
-    if Host.length(choices) == 0 { return 0 }
-    let choice = Host.at(choices, 0)
+    if yes(get(event, "error")) || !is_array(choices) { return host_error(invalid) }
+    if Values.length(choices) == 0 { return 0 }
+    let choice = Values.at(choices, 0)
     let index = get(choice, "index")
-    if Host.length(choices) != 1 || (index > 1 && !yes(Host.sync_same(index, int(0)))) { return provider_error(invalid) }
+    if Values.length(choices) != 1 || (index > 1 && !yes(Values.sync_same(index, int(0)))) { return host_error(invalid) }
     let delta = get(choice, "delta")
     for i in 0..2 {
         let value = get(delta, if i == 0 { "content" } else { "refusal" })
         if value <= 1 { continue }
-        if !provider_string(value) { return provider_error(invalid) }
+        if !is_string(value) { return host_error(invalid) }
         if !yes(value) { continue }
-        Host.push(reply.partial, value)
+        Values.push(reply.partial, value)
         reply.shown = true
         let result = provider_delta(mut run, value)
         if result < 0 { return result }
-        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
+        if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
     }
     let reasoning = get(delta, "reasoning_content")
-    if provider_string(reasoning) { Host.push(reply.reasoning, reasoning) }
+    if is_string(reasoning) { Values.push(reply.reasoning, reasoning) }
     let calls = get(delta, "tool_calls")
-    if calls > 1 && !provider_array(calls) { return provider_error(invalid) }
-    for i in 0..Host.length(calls) {
-        let call = Host.at(calls, i)
-        if !yes(Host.sync_same(get(call, "index"), int(0))) || (get(call, "type") > 1 && field(call, "type") != "function") { return provider_error(invalid) }
+    if calls > 1 && !is_array(calls) { return host_error(invalid) }
+    for i in 0..Values.length(calls) {
+        let call = Values.at(calls, i)
+        if !yes(Values.sync_same(get(call, "index"), int(0))) || (get(call, "type") > 1 && field(call, "type") != "function") { return host_error(invalid) }
         reply.calling = true
         let function = get(call, "function")
         let id = get(call, "id")
         let name = get(function, "name")
         let args = get(function, "arguments")
-        if (id > 1 && !provider_string(id)) || (name > 1 && !provider_string(name)) || (args > 1 && !provider_string(args)) { return provider_error(invalid) }
-        Host.push(reply.id, id)
-        Host.push(reply.name, name)
-        Host.push(reply.args, args)
+        if (id > 1 && !is_string(id)) || (name > 1 && !is_string(name)) || (args > 1 && !is_string(args)) { return host_error(invalid) }
+        Values.push(reply.id, id)
+        Values.push(reply.name, name)
+        Values.push(reply.args, args)
     }
     if get(choice, "finish_reason") <= 1 { return 0 }
     let reason = field(choice, "finish_reason")
-    let content = Host.sync_join(reply.partial, js(""))
+    let content = Values.sync_join(reply.partial, js(""))
     if reply.calling {
-        let id = Host.sync_join(reply.id, js(""))
-        let name = Host.sync_join(reply.name, js(""))
-        let args = Host.sync_join(reply.args, js(""))
-        let thought = Host.sync_join(reply.reasoning, js(""))
-        if reason != "tool_calls" || !yes(Host.sync_trim(id)) || !yes(Host.sync_trim(name)) || Host.sync_parse(args) < 0 { return provider_error(invalid) }
+        let id = Values.sync_join(reply.id, js(""))
+        let name = Values.sync_join(reply.name, js(""))
+        let args = Values.sync_join(reply.args, js(""))
+        let thought = Values.sync_join(reply.reasoning, js(""))
+        if reason != "tool_calls" || !yes(Values.sync_trim(id)) || !yes(Values.sync_trim(name)) || Values.sync_parse(args) < 0 { return host_error(invalid) }
         let call = provider_call(id, name, args)
         put(call, "content", if yes(content) { content } else { 1 })
         if yes(thought) { put(call, "reasoning_content", thought) }
-        Host.push(reply.output, call)
+        Values.push(reply.output, call)
     } else {
-        if reason != "stop" { return provider_error(invalid) }
+        if reason != "stop" { return host_error(invalid) }
         provider_output(reply.output, content)
     }
     1

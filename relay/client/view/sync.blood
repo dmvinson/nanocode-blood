@@ -1,0 +1,109 @@
+namespace relay.view
+
+@derive(std.Json)
+priv struct Pending {
+    @std.Json(rename: "type") op: str, clientId: str, threadId: str = "", runId: str = "",
+    // Only a local enqueue needs the message identity. Never copy attachment data.
+    botId: str = "", text: str = "", attached: bool = false, sending: bool = false,
+}
+
+// A run retains only its most recent retry receipt. Status changes, including
+// cancellation, prove nothing about which client submitted the command.
+@derive(Copy)
+priv enum Receipt { Pending, Confirmed, MissingRun }
+
+priv fn receipt(s: State, item: Pending) -> Receipt {
+    if item.clientId == "" { return Receipt.Pending }
+    if item.op == "message.send" && item.threadId != "" {
+        for i in 0..s.messages.len() {
+            let m = s.messages[i]
+            if m.author == "user" && m.threadId == item.threadId && m.clientId == item.clientId { return Receipt.Confirmed }
+        }
+    } else if item.op == "run.retry" && item.runId != "" {
+        for i in 0..s.runs.len() {
+            let r = s.runs[i]
+            if r.id == item.runId {
+                return if r.retryClientId == item.clientId { Receipt.Confirmed } else { Receipt.Pending }
+            }
+        }
+        return Receipt.MissingRun
+    }
+    Receipt.Pending
+}
+
+// A retry by ID may never recreate a retired intent. A starter or run button
+// reuses an equivalent pending command. Native composer submissions are fresh.
+priv fn dispatch(outbox: Vec<Pending>, intent: Pending, fresh: bool, retry: bool) -> str {
+    if fresh { return intent.clientId.clone() }
+    for item in outbox {
+        let same = if retry { item.clientId == intent.clientId }
+            else if item.op != intent.op || item.attached { false }
+            else if item.op == "run.retry" { item.runId == intent.runId }
+            else { item.threadId == intent.threadId && item.botId == intent.botId && item.text == intent.text }
+        if same { return if item.sending { "" } else { item.clientId.clone() } }
+    }
+    if retry { "" } else { intent.clientId.clone() }
+}
+
+@derive(std.Json)
+priv struct SyncInput {
+    current: i64 = -1, target: i64 = -1, event: i64 = -1,
+    status: i32 = 0, command: bool = false, chat: bool = false,
+    connected: bool = false, signedOut: bool = false, pollOK: bool = false,
+    state: Option<State>, outbox: Vec<Pending> = Vec.new<Pending>(),
+    intent: Option<Pending>, fresh: bool = false, retry: bool = false, clientId: str = "",
+}
+@derive(std.Json)
+priv struct Decision {
+    apply: bool = false, confirmed: Vec<str> = Vec.new<str>(), accepted: bool = false,
+    missing: Vec<str> = Vec.new<str>(), send: str = "",
+    signOut: bool, target: i64, refresh: bool = false, pollMs: i32 = 0, reconnectMs: i32 = 0,
+}
+
+priv fn decide(req: SyncInput) -> Decision {
+    let denied = req.signedOut || req.status == 401 || (req.status == 403 && !req.command && !req.chat)
+    let result = Decision { signOut: denied, target: req.target }
+    if denied { return move result }
+    if req.intent is .Some(intent) { result.send = dispatch(req.outbox, intent, req.fresh, req.retry) }
+    if req.event > req.target && req.event <= 9007199254740991 { result.target = req.event }
+    let current = req.current
+    // An observed receipt survives a lost reply. A successful replay POST is
+    // also authoritative when a subsequent retry has already replaced its ID.
+    result.accepted = if req.chat { req.clientId != "" } else { req.status == 204 }
+    if req.chat {
+        for i in 0..req.outbox.len() {
+            if req.outbox[i].clientId == req.clientId {
+                result.accepted = false
+                break
+            }
+        }
+    }
+    if req.status == 200 && req.state is .Some(s) {
+        if s.revision >= 0 && s.revision <= 9007199254740991 {
+            result.accepted = true
+            result.apply = s.revision > current
+            for i in 0..req.outbox.len() {
+                let item = req.outbox[i]
+                if req.chat && req.clientId != "" && item.clientId == req.clientId {
+                    result.confirmed.push(item.clientId.clone())
+                    continue
+                }
+                match receipt(s, item) {
+                    .Confirmed => { result.confirmed.push(item.clientId.clone()) },
+                    // Only the initial full snapshot can retire orphaned restored retries.
+                    .MissingRun => { if current < 0 && !item.sending { result.missing.push(item.clientId.clone()) } },
+                    .Pending => {},
+                }
+            }
+            if result.apply { current = s.revision }
+        }
+    }
+    result.refresh = current < 0 || result.target > current
+    // Hosts can reschedule after rendering, with any hints received during I/O.
+    result.pollMs = if !req.pollOK && !result.accepted { 1200 } else if result.refresh { 100 } else if req.connected { 15000 } else { 1200 }
+    result.reconnectMs = if req.connected { 0 } else { 3000 }
+    move result
+}
+
+@export("relay_sync")
+pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, decide) }

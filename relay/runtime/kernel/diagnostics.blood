@@ -21,3 +21,57 @@ priv fn evict(size: i32, ambient: i32, oldest: i32, turn: i32) -> i32
     if size == 128 { return 127 }
     -1
 }
+
+// Stored diagnostics carry only these names, never free text.
+priv fn diag_stage(stage: str) -> bool {
+    match stage {
+        "auth" | "send" | "retry" | "reassign" | "cancel" | "dispatch" | "claim" | "provider" | "firstDelta" |
+        "progress" | "tool" | "approval" | "resume" | "publish" | "notification" | "mcp" | "sync" | "socket" => true,
+        _ => false,
+    }
+}
+
+priv fn diag_outcome(outcome: str) -> bool {
+    match outcome {
+        "ok" | "failed" | "partial" | "skipped" | "queued" | "started" | "recovered" | "replay" | "stale" |
+        "connect" | "pending" | "rejected" | "invalidated" | "running" | "completed" | "uncertain" | "waiting" |
+        "cancelled" => true,
+        _ => false,
+    }
+}
+
+priv fn diag_integer(n: f64) -> bool {
+    n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n
+}
+
+priv fn hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// 8-4-4-4-12 hex digits. `v4` also requires the random UUID version and variant.
+priv fn uuid_shape(id: str, v4: bool) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !hex_digit(b) {
+            return false
+        }
+    }
+    !v4 || (id.byte(14) == '4' && (id.byte(19) == '8' || id.byte(19) == '9' ||
+        id.byte(19) == 'a' || id.byte(19) == 'A' || id.byte(19) == 'b' || id.byte(19) == 'B'))
+}
+
+// APNs device tokens are 16 to 256 bytes of lowercase hex.
+priv fn apns_token_shape(token: str) -> bool {
+    if token.len() < 32 || token.len() > 512 || token.len() % 2 != 0 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct DiagEntry { at: i64, event: i32 }

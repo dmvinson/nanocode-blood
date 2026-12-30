@@ -7,8 +7,21 @@ priv struct WsSlot { status: i32, queued: str }
 @derive(bind.Pack)
 priv struct WsControl { revision: u64, slots: Vec<WsSlot> }
 
-@derive(Copy, std.Json)
-priv enum WsAction { Submit, Start, Cancel, Reassign, Progress, Complete, Fail, Wait, Resume, Retry, Revoked }
+// workspace.v1 packs a signed i32. Keep its original codes independent of
+// enum declaration order and never use them as protocol decisions.
+priv fn slot_code(status: RunStatus) -> i32 {
+    match status {
+        .Queued => 0, .Running => 1, .Completed => 2,
+        .Cancelled => 3, .Failed => 4, .Waiting => 5,
+    }
+}
+
+priv fn slot_status(slot: WsSlot) -> RunStatus {
+    let statuses: [RunStatus; 6] = [.Queued, .Running, .Completed, .Cancelled, .Failed, .Waiting]
+    assert slot.status >= 0 && slot.status < 6
+    statuses[slot.status.to_u64()]
+}
+
 @derive(std.Json)
 priv struct WsMove { index: u64, action: WsAction, attempt: str }
 @derive(std.Json)
@@ -26,23 +39,13 @@ impl tardigrade.Reduce<WsControl, WsCommit> for WsReducer {
         for i in 0..event.updates.len() {
             let change = event.updates[i]
             let row = change.index
-            let status = if row == next.slots.len() { -1 } else { next.slots[row].status }
-            let dest = match change.action {
-                .Submit => transition(status, 0, 1),
-                .Start => transition(status, 1, 1),
-                .Cancel => transition(status, 2, 1),
-                .Reassign => transition(status, 3, 1),
-                .Progress => transition(status, 4, 1),
-                .Complete => transition(status, 5, 1),
-                .Fail => transition(status, 6, 1),
-                .Wait => transition(status, 7, 1),
-                .Resume => transition(status, 8, 1),
-                .Retry => transition(status, 9, 1),
-                .Revoked => transition(transition(status, 1, 1), 6, 1),
+            let source: Option<RunStatus> = if row == next.slots.len() { .None } else { .Some(slot_status(next.slots[row])) }
+            let result = transition(source, change.action, true)
+            assert result is .Some(_)
+            if result is .Some(dest) {
+                let slot = WsSlot { status: slot_code(dest), queued: if dest == .Queued { change.attempt.clone() } else { "" } }
+                if row == next.slots.len() { next.slots.push(move slot) } else { next.slots[row] = move slot }
             }
-            assert dest >= 0
-            let slot = WsSlot { status: dest, queued: if dest == 0 { change.attempt.clone() } else { "" } }
-            if row == next.slots.len() { next.slots.push(move slot) } else { next.slots[row] = move slot }
         }
         next
     }
@@ -58,7 +61,7 @@ impl tardigrade.Effect<WsControl, u64> for WsDispatch {
     fn compute(control: WsControl) -> tardigrade.Output<u64> {
         let calls = Vec.new<tardigrade.Cmd>()
         for i in 0..control.slots.len() {
-            if control.slots[i].status == 0 {
+            if slot_status(control.slots[i]) == .Queued {
                 calls.push(tardigrade.Cmd.of(control.slots[i].queued, WsEnqueue { index: i }))
             }
         }
@@ -80,22 +83,22 @@ priv struct WsImage { base: tardigrade.Checkpoint, tail: Vec<tardigrade.EventRec
 // Base64 is ASCII. Leave room for serialization below the 128 KiB KV limit.
 priv const WS_CHUNK: i32 = 98304
 
-priv fn ws_load_image() -> i32 needs { Host } {
+priv fn ws_load_image() -> i32 needs { Values, StorageRead } {
     let root = kv("ws:actor:1")
-    if text(Host.sync_typeof(root)) != "number" { return root }
+    if text(Values.sync_typeof(root)) != "number" { return root }
     let parts = arr()
-    for i in 0..num(root).to_u64() { Host.push(parts, kv("ws:actor:1:$i")) }
-    Host.sync_join(parts, js(""))
+    for i in 0..num(root).to_u64() { Values.push(parts, kv("ws:actor:1:$i")) }
+    Values.sync_join(parts, js(""))
 }
 
-priv fn ws_save_image(state: i32, encoded: i32) needs { Host } {
-    let meta = Host.sync_metadata(state)
-    let previous = Host.length(get(meta, "actor"))
-    let size = Host.length(encoded)
+priv fn ws_save_image(state: i32, encoded: i32) needs { Values, StorageWrite } {
+    let meta = Values.sync_metadata(state)
+    let previous = Values.length(get(meta, "actor"))
+    let size = Values.length(encoded)
     let count = if size <= WS_CHUNK { 0 } else { (size + WS_CHUNK - 1) / WS_CHUNK }
     for i in 0..count.to_u64() {
         let start = i.to_i32() * WS_CHUNK
-        save("ws:actor:1:$i", Host.sync_slice(encoded, int(start), int(start + WS_CHUNK)))
+        save("ws:actor:1:$i", Values.sync_slice(encoded, int(start), int(start + WS_CHUNK)))
     }
     if previous > WS_CHUNK {
         let old = (previous + WS_CHUNK - 1) / WS_CHUNK
@@ -110,25 +113,30 @@ priv fn ws_encode(image: WsImage) -> str {
     std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
 }
 
-priv fn ws_decode(encoded: str) -> Option<WsImage> {
+priv fn decode_checkpoint<T: bind.Pack>(encoded: str) -> Option<T> {
     let bytes = std.buf.new<u8>()
     try {
         let _ = std.enc.base64_decode(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard, mut bytes)?
-        Option.Some(atoms.unpack<WsImage>(bytes.view_of())?)
-    } catch { _ => Option.None }
+        Option.Some(atoms.unpack<T>(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } | atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,
+    }
 }
 
-priv fn ws_open(state: i32) -> WsActor needs { Host } {
-    let meta = Host.sync_metadata(state)
+priv fn ws_open(state: i32) -> WsActor needs { Values, StorageRead } {
+    let meta = Values.sync_metadata(state)
     let stored = get(meta, "actor")
-    let initial = WsControl { revision: Host.numeric(get(state, "revision")).to_u64(), slots: Vec.new<WsSlot>() }
+    let initial = WsControl { revision: Values.numeric(get(state, "revision")).to_u64(), slots: Vec.new<WsSlot>() }
     if stored == 0 {
         let runs = get(state, "runs")
-        for i in 0..Host.length(runs).to_u64() {
-            let task = Host.at(runs, i.to_i32())
-            let status = ws_status(task)
-            let queued = if status == 0 { field(kv(field(task, "id")), "attempt") } else { "" }
-            initial.slots.push(WsSlot { status, queued })
+        for i in 0..Values.length(runs).to_u64() {
+            let task = Values.at(runs, i.to_i32())
+            let source = read_status<RunStatus>(task)
+            assert source is .Some(_)
+            if source is .Some(status) {
+                let queued = if status == .Queued { field(kv(field(task, "id")), "attempt") } else { "" }
+                initial.slots.push(WsSlot { status: slot_code(status), queued })
+            }
         }
     }
     let graph = tardigrade.Graph.new()
@@ -137,7 +145,7 @@ priv fn ws_open(state: i32) -> WsActor needs { Host } {
     if stored == 0 {
         setstr(meta, "actor", ws_encode(WsImage { base: graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }))
     } else {
-        let image = ws_decode(text(stored))
+        let image = decode_checkpoint<WsImage>(text(stored))
         assert image is .Some(_)
         if image is .Some(saved) {
             let restored = graph.restore(saved.base)
@@ -148,27 +156,33 @@ priv fn ws_open(state: i32) -> WsActor needs { Host } {
     WsActor { graph: move graph, control }
 }
 
-priv fn ws_project(state: i32, actor: WsActor) needs { Host } {
-    let value: Option<WsControl> = try { Option.Some(actor.graph.read(actor.control)?) } catch { _ => Option.None }
+priv fn ws_control(actor: WsActor) -> Option<WsControl> {
+    let value: Option<WsControl> = try { Option.Some(actor.graph.read(actor.control)?) } catch {
+        atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,
+    }
     assert value is .Some(_)
-    if value is .Some(control) {
+    move value
+}
+
+priv fn ws_project(state: i32, actor: WsActor) needs { Values, StorageRead } {
+    if ws_control(actor) is .Some(control) {
         // A rollback can advance the legacy rows without updating the graph.
         // Import that newer revision before any command changes those rows.
-        if control.revision < Host.numeric(get(state, "revision")).to_u64() {
-            Host.remove(Host.sync_metadata(state), "actor")
+        if control.revision < Values.numeric(get(state, "revision")).to_u64() {
+            Values.remove(Values.sync_metadata(state), "actor")
             let _ = ws_open(state)
             return
         }
         let runs = get(state, "runs")
-        assert control.slots.len() == Host.length(runs).to_u64()
-        put(state, "revision", Host.number(control.revision.to_f64()))
+        assert control.slots.len() == Values.length(runs).to_u64()
+        put(state, "revision", Values.number(control.revision.to_f64()))
         for i in 0..control.slots.len() {
-            setstr(Host.at(runs, i.to_i32()), "status", ws_status_name(control.slots[i].status))
+            setstr(Values.at(runs, i.to_i32()), "status", ws_status_name(slot_status(control.slots[i])))
         }
     }
 }
 
-priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Host } {
+priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Values, Sockets, StorageRead, StorageWrite } {
     let actor = ws_open(state)
     let image = WsImage { base: actor.graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }
     image.tail.push(actor.graph.send(actor.control, WsCommit { updates: updates.clone() }))
@@ -177,7 +191,7 @@ priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Host } {
     ws_store(state)
 }
 
-priv fn ws_run_commit(state: i32, id: str, action: WsAction, attempt: str = "") needs { Host } {
+priv fn ws_run_commit(state: i32, id: str, action: WsAction, attempt: str = "") needs { Values, Sockets, StorageRead, StorageWrite } {
     let updates = Vec.new<WsMove>()
     let index = ws_index(get(state, "runs"), id)
     assert index >= 0
@@ -185,18 +199,20 @@ priv fn ws_run_commit(state: i32, id: str, action: WsAction, attempt: str = "") 
     ws_commit(state, updates)
 }
 
-priv fn ws_pending(state: i32) -> i32 needs { Host } {
+priv fn ws_pending(state: i32) -> i32 needs { Values, StorageRead } {
     let actor = ws_open(state)
     let pending = actor.graph.pending_effects()
     let queued = arr()
     let runs = get(state, "runs")
     for i in 0..pending.len() {
-        let command: Option<WsEnqueue> = try { Option.Some(atoms.unpack<WsEnqueue>(pending[i].payload.view_of())?) } catch { _ => Option.None }
+        let command: Option<WsEnqueue> = try { Option.Some(atoms.unpack<WsEnqueue>(pending[i].payload.view_of())?) } catch {
+            atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,
+        }
         assert command is .Some(_)
         if command is .Some(call) {
-            let a = kv(field(Host.at(runs, call.index.to_i32()), "id"))
+            let a = kv(field(Values.at(runs, call.index.to_i32()), "id"))
             assert field(a, "attempt") == pending[i].pos.port
-            Host.push(queued, a)
+            Values.push(queued, a)
         }
     }
     queued

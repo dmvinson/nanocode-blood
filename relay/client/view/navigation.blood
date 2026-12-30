@@ -40,8 +40,8 @@ priv fn nav_section(page: str, trail: Vec<NavRoute>, phone: bool) -> str {
         "chat" | "inbox" => "chat",
         "new" => if phone { "chat" } else { "" },
         "settings" => if phone { "settings" } else { "" },
-        "apps" | "trip" | "pack" | "expenses" | "notes" => "apps",
-        _ => if !phone || (!trail.is_empty() && trail[0].page == "apps") { "apps" } else { "settings" },
+        "apps" => "apps",
+        _ => if !phone || demo_page(page) || (!trail.is_empty() && trail[0].page == "apps") { "apps" } else { "settings" },
     }
 }
 
@@ -183,8 +183,8 @@ priv fn navigate(req: NavRequest) -> NavResult {
     }
     match next.page {
         "inspect" => { next.connection = key.clone() },
-        "chat" | "inbox" | "apps" | "new" | "trip" | "pack" | "expenses" | "notes" | "memory" | "connections" | "approvals" | "settings" => {},
-        _ => { next = NavRoute {}; key = "" },
+        "chat" | "inbox" | "apps" | "new" | "memory" | "connections" | "approvals" | "settings" => {},
+        _ => { if !demo_page(next.page) { next = NavRoute {}; key = "" } },
     }
     let settings = req.event == .Hash && next.page == "settings"
     if settings { next = NavRoute {}; key = "" }

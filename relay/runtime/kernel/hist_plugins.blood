@@ -11,7 +11,7 @@ priv fn allowed(kind: str, fixtures: bool) -> bool {
     false
 }
 
-priv fn launcher(fixtures: bool) -> i32 needs { Host } {
+priv fn launcher(fixtures: bool) -> i32 needs { Values } {
     let result = obj()
     put(result, "version", int(1))
     let tiles = if fixtures {
@@ -23,7 +23,7 @@ priv fn launcher(fixtures: bool) -> i32 needs { Host } {
     result
 }
 
-priv fn initial_state(fixtures: bool) -> i32 needs { Host } {
+priv fn initial_state(fixtures: bool) -> i32 needs { Values, Plugins, Entropy } {
     let state = obj()
     put(state, "revision", int(0))
     put(state, "bots", parse("[{\"id\":\"scout\",\"name\":\"Scout\"},{\"id\":\"writer\",\"name\":\"Writer\"}]"))
@@ -33,7 +33,7 @@ priv fn initial_state(fixtures: bool) -> i32 needs { Host } {
     setstr(state, "campId", "")
     setstr(state, "note", "")
     if !fixtures { return state }
-    Host.push(threads, parse("{\"id\":\"big-sur\",\"name\":\"Big Sur\",\"botIds\":[\"scout\",\"writer\"]}"))
+    Values.push(threads, parse("{\"id\":\"big-sur\",\"name\":\"Big Sur\",\"botIds\":[\"scout\",\"writer\"]}"))
     put(state, "camps", parse("[{\"id\":\"pfeiffer\",\"name\":\"Pfeiffer Big Sur\",\"cost\":90},{\"id\":\"kirk\",\"name\":\"Kirk Creek\",\"cost\":70},{\"id\":\"fernwood\",\"name\":\"Fernwood\",\"cost\":150}]"))
     put(state, "expenses", parse("[{\"id\":\"camp\",\"label\":\"\",\"cost\":0},{\"id\":\"food\",\"label\":\"Groceries\",\"cost\":60},{\"id\":\"gas\",\"label\":\"Gas\",\"cost\":40}]"))
     put(state, "memories", parse("[{\"id\":\"shortlist\",\"botId\":\"scout\",\"text\":\"Big Sur shortlist: Pfeiffer Big Sur, Kirk Creek, Fernwood.\",\"sharedWith\":[]},{\"id\":\"budget\",\"botId\":\"scout\",\"text\":\"My private trip budget is $$275.\",\"sharedWith\":[]}]"))
@@ -42,12 +42,9 @@ priv fn initial_state(fixtures: bool) -> i32 needs { Host } {
     state
 }
 
-priv fn hist_error(message: str) -> i32 needs { Host } { -Host.sync_error(js(message)) }
-priv fn hist_string(value: i32) -> bool needs { Host } { text(Host.sync_typeof(value)) == "string" }
-
-priv fn hist_dispatch(state: i32, cmd: i32) -> i32 needs { Host } {
-    let records = Host.sync_assign(obj(), state)
-    for key in ["revision", "messages", "runs"] { Host.remove(records, key) }
+priv fn hist_dispatch(state: i32, cmd: i32, uid: str = "") -> i32 needs { Values, Plugins } {
+    let records = Values.sync_assign(obj(), state)
+    for key in ["revision", "messages", "runs"] { Values.remove(records, key) }
     let kind = field(cmd, "type")
     let command = obj()
     for key in ["name", "itemId", "campId", "text", "botId", "memoryId", "approvalId", "label", "expenseId"] {
@@ -55,62 +52,62 @@ priv fn hist_dispatch(state: i32, cmd: i32) -> i32 needs { Host } {
     }
     put(command, "botIds", arr())
     put(command, "cost", int(0))
-    let _ = Host.sync_assign(command, cmd)
-    Host.remove(command, "type")
+    let _ = Values.sync_assign(command, cmd)
+    Values.remove(command, "type")
     put(command, "kind", get(cmd, "type"))
-    let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
-    setstr(command, "uid", if creates { uuid() } else { "" })
+    setstr(command, "uid", uid)
     if kind == "pack.add" {
-        if !hist_string(get(cmd, "label")) { return hist_error("Invalid packing list") }
-        put(command, "label", Host.sync_trim(get(cmd, "label")))
+        if !is_string(get(cmd, "label")) { return host_error("Invalid packing list") }
+        put(command, "label", Values.sync_trim(get(cmd, "label")))
     }
     let items = get(cmd, "items")
     if kind == "pack.create" && items != 0 {
-        if !yes(Host.sync_isArray(items)) { return hist_error("Invalid packing list") }
+        if !is_array(items) { return host_error("Invalid packing list") }
         let labels = arr()
-        for i in 0..Host.length(items) {
-            let item = Host.at(items, i)
-            if !hist_string(item) { return hist_error("Invalid packing list") }
-            Host.push(labels, Host.sync_trim(item))
+        for i in 0..Values.length(items) {
+            let item = Values.at(items, i)
+            if !is_string(item) { return host_error("Invalid packing list") }
+            Values.push(labels, Values.sync_trim(item))
         }
         put(command, "items", labels)
         // Normalize legacy labels on a copy: rejection must leave state untouched.
-        let pack = Host.sync_clone(get(records, "pack"))
-        for i in 0..Host.length(pack) {
-            let item = Host.at(pack, i)
-            put(item, "label", Host.sync_trim(get(item, "label")))
+        let pack = Values.sync_clone(get(records, "pack"))
+        for i in 0..Values.length(pack) {
+            let item = Values.at(pack, i)
+            put(item, "label", Values.sync_trim(get(item, "label")))
         }
         put(records, "pack", pack)
     }
     let input = obj()
     put(input, "records", records)
     put(input, "command", command)
-    let result = Host.sync_plugin(input)
+    let result = Plugins.sync_plugin(input)
     if result < 0 { return result }
-    if hist_string(result) { return -Host.sync_error(result) }
+    if is_string(result) { return -Values.sync_error(result) }
     result
 }
 
-priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Host } {
+priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Values, Plugins, Entropy } {
     let kind = field(cmd, "type")
-    if kind == "note.edit" && !hist_string(get(cmd, "text")) { return hist_error("Missing note") }
-    if kind == "bot.update" && (!hist_string(get(cmd, "instructions")) || !hist_string(get(cmd, "model"))) {
-        return hist_error("Missing bot settings")
+    if kind == "note.edit" && !is_string(get(cmd, "text")) { return host_error("Missing note") }
+    if kind == "bot.update" && (!is_string(get(cmd, "instructions")) || !is_string(get(cmd, "model"))) {
+        return host_error("Missing bot settings")
     }
-    let result = hist_dispatch(state, cmd)
+    let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
+    let result = hist_dispatch(state, cmd, if creates { uuid() } else { "" })
     if result < 0 { return result }
-    if yes(Host.sync_isArray(result)) { return hist_error("Unknown command") }
-    Host.sync_assign(state, result)
+    if is_array(result) { return host_error("Unknown command") }
+    Values.sync_assign(state, result)
 }
 
-priv fn hist_has(values: i32, id: str) -> bool needs { Host } {
-    for i in 0..Host.length(values) {
-        if text(Host.at(values, i)) == id { return true }
+priv fn hist_has(values: i32, id: str) -> bool needs { Values } {
+    for i in 0..Values.length(values) {
+        if text(Values.at(values, i)) == id { return true }
     }
     false
 }
 
-priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Host } {
+priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values, Plugins } {
     let context = obj()
     let memories = arr()
     let grants = arr()
@@ -118,8 +115,8 @@ priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Host }
     put(context, "grants", grants)
     put(context, "member", flag(false))
     let threads = get(state, "threads")
-    for i in 0..Host.length(threads) {
-        let room = Host.at(threads, i)
+    for i in 0..Values.length(threads) {
+        let room = Values.at(threads, i)
         if field(room, "id") == threadId && hist_has(get(room, "botIds"), botId) {
             put(context, "member", flag(true))
             let cmd = obj()
@@ -128,12 +125,12 @@ priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Host }
             setstr(cmd, "botId", botId)
             let facts = hist_dispatch(state, cmd)
             if facts < 0 { return facts }
-            if !yes(Host.sync_isArray(facts)) { return hist_error("Invalid memory result") }
-            for j in 0..Host.length(facts) {
-                let fact = Host.at(facts, j)
-                Host.push(memories, get(fact, "text"))
+            if !is_array(facts) { return host_error("Invalid memory result") }
+            for j in 0..Values.length(facts) {
+                let fact = Values.at(facts, j)
+                Values.push(memories, get(fact, "text"))
                 let grant = field(fact, "grantId")
-                if !grant.is_empty() && !hist_has(grants, grant) { Host.push(grants, get(fact, "grantId")) }
+                if !grant.is_empty() && !hist_has(grants, grant) { Values.push(grants, get(fact, "grantId")) }
             }
             break
         }

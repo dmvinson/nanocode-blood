@@ -1,44 +1,44 @@
 namespace relay.kernel
 
 // Only an own property of the deployment's server table can supply argv.
-priv fn stdio_launch(server: i32, request: i32) -> i32 needs { Host } {
-    if !mcp_http_string(server) { return mcp_error("Unknown stdio server") }
-    let argv = get(Host.sync_env(js("SERVERS")), text(server))
-    if argv == 0 { return mcp_error("Unknown stdio server") }
-    if !mcp_array(argv) || Host.length(argv) == 0 { return mcp_error("Invalid stdio configuration") }
-    for i in 0..Host.length(argv) {
-        if !mcp_http_string(Host.at(argv, i)) { return mcp_error("Invalid stdio configuration") }
+priv fn stdio_launch(server: i32, request: i32) -> i32 needs { Values, Environment, Sandbox } {
+    if !is_string(server) { return host_error("Unknown stdio server") }
+    let argv = get(Environment.sync_env(js("SERVERS")), text(server))
+    if argv == 0 { return host_error("Unknown stdio server") }
+    if !is_array(argv) || Values.length(argv) == 0 { return host_error("Invalid stdio configuration") }
+    for i in 0..Values.length(argv) {
+        if !is_string(Values.at(argv, i)) { return host_error("Invalid stdio configuration") }
     }
-    Host.wait_sandbox_run(argv, request)
+    Sandbox.wait_sandbox_run(argv, request)
 }
 
 @export("relay_stdio_list")
-pub fn handle_stdio_list(server: i32) -> i32 needs { Host } {
+pub fn handle_stdio_list(server: i32) -> i32 needs { Values, Environment, Sandbox } {
     let tools = stdio_launch(server, 0)
-    if tools < 0 || mcp_array(tools) { return tools }
-    mcp_error("Expected tools")
+    if tools < 0 || is_array(tools) { return tools }
+    host_error("Expected tools")
 }
 
 @export("relay_stdio_call")
-pub fn handle_stdio_call(server: i32, tool: i32, args: i32) -> i32 needs { Host } {
+pub fn handle_stdio_call(server: i32, tool: i32, args: i32) -> i32 needs { Values, Environment, Sandbox } {
     let request = obj()
     put(request, "tool", tool)
     put(request, "args", args)
     let result = stdio_launch(server, request)
-    if result < 0 || mcp_http_string(result) { return result }
-    mcp_error("Expected tool result")
+    if result < 0 || is_string(result) { return result }
+    host_error("Expected tool result")
 }
 
-priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Host } {
+priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Values, Clock, Streams, Sandbox } {
     let options = parse("{\"stdin\":\"pipe\",\"stdout\":\"pipe\",\"stderr\":\"ignore\"}")
-    let signal = Host.sync_timeout(int(30000))
+    let signal = Clock.sync_timeout(int(30000))
     if signal < 0 { return signal }
     put(options, "signal", signal)
-    let child = Host.wait_container_exec(container, argv, options)
+    let child = Sandbox.wait_container_exec(container, argv, options)
     if child < 0 { return child }
-    let pipes = Host.sync_pipes(child)
+    let pipes = Sandbox.sync_pipes(child)
     if pipes < 0 { return pipes }
-    let decoder = Host.sync_fatalDecoder()
+    let decoder = Values.sync_fatalDecoder()
     if decoder < 0 { return decoder }
     let session = StdioSession {
         reader: get(pipes, "reader"), writer: get(pipes, "writer"), decoder: decoder,
@@ -46,26 +46,26 @@ priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Host 
     }
     let result = stdio_session(mut session, request)
     if result < 0 { return result }
-    let closed = Host.wait_writer_close(session.writer)
+    let closed = Sandbox.wait_writer_close(session.writer)
     if closed < 0 { return closed }
     result
 }
 
 @export("relay_stdio_run")
-pub fn handle_stdio_run(argv: i32, request: i32) -> i32 needs { Host } {
-    let container = Host.sync_container()
-    if container <= 1 { return mcp_error("Missing stdio container") }
-    let images = Host.sync_prop(container, js("images"))
-    let image = Host.sync_prop(images, js("stdio"))
+pub fn handle_stdio_run(argv: i32, request: i32) -> i32 needs { Values, Clock, Streams, Sandbox } {
+    let container = Sandbox.sync_container()
+    if container <= 1 { return host_error("Missing stdio container") }
+    let images = Values.sync_prop(container, js("images"))
+    let image = Values.sync_prop(images, js("stdio"))
     if image < 0 { return image }
     let options = obj()
     put(options, "image", image)
     put(options, "enableInternet", flag(false))
-    let started = Host.sync_container_start(container, options)
+    let started = Sandbox.sync_container_start(container, options)
     if started < 0 { return started }
     // All errors after start, including failed exec and protocol errors, pass through destroy.
     let result = stdio_exec(container, argv, request)
-    let destroyed = Host.wait_container_destroy(container)
+    let destroyed = Sandbox.wait_container_destroy(container)
     if destroyed < 0 { return destroyed }
     result
 }

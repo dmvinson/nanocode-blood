@@ -66,7 +66,8 @@ async function replay(seed) {
     const body = JSON.parse(init.body)
     calls++
     advance(delay)
-    if (calls === 1) throw Error(pick(2) ? secret : 'Connect ChatGPT to continue')
+    // A transport exception that happens to match our UI copy is not a 401.
+    if (calls === 1) throw Error('Connect ChatGPT to continue')
     const output = []
     if (calls === 2) {
       const tool = body.tools[0].tools.find(t => t.description.includes(' / post_note:'))
@@ -117,6 +118,9 @@ async function replay(seed) {
   await workspace.alarm() // failed dispatch
   advance(5000)
   await deliver()
+  const failed = (await read('state')).runs.at(-1)
+  assert.equal(failed.status, 'failed')
+  assert.notEqual(failed.code, 'connect')
   await read('command', { type: 'run.retry', runId, clientId: 'retry-' + secret })
   await read('command', send) // late duplicate must not be assigned to the retry
   await deliver()
@@ -144,6 +148,7 @@ async function replay(seed) {
   assert.equal(new Set(trace.map(e => e.attempt).filter(Boolean)).size, 3)
   assert.ok(trace.filter(e => e.outcome === 'replay').every(e => !e.attempt))
   const has = (stage, outcome) => trace.some(e => e.stage === stage && e.outcome === outcome)
+  assert.ok(has('provider', 'failed') && !has('provider', 'connect'))
   assert.ok(has('dispatch', 'uncertain') && has('dispatch', 'ok') && has('send', 'replay') && has('retry', 'queued'))
   assert.ok(trace.some(e => e.stage === 'claim' && e.ms > 5000))
   assert.ok(has('tool', 'pending') && has('approval', approve ? 'completed' : 'rejected') && has('resume', 'queued'))

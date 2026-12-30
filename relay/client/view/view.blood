@@ -1,175 +1,10 @@
 namespace relay.view
 
-// The transport owns the latest State; neither host computes app data or permissions.
-@derive(std.Json)
-priv struct Bot { id: str, name: str, instructions: str = "", model: str = "" }
-@derive(std.Json)
-priv struct Room { id: str, name: str, botIds: Vec<str> }
-@derive(std.Json)
-priv struct Attachment { name: str }
-@derive(std.Json)
-priv struct Message {
-    id: str, threadId: str, author: str, text: str, app: str = "", replyTo: str = "",
-    attachment: Option<Attachment>, clientId: str = "",
-}
-@derive(std.Json)
-priv struct Run {
-    id: str, threadId: str, botId: str, status: str, text: str,
-    messageId: str = "", requestId: str = "", code: str = "", retryClientId: str = "",
-}
-@derive(std.Json)
-priv struct Item { id: str, label: str, done: bool }
-@derive(std.Json)
-priv struct Camp { id: str, name: str, cost: f64 }
-@derive(std.Json)
-priv struct Expense { id: str, label: str, cost: f64 }
-@derive(std.Json)
-priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
-@derive(std.Json)
-priv struct Approval { id: str, text: str, status: str }
-@derive(std.Json)
-priv struct Tool {
-    name: str, description: str, readOnly: bool,
-    @std.Json(raw: true) inputSchema: str,
-}
-@derive(std.Json)
-priv struct Grant { botId: str, tool: str, mode: str }
-@derive(std.Json)
-priv struct Connection { id: str, name: str, kind: str, auth: str, tools: Vec<Tool>, grants: Vec<Grant> }
-@derive(std.Json)
-priv struct Call {
-    id: str, connectionId: str, botId: str, tool: str, status: str, result: str = "",
-    @std.Json(raw: true) args: str,
-}
-@derive(std.Json)
-priv struct Mcp {
-    connections: Vec<Connection> = Vec.new<Connection>(), requests: Vec<Call> = Vec.new<Call>(),
-    servers: Vec<str> = Vec.new<str>(), fixtures: bool = false,
-}
-@derive(std.Json)
-priv struct State {
-    revision: i64 = -1,
-    bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
-    pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
-    note: str, memories: Vec<Memory>, approvals: Vec<Approval>, mcp: Mcp = Mcp {},
-    @std.Json(raw: true) launcher: str = "null",
-}
-@derive(std.Json)
-priv struct Tile { target: str, title: str }
-@derive(std.Json)
-priv struct Launcher { version: u64, tiles: Vec<Tile> }
-@derive(std.Json)
-priv struct Pending {
-    @std.Json(rename: "type") op: str, clientId: str, threadId: str = "", runId: str = "",
-    // Only a local enqueue needs the message identity. Never copy attachment data.
-    botId: str = "", text: str = "", attached: bool = false, sending: bool = false,
-}
 @derive(std.Json)
 priv struct Request {
     state: State, page: str, thread: str, connection: str = "", tool: str = "",
+    chatGPTConnected: bool = false,
 }
-
-// A run retains only its most recent retry receipt. Status changes, including
-// cancellation, prove nothing about which client submitted the command.
-@derive(Copy)
-priv enum Receipt { Pending, Confirmed, MissingRun }
-
-priv fn receipt(s: State, item: Pending) -> Receipt {
-    if item.clientId == "" { return Receipt.Pending }
-    if item.op == "message.send" && item.threadId != "" {
-        for i in 0..s.messages.len() {
-            let m = s.messages[i]
-            if m.author == "user" && m.threadId == item.threadId && m.clientId == item.clientId { return Receipt.Confirmed }
-        }
-    } else if item.op == "run.retry" && item.runId != "" {
-        for i in 0..s.runs.len() {
-            let r = s.runs[i]
-            if r.id == item.runId {
-                return if r.retryClientId == item.clientId { Receipt.Confirmed } else { Receipt.Pending }
-            }
-        }
-        return Receipt.MissingRun
-    }
-    Receipt.Pending
-}
-
-// A retry by ID may never recreate a retired intent. A starter or run button
-// reuses an equivalent pending command. Native composer submissions are fresh.
-priv fn dispatch(req: SyncInput, intent: Pending) -> str {
-    if req.fresh { return intent.clientId.clone() }
-    for i in 0..req.outbox.len() {
-        let item = req.outbox[i]
-        let same = if req.retry { item.clientId == intent.clientId }
-            else if item.op != intent.op || item.attached { false }
-            else if item.op == "run.retry" { item.runId == intent.runId }
-            else { item.threadId == intent.threadId && item.botId == intent.botId && item.text == intent.text }
-        if same { return if item.sending { "" } else { item.clientId.clone() } }
-    }
-    if req.retry { "" } else { intent.clientId.clone() }
-}
-
-@derive(std.Json)
-priv struct SyncInput {
-    current: i64 = -1, target: i64 = -1, event: i64 = -1,
-    status: i32 = 0, command: bool = false, chat: bool = false,
-    connected: bool = false, signedOut: bool = false, pollOK: bool = false,
-    state: Option<State>, outbox: Vec<Pending> = Vec.new<Pending>(),
-    intent: Option<Pending>, fresh: bool = false, retry: bool = false, clientId: str = "",
-}
-@derive(std.Json)
-priv struct Decision {
-    apply: bool = false, confirmed: Vec<str> = Vec.new<str>(), accepted: bool = false,
-    missing: Vec<str> = Vec.new<str>(), send: str = "",
-    signOut: bool, target: i64, refresh: bool = false, pollMs: i32 = 0, reconnectMs: i32 = 0,
-}
-
-priv fn decide(req: SyncInput) -> Decision {
-    let denied = req.signedOut || req.status == 401 || (req.status == 403 && !req.command && !req.chat)
-    let result = Decision { signOut: denied, target: req.target }
-    if denied { return move result }
-    if req.intent is .Some(intent) { result.send = dispatch(req, intent) }
-    if req.event > req.target && req.event <= 9007199254740991 { result.target = req.event }
-    let current = req.current
-    // An observed receipt survives a lost reply. A successful replay POST is
-    // also authoritative when a subsequent retry has already replaced its ID.
-    result.accepted = if req.chat { req.clientId != "" } else { req.status == 204 }
-    if req.chat {
-        for i in 0..req.outbox.len() {
-            if req.outbox[i].clientId == req.clientId {
-                result.accepted = false
-                break
-            }
-        }
-    }
-    if req.status == 200 && req.state is .Some(s) {
-        if s.revision >= 0 && s.revision <= 9007199254740991 {
-            result.accepted = true
-            result.apply = s.revision > current
-            for i in 0..req.outbox.len() {
-                let item = req.outbox[i]
-                if req.chat && req.clientId != "" && item.clientId == req.clientId {
-                    result.confirmed.push(item.clientId.clone())
-                    continue
-                }
-                match receipt(s, item) {
-                    .Confirmed => { result.confirmed.push(item.clientId.clone()) },
-                    // Only the initial full snapshot can retire orphaned restored retries.
-                    .MissingRun => { if current < 0 && !item.sending { result.missing.push(item.clientId.clone()) } },
-                    .Pending => {},
-                }
-            }
-            if result.apply { current = s.revision }
-        }
-    }
-    result.refresh = current < 0 || result.target > current
-    // Hosts can reschedule after rendering, with any hints received during I/O.
-    result.pollMs = if !req.pollOK && !result.accepted { 1200 } else if result.refresh { 100 } else if req.connected { 15000 } else { 1200 }
-    result.reconnectMs = if req.connected { 0 } else { 3000 }
-    move result
-}
-
-@export("relay_sync")
-pub fn relay_sync(input: [u8], mut out: [u8]) -> i32 { project(input, mut out, decide) }
 
 // The wire names are also the action inventory for deterministic replay.
 @derive(Copy, Eq, std.Json)
@@ -222,25 +57,6 @@ priv struct Screen {
     idle: bool = true,
 }
 
-// A launcher can reorder and rename installed tiles, never supply actions.
-// Reject the entire layout if it would strand an app or duplicate a route.
-priv fn arrange(mut tiles: Vec<Row>, raw: str) {
-    let layout = try { std.json.decode<Launcher>(raw)? } catch { std.json.Bad { .. } => { return } }
-    if layout.version != 1 || layout.tiles.len() != tiles.len() { return }
-    let available = Map.new<str, u64>()
-    for i in 0..tiles.len() { available.insert(tiles[i].target.clone(), i) }
-    let ordered = Vec.new<Row>()
-    for tile in layout.tiles {
-        let .Some(i) = available.remove(tile.target) else { return }
-        let title = tile.title.trim()
-        if title.is_empty() || title.len() > 80 || title.contains("\n") || title.contains("\r") { return }
-        let row = tiles[i].clone()
-        row.title = title.clone()
-        ordered.push(move row)
-    }
-    tiles = move ordered
-}
-
 priv fn name(s: State, id: str) -> str {
     for i in 0..s.bots.len() {
         if s.bots[i].id == id { return s.bots[i].name.clone() }
@@ -248,78 +64,7 @@ priv fn name(s: State, id: str) -> str {
     id.clone()
 }
 
-priv fn money(n: f64) -> str {
-    let cents = (n * 100.0 + 0.5).to_u64()
-    let dollars = std.text.join(["$", "${cents / 100}"], "")
-    let rest = cents % 100
-    if rest == 0 { return dollars }
-    if rest < 10 { return "${dollars}.0${rest}" }
-    "${dollars}.${rest}"
-}
-
 priv fn plural(n: u64, noun: str) -> str { if n == 1 { "1 ${noun}" } else { "${n} ${noun}s" } }
-
-priv fn access(t: Tool) -> str { if t.readOnly { "Read only" } else { "Can make changes" } }
-
-priv fn direct(room: Room) -> bool { room.botIds.len() == 1 && room.botIds[0] == room.id }
-
-priv fn tool_request(mut rows: Vec<Row>, s: State, r: Call) {
-    let server = r.connectionId.clone()
-    for c in s.mcp.connections {
-        if c.id == r.connectionId { server = c.name.clone() }
-    }
-    let bot = name(s, r.botId)
-    rows.push(Row { kind: "info", key: r.id.clone(), title: "${r.tool} · ${r.status}", summary: "${bot} → ${server}", detail: "${bot} (${r.botId}) → ${server} (${r.connectionId})" })
-    rows.push(Row { kind: "code", key: r.id.clone(), title: "Exact arguments", detail: r.args.clone() })
-    if r.status == "pending" {
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Approve and run", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(true) } })
-        rows.push(Row { kind: "mcp", key: r.id.clone(), title: "Reject", action: Action { op: .Some(RowCommand.Decide), requestId: r.id.clone(), approve: Option.Some(false) } })
-    }
-    if r.result != "" { rows.push(Row { kind: "code", key: r.id.clone(), title: "Result", detail: r.result.clone() }) }
-}
-
-// Keep detail untouched for copy/share. Only project blocks when a fence opens.
-priv fn assistant(title: str, detail: str, key: str) -> Row {
-    let row = Row { kind: "message", title: title.clone(), detail: detail.clone(), key: key.clone() }
-    if !detail.contains("```") && !detail.contains("~~~") { return row }
-    let lines = detail.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    let body = Vec.new<str>()
-    let marker = 0u8
-    let width = 0u64
-    let strip = 0u64
-    let language: Option<str> = Option.None
-    for line in lines {
-        let indent = 0u64
-        while indent < line.len() && line.byte(indent) == 32u8 { indent += 1 }
-        let trimmed = line[indent..line.len()]
-        if indent <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            let first = line.byte(indent)
-            let end = indent + 3
-            while end < line.len() && line.byte(end) == first { end += 1 }
-            let run = end - indent
-            let info = line[end..line.len()]
-            let opens = marker == 0 && (trimmed.starts_with("~") || !info.contains("`"))
-            let closes = first == marker && run >= width && info.trim().is_empty()
-            if opens || closes {
-                if !body.is_empty() || closes {
-                    row.blocks.push(Block { text: std.text.join(body, "\n"), language: language.clone() })
-                    body.clear()
-                }
-                marker = if opens { first } else { 0u8 }
-                width = run
-                strip = if opens { indent } else { 0u64 }
-                language = if opens { Option.Some(info.trim().replace("\t", " ").split(" ")[0].clone()) } else { Option.None }
-                continue
-            }
-        }
-        let start = if indent < strip { indent } else { strip }
-        body.push(line[start..line.len()].clone())
-    }
-    if marker != 0 || (!row.blocks.is_empty() && !body.is_empty()) {
-        row.blocks.push(Block { text: std.text.join(body, "\n"), language: move language })
-    }
-    row
-}
 
 priv fn membership(ids: Vec<str>) -> Set<str> {
     let members = Set.new<str>()
@@ -327,299 +72,37 @@ priv fn membership(ids: Vec<str>) -> Set<str> {
     members
 }
 
-priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run) {
-    rows.push(assistant("${name(s, r.botId)} · ${r.status}", r.text, r.id))
-    if r.status == "waiting" {
-        for call in s.mcp.requests {
-            if call.id == r.requestId && call.botId == r.botId && call.status == "pending" {
-                tool_request(mut rows, s, call)
-                break
-            }
-        }
-    }
-    if r.status == "queued" || r.status == "running" {
-        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: .Some(RowCommand.Cancel), runId: r.id.clone() } })
-        let dm = direct(room)
-        let members = membership(room.botIds)
-        for b in s.bots {
-            if b.id == r.botId { continue }
-            if !dm && !members.contains(b.id) { continue }
-            let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
-            rows.push(Row { kind: "button", title: move label, action: Action { op: .Some(RowCommand.Reassign), runId: r.id.clone(), botId: b.id.clone() } })
-        }
-    } else if r.status == "failed" || r.status == "cancelled" {
-        if r.code == "connect" {
-            rows.push(Row { kind: "connectChatGPT", title: "Connect ChatGPT" })
-        }
-        rows.push(Row { kind: "button", title: "Retry", action: Action { op: .Some(RowCommand.Retry), runId: r.id.clone() } })
-    }
-}
-
-priv fn message_text(m: Message) -> str {
-    if m.attachment is .Some(file) {
-        if m.text.is_empty() { return file.name.clone() }
-        return "${m.text}\n${file.name}"
-    }
-    m.text.clone()
-}
-
-priv struct Turn { messages: Vec<u64> = Vec.new<u64>(), runs: Vec<u64> = Vec.new<u64>() }
-
-// Use transcript positions, not completion order. Unlinked messages stay in place;
-// unlinked active runs retain their legacy position after the transcript.
-priv fn turns(s: State, tid: str) -> Vec<Turn> {
-    let slots = Vec.new<Turn>()
-    let prompts = Map.new<str, u64>()
-    for i in 0..s.messages.len() {
-        let m = s.messages[i]
-        if m.threadId != tid { continue }
-        if m.author == "user" { prompts.insert(m.id.clone(), slots.len()) }
-        slots.push(Turn {})
-    }
-    slots.push(Turn {})
-    let position = 0u64
-    for i in 0..s.messages.len() {
-        let m = s.messages[i]
-        if m.threadId != tid { continue }
-        let slot = if m.author == "user" { position } else { prompts.lookup(m.replyTo) ?? position }
-        slots[slot].messages.push(i)
-        position += 1
-    }
-    for i in 0..s.runs.len() {
-        let r = s.runs[i]
-        if r.threadId != tid || r.status == "completed" { continue }
-        let slot = prompts.lookup(r.messageId) ?? position
-        slots[slot].runs.push(i)
-    }
-    move slots
-}
-
 priv fn render(req: Request) -> Screen {
     let s = req.state
     let demo = s.mcp.fixtures
-    let page = if !demo && (req.page == "trip" || req.page == "pack" || req.page == "expenses" || req.page == "notes") { "apps" } else { req.page }
+    let page = req.page
     let tid = req.thread
     let v = Screen { title: "Messages", inbox: Vec.new<Row>(), rows: Vec.new<Row>(), bots: s.bots.clone(), pending: 0 }
     for i in 0..s.runs.len() {
         let status = s.runs[i].status
         if status != "completed" && status != "failed" && status != "cancelled" { v.idle = false }
     }
-    let count = 0u64
-    for i in 0..s.pack.len() { if s.pack[i].done { count += 1 } }
-    let packed = if s.pack.is_empty() { "No items yet" } else { "${count}/${s.pack.len()} packed" }
-    let site = "Choose a campsite"
-    for i in 0..s.camps.len() { if s.camps[i].id == s.campId { site = s.camps[i].name.clone() } }
-    let total = 0.0f64
-    for i in 0..s.expenses.len() { total += s.expenses[i].cost }
-    let tiles = Vec.new<Row>()
     if demo {
-        tiles.push(Row { kind: "tile", title: "Trip planner", detail: site.clone(), target: "trip" })
-        tiles.push(Row { kind: "tile", title: "Pack list", detail: packed.clone(), target: "pack" })
-        tiles.push(Row { kind: "tile", title: "Expenses", detail: "${money(total)} planned", target: "expenses" })
-        tiles.push(Row { kind: "tile", title: "Field notes", detail: if s.note == "" { "Blank note" } else { "Trip journal" }, target: "notes" })
         for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
     }
     for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
-    if !demo && page == "apps" {
-        tiles.push(Row { kind: "tile", title: "Connections", detail: if s.mcp.connections.is_empty() { "Connect a service" } else { "${s.mcp.connections.len()} connected" }, target: "connections" })
-        tiles.push(Row { kind: "tile", title: "Saved facts", detail: if s.memories.is_empty() { "Add a fact" } else { plural(s.memories.len(), "fact") }, target: "memory" })
-        tiles.push(Row { kind: "tile", title: "Approvals", detail: if v.pending == 0 { "All caught up" } else { "${v.pending} waiting" }, target: "approvals" })
-    }
-    arrange(mut tiles, s.launcher)
-    for tile in tiles { if tile.target == page { v.title = tile.title.clone() } }
-    // All hosts show active rooms first, then unused rooms in creation order.
-    let rooms = Map.new<str, u64>()
-    for i in 0..s.threads.len() { rooms.insert(s.threads[i].id.clone(), i) }
-    let latest = Vec.filled(s.threads.len(), 0u64)
-    let order = Vec.new<u64>()
-    for offset in 0..s.messages.len() {
-        let j = s.messages.len() - offset - 1
-        if rooms.lookup(s.messages[j].threadId) is .Some(i) {
-            if latest[i] == 0 {
-                latest[i] = j + 1
-                order.push(i)
-            }
-        }
-    }
-    for i in 0..s.threads.len() { if latest[i] == 0 { order.push(i) } }
-    for i in order {
-        let room = s.threads[i]
-        let last = latest[i]
-        if !demo && room.id == "big-sur" && last == 0 { continue }
-        let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
-        let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
-        v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), editorKey: "compose:${room.id}", selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
-    }
-    if page == "apps" {
-        v.title = "Apps"
-        for i in 0..tiles.len() { v.rows.push(tiles[i].clone()) }
-        if demo { v.rows.push(Row { kind: "manage", title: "Connections", detail: "${s.mcp.connections.len()} connected · Manage tools and bot access", target: "connections" }) }
+    inbox(mut v, s, tid)
+    if page == "apps" || demo_page(page) {
+        if demo { demo_apps(mut v, s, page) } else { apps(mut v, s) }
     } else if page == "connections" {
-        v.title = "Connections"
-        v.rows.push(Row { kind: "heading", title: "MCP servers", detail: "${s.mcp.connections.len()} connected" })
-        for i in 0..s.mcp.connections.len() {
-            let c = s.mcp.connections[i]
-            v.rows.push(Row { kind: "manage", title: c.name.clone(), detail: "${plural(c.tools.len(), "tool")} · ${plural(c.grants.len(), "permission")}", key: c.id.clone(), target: "inspect" })
-        }
-        if s.mcp.fixtures {
-            if s.mcp.connections.is_empty() {
-                v.rows.push(Row { kind: "info", title: "Try a demo server", detail: "Discover weather and post_note. Both run locally with simulated data. No credentials needed." })
-                v.rows.push(Row { kind: "fixture", title: "Connect demo server", action: Action { op: .Some(RowCommand.Connect) } })
-            }
-        } else {
-            v.rows.push(Row { kind: "setup", title: "Connect a server", recipients: s.mcp.servers.clone() })
-        }
+        connections(mut v, s)
     } else if page == "inspect" {
-        v.title = "Tools"
-        v.rows.push(Row { kind: "link", title: "← Connections", target: "connections" })
-        for i in 0..s.mcp.connections.len() {
-            let c = s.mcp.connections[i]
-            if c.id != req.connection { continue }
-            v.title = c.name.clone()
-            if req.tool == "" {
-                v.rows.push(Row { kind: "info", title: plural(c.tools.len(), "tool"), summary: "Connection details", detail: "Transport: ${c.kind} · Authentication: ${c.auth}" })
-                v.rows.push(Row { kind: "mcp", title: "Refresh tools", action: Action { op: .Some(RowCommand.Refresh), connectionId: c.id.clone() } })
-                v.rows.push(Row { kind: "mcp", title: "Disconnect", action: Action { op: .Some(RowCommand.Disconnect), connectionId: c.id.clone() } })
-                for j in 0..c.tools.len() {
-                    let t = c.tools[j]
-                    v.rows.push(Row { kind: "toolEntry", title: t.name.clone(), detail: access(t), key: c.id.clone(), target: "inspect" })
-                }
-            } else {
-                v.rows.push(Row { kind: "link", title: "All tools", target: "inspect", key: c.id.clone() })
-                for j in 0..c.tools.len() {
-                    let t = c.tools[j]
-                    if t.name != req.tool { continue }
-                    v.rows.push(Row { kind: "info", title: "${t.name} · ${access(t)}", detail: t.description.clone() })
-                    v.rows.push(Row { kind: "code", title: "Input schema", detail: t.inputSchema.clone() })
-                    v.rows.push(Row { kind: "heading", title: "Bot access" })
-                    let modes = Map.new<str, str>()
-                    for grant in c.grants {
-                        if grant.tool == t.name { modes.insert(grant.botId.clone(), grant.mode.clone()) }
-                    }
-                    for k in 0..s.bots.len() {
-                        let b = s.bots[k]
-                        let mode = modes.lookup(b.id) ?? "off"
-                        v.rows.push(Row { kind: "grant", title: b.name.clone(), detail: mode.clone(), selected: t.readOnly, action: Action { op: .Some(RowCommand.Grant), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() } })
-                        if mode != "off" {
-                            let example = if c.kind == "fixture" && t.name == "weather" { "{\"city\": \"Big Sur\"}" } else if c.kind == "fixture" && t.name == "post_note" { "{\"text\": \"Meet at noon\"}" } else { "{}" }
-                            let call = Action { op: .Some(RowCommand.Call), connectionId: c.id.clone(), tool: t.name.clone(), botId: b.id.clone() }
-                            v.rows.push(Row { kind: "call", title: if mode == "auto" { "Run as ${b.name}" } else { "Request as ${b.name}" }, detail: example.clone(), field: "args", key: std.json.encode(call), action: move call })
-                        }
-                    }
-                    v.rows.push(Row { kind: "link", title: "Review requests", target: "approvals" })
-                }
-            }
-        }
-        if v.rows.len() <= 2 { v.rows.push(Row { kind: "info", title: "No longer available", detail: "Return to Connections to check for changes." }) }
-    } else if page == "trip" {
-        v.title = "Big Sur weekend"
-        v.rows.push(Row { kind: "poster", title: site.clone(), detail: "${packed} · ${money(total)} total" })
-        for i in 0..s.camps.len() {
-            let c = s.camps[i]
-            v.rows.push(Row { kind: "choice", title: c.name.clone(), detail: money(c.cost), selected: c.id == s.campId, action: Action { op: .Some(RowCommand.SelectTrip), campId: c.id.clone() } })
-        }
-        for tile in tiles { if tile.target != "trip" { v.rows.push(tile.clone()) } }
-        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
-    } else if page == "pack" {
-        v.rows.push(Row { kind: "heading", title: packed.clone(), detail: site.clone() })
-        if s.pack.is_empty() { v.rows.push(Row { kind: "button", title: "Create packing list", action: Action { op: .Some(RowCommand.Pack) } }) }
-        v.rows.push(Row { kind: "input", title: "Add an item", field: "label", action: Action { op: .Some(RowCommand.AddItem) } })
-        for i in 0..s.pack.len() {
-            let item = s.pack[i]
-            v.rows.push(Row { kind: "check", title: item.label.clone(), selected: item.done, action: Action { op: .Some(RowCommand.Toggle), itemId: item.id.clone(), done: Option.Some(!item.done) } })
-            v.rows.push(Row { kind: "remove", title: "Remove ${item.label}", action: Action { op: .Some(RowCommand.RemoveItem), itemId: item.id.clone() } })
-        }
-    } else if page == "expenses" {
-        v.rows.push(Row { kind: "heading", title: "${money(total)} planned", detail: site.clone() })
-        v.rows.push(Row { kind: "cost", title: "Expense name", field: "label", action: Action { op: .Some(RowCommand.AddExpense) } })
-        for i in 0..s.expenses.len() {
-            let e = s.expenses[i]
-            v.rows.push(Row { kind: "amount", title: e.label.clone(), detail: money(e.cost) })
-            if e.id != "camp" { v.rows.push(Row { kind: "remove", title: "Remove ${e.label}", action: Action { op: .Some(RowCommand.RemoveExpense), expenseId: e.id.clone() } }) }
-        }
-    } else if page == "notes" {
-        v.rows.push(Row { kind: "editor", title: "Trip notes", detail: s.note.clone(), field: "text", action: Action { op: .Some(RowCommand.Edit) } })
-        v.rows.push(Row { kind: "button", title: "Propose saved note", action: Action { op: .Some(RowCommand.Propose) } })
-        v.rows.push(Row { kind: "link", title: "Review drafts", target: "approvals" })
+        inspect(mut v, req)
     } else if page == "approvals" {
-        v.title = "Approvals"
-        if v.pending == 0 { v.rows.push(Row { kind: "heading", title: "Nothing waiting for approval" }) }
-        if !s.mcp.requests.is_empty() { v.rows.push(Row { kind: "heading", title: "Tool requests" }) }
-        for i in 0..s.mcp.requests.len() {
-            tool_request(mut v.rows, s, s.mcp.requests[s.mcp.requests.len() - 1 - i])
-        }
-        if !demo { return v }
-        if !s.approvals.is_empty() { v.rows.push(Row { kind: "heading", title: "Simulated sends" }) }
-        for i in 0..s.approvals.len() {
-            let a = s.approvals[s.approvals.len() - 1 - i]
-            v.rows.push(Row { kind: "message", title: a.status.clone(), detail: a.text.clone(), key: a.id.clone() })
-            if a.status == "pending" {
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Approve", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(true) } })
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Decline", action: Action { op: .Some(RowCommand.Approve), approvalId: a.id.clone(), approve: Option.Some(false) } })
-            } else if a.status == "approved" {
-                v.rows.push(Row { kind: "button", key: a.id.clone(), title: "Simulate send", action: Action { op: .Some(RowCommand.Simulate), approvalId: a.id.clone() } })
-            }
-        }
-        v.rows.push(Row { kind: "link", title: "Edit field notes", target: "notes" })
+        approvals(mut v, s)
     } else if page == "new" {
         v.title = "New conversation"
         v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(RowCommand.CreateBot) } })
         v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(RowCommand.CreateGroup) } })
     } else if page == "memory" {
-        v.title = "Saved facts"
-        for i in 0..s.bots.len() {
-            let b = s.bots[i]
-            v.rows.push(Row { kind: "heading", title: b.name.clone() })
-            v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: .Some(RowCommand.Remember), botId: b.id.clone() } })
-            for j in 0..s.memories.len() {
-                let m = s.memories[j]
-                if m.botId != b.id { continue }
-                v.rows.push(Row { kind: "message", title: if m.sharedWith.is_empty() { "Private" } else { "Shared" }, detail: m.text.clone(), key: m.id.clone() })
-                let readers = membership(m.sharedWith)
-                for k in 0..s.bots.len() {
-                    let other = s.bots[k]
-                    if other.id == b.id { continue }
-                    let shared = readers.contains(other.id)
-                    v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(RowCommand.Revoke) } else { .Some(RowCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } })
-                }
-            }
-        }
+        memories(mut v, s)
     } else {
-        for i in 0..s.threads.len() {
-            let room = s.threads[i]
-            if room.id != tid || room.botIds.is_empty() { continue }
-            v.title = room.name.clone()
-            for turn in turns(s, tid) {
-                for j in turn.messages {
-                    let m = s.messages[j]
-                    if m.author == "user" {
-                        v.rows.push(Row { kind: "mine", title: name(s, m.author), detail: message_text(m), key: m.id.clone() })
-                    } else {
-                        v.rows.push(assistant(name(s, m.author), message_text(m), m.id))
-                    }
-                    for k in 0..tiles.len() {
-                        if tiles[k].target == m.app {
-                            let card = tiles[k].clone()
-                            card.kind = "card"
-                            if m.app == "trip" { card.detail = "${site} · ${packed}" }
-                            v.rows.push(move card)
-                        }
-                    }
-                }
-                for j in turn.runs { run_rows(mut v.rows, s, room, s.runs[j]) }
-            }
-            if demo && v.rows.is_empty() && tid == "scout" {
-                v.rows.push(Row { kind: "message", title: room.name.clone(), detail: "Planning a weekend away? Ask me to make a list, then check things off here or in Apps." })
-                let prompt = "Make a packing list for Big Sur"
-                v.rows.push(Row { kind: "button", title: prompt.clone(), action: Action { op: .Some(RowCommand.Send), text: .Some(prompt.clone()), threadId: tid.clone(), botId: tid.clone() } })
-            } else if v.rows.is_empty() {
-                v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
-            }
-            if demo && direct(room) {
-                v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: .Some(RowCommand.Read), threadId: tid.clone() } })
-            }
-            v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(RowCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } })
-        }
+        chat(mut v, s, tid, req.chatGPTConnected)
     }
     // Two bots can share a display name. Key editors by their bound command,
     // and keep a chat's draft stable across recipient and profile changes.

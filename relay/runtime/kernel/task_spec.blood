@@ -1,18 +1,22 @@
 namespace relay.kernel
 
-// Independent run protocol in the index order of transition. Rows are sources;
-// entries are destinations. -1 as a result means reject (no state change),
-// distinct from an accepted self-loop such as recovering a running attempt.
+// The independent matrix uses frozen workspace.v1 codes, not enum ordinals.
+priv fn protocol_states() -> [Option<RunStatus>; 7] {
+    [.None, .Some(.Queued), .Some(.Running), .Some(.Completed), .Some(.Cancelled), .Some(.Failed), .Some(.Waiting)]
+}
+
 test "run protocol: exhaustive conformance and recoverability" {
-    // submit, start, cancel, reassign, progress, complete, fail, wait, resume, retry
-    let protocol: [[i32; 10]; 7] = [
-        [ 0, -1, -1, -1, -1, -1, -1, -1, -1, -1], // absent
-        [-1,  1,  3,  0, -1, -1, -1, -1, -1, -1], // queued
-        [-1,  1,  3,  0,  1,  2,  4,  5, -1, -1], // running
-        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1], // completed
-        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0], // cancelled
-        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0], // failed
-        [-1, -1, -1, -1, -1, -1, -1, -1,  0, -1]  // waiting
+    let states = protocol_states()
+    let events: [WsAction; 11] = [.Submit, .Start, .Cancel, .Reassign, .Progress, .Complete, .Fail, .Wait, .Resume, .Retry, .Revoked]
+    // -1 rejects, distinct from an accepted self-loop such as recovering a running attempt.
+    let protocol: [[i32; 11]; 7] = [
+        [ 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], // absent
+        [-1,  1,  3,  0, -1, -1, -1, -1, -1, -1,  4], // queued
+        [-1,  1,  3,  0,  1,  2,  4,  5, -1, -1,  4], // running
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], // completed
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0, -1], // cancelled
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1,  0, -1], // failed
+        [-1, -1, -1, -1, -1, -1, -1, -1,  0, -1, -1]  // waiting
     ]
 
     // Status is all kernel memory; attempt identity is observable only through
@@ -21,17 +25,61 @@ test "run protocol: exhaustive conformance and recoverability" {
     // Graph indices are status + 1, reserving vertex 0 for absent.
     let path = Vec.filled<bool>(7 * 7, false)
     for source in 0..7 {
-        let status = source.to_i32() - 1
+        let status = states[source]
+        if status is .Some(value) {
+            let code = source.to_i32() - 1
+            assert slot_code(value) == code
+            assert slot_status(WsSlot { status: code, queued: "" }) == value
+        }
         path[source * 7 + source] = true
-        for event in 0..10 {
+        for event in 0..events.len() {
             for current in 0..2 {
                 let expected: i32 = if current == 0 { -1 } else { protocol[source][event] }
-                let actual = transition(status, event.to_i32(), current.to_i32())
-                if actual != expected {
-                    dbg("status=$status event=$event current=$current expected=$expected actual=$actual")
-                    assert actual == expected
+                let actual = transition(status, events[event], current == 1)
+                assert actual == states[(expected + 1).to_u64()]
+                if actual is .Some(dest) { path[source * 7 + (slot_code(dest) + 1).to_u64()] = true }
+            }
+        }
+        // A repeated wait may only repair its own lost alarm, including stale redelivery.
+        for current in 0..2 {
+            for wait in 0..2 {
+                for same in 0..2 {
+                    for failed in 0..2 {
+                        let rearm = source == 6 && wait == 1 && same == 1
+                        let commit = source == 2 && current == 1
+                        match publish(status, current == 1, wait == 1, same == 1, failed == 1) {
+                            .Stale => { assert !rearm && !commit },
+                            .Rearm => { assert rearm },
+                            .Commit(action, dest) => {
+                                assert commit
+                                if wait == 1 { assert action == .Wait && dest == .Waiting }
+                                else if failed == 1 { assert action == .Fail && dest == .Failed }
+                                else { assert action == .Complete && dest == .Completed }
+                            },
+                        }
+                    }
                 }
-                if actual != -1 { path[source * 7 + (actual + 1).to_u64()] = true }
+            }
+        }
+    }
+
+    let requests: [Option<ApprovalStatus>; 8] = [.None, .Some(.Pending), .Some(.Running), .Some(.Rejected),
+        .Some(.Invalidated), .Some(.Uncertain), .Some(.Completed), .Some(.Failed)]
+    for i in 0..requests.len() {
+        assert resume(requests[i], true) == .Rearm
+        assert resume(requests[i], false) == (if i < 3 { ResumeDecision.Wait } else { ResumeDecision.Resume })
+    }
+
+    // Columns are approval events, cells index requests above. Zero rejects.
+    // A revoke after dispatch must not make an uncertain write look cancelled.
+    let actions: [ApprovalEvent; 7] = [.Ask, .Dispatch, .Reject, .RevokePreparation, .Revoke, .ReadFailed, .Received]
+    let pending: [u64; 7] = [1, 5, 3, 4, 4, 0, 0]
+    let uncertain: [u64; 7] = [0, 0, 0, 4, 0, 7, 6]
+    for i in 1..requests.len() {
+        if requests[i] is .Some(source) {
+            for j in 0..actions.len() {
+                let dest = if i == 1 { pending[j] } else if i == 5 { uncertain[j] } else { 0 }
+                assert approval(source, actions[j]) == requests[dest]
             }
         }
     }
@@ -53,7 +101,8 @@ test "run protocol: exhaustive conformance and recoverability" {
 // Every command outcome in this finite workspace must respect both the run
 // protocol and the original receipt. A replay may wake but never replace work.
 test "command effects across receipts, membership and invocation locks" {
-    let kinds = ["message.send", "run.retry", "run.cancel", "run.reassign"]
+    let kinds: [RunKind; 4] = [.Send, .Retry, .Cancel, .Reassign]
+    let states = protocol_states()
     let checked: u64 = 0
     for op in 0..4 {
         for source in 0..7 {
@@ -65,7 +114,7 @@ test "command effects across receipts, membership and invocation locks" {
                         members.push("a")
                         if scope == 0 { members.push("b") }
                         let thread = if scope == 2 { "a" } else { "group" }
-                        let command = RunCommand { kind: kinds[op].clone(), status: source.to_i32() - 1,
+                        let command = RunCommand { kind: kinds[op], status: states[source],
                             members, botId: "b", threadId: thread.clone(), originalThread: thread,
                             invoking: lock == 1, units: 4, blank: false, clientId: "client", runId: "run",
                             receiptId: if key == 0 { "" } else if key == 4 { "other" } else { "run" },
@@ -80,6 +129,7 @@ test "command effects across receipts, membership and invocation locks" {
                             .Replay(r) => { assert replay && r.wake == (source == 1) && r.replay == "run" },
                             .Commit(change) => {
                                 assert commit && change.wake == (op != 2) && change.clearResume == (op == 3)
+                                assert change.patch.status == (if op == 2 { RunStatus.Cancelled } else { RunStatus.Queued })
                                 assert change.stop.is_empty() == (op == 0)
                                 assert (change.receipt is .Some(_)) == (op < 2)
                                 if op == 1 || op == 3 {

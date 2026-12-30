@@ -219,7 +219,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     }
     result.ready = true
     if req.event == FormsEvent.Submit {
-        result.effect = effect.clone()
+        result.effect = effect
         result.command = Option.Some(move cmd)
     }
     move result

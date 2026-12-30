@@ -1,63 +1,65 @@
 namespace relay.kernel
 
-priv fn hist_readable(message: i32, grants: i32, task: i32) -> bool needs { Host } {
-    let ids = get(message, "memoryIds")
-    for i in 0..Host.length(ids) {
-        let id = text(Host.at(ids, i))
-        if !hist_has(grants, id) || (task != 0 && !hist_has(get(task, "memoryIds"), id)) { return false }
+// A running task may only retain grants it had at claim time. A new prompt
+// has no claim snapshot, so it uses the current grants alone.
+priv fn hist_readable(required: Vec<str>, grants: Vec<str>, claimed: Option<Vec<str>>) -> bool {
+    for id in required {
+        if !grants.contains(id) { return false }
+        if claimed is .Some(ids) { if !ids.contains(id) { return false } }
     }
     true
 }
 
 // Only roots before the prompt qualify. Later replies still belong to those roots.
-priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i32) -> i32 needs { Host } {
+priv fn hist_turns(state: i32, context: i32, threadId: str, origin: i32, task: i32) -> i32 needs { Values } {
     let turns = arr()
     if !yes(get(context, "member")) { return turns }
     let roots = obj()
     let messages = get(state, "messages")
-    let grants = get(context, "grants")
-    for i in 0..Host.length(messages) {
-        let m = Host.at(messages, i)
-        if field(m, "threadId") != threadId || !hist_readable(m, grants, task) { continue }
+    let grants = text_list(get(context, "grants"))
+    let claimed: Option<Vec<str>> = if task == 0 { .None } else { .Some(text_list(get(task, "memoryIds"))) }
+    for i in 0..Values.length(messages) {
+        let m = Values.at(messages, i)
+        if field(m, "threadId") != threadId || !hist_readable(text_list(get(m, "memoryIds")), grants, claimed) { continue }
         let parent = field(m, "replyTo")
         if !parent.is_empty() {
             let turn = get(roots, parent)
-            if turn != 0 { Host.push(turn, m) }
+            if turn != 0 { Values.push(turn, m) }
         } else if i < origin {
             let turn = arr()
-            Host.push(turn, m)
-            Host.push(turns, turn)
+            Values.push(turn, m)
+            Values.push(turns, turn)
             put(roots, field(m, "id"), turn)
         }
     }
     turns
 }
 
-priv fn hist_stamp(message: i32) -> i32 needs { Host } {
+priv fn hist_stamp(message: i32) -> i32 needs { Values } {
     let at = get(message, "createdAt")
     if at == 0 { return 1 }
-    Host.sync_iso(at)
+    Values.sync_iso(at)
 }
 
-priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
+priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Values } {
     let input = Vec.new<u8>()
     for i in start..end {
         if i > start { input.push(0) }
-        let turn = Host.at(turns, i)
+        let turn = Values.at(turns, i)
         let parts = arr()
-        for j in 0..Host.length(turn) {
-            if j > 0 { Host.push(parts, js(" ")) }
-            let m = Host.at(turn, j)
-            Host.push(parts, get(m, "author"))
-            Host.push(parts, js(": "))
-            Host.push(parts, get(m, "text"))
+        for j in 0..Values.length(turn) {
+            if j > 0 { Values.push(parts, js(" ")) }
+            let m = Values.at(turn, j)
+            Values.push(parts, get(m, "author"))
+            Values.push(parts, js(": "))
+            Values.push(parts, get(m, "text"))
         }
         // Compact reads at most 512 bytes at either edge. Drop the middle
         // before copying into Wasm and keep any split surrogate out of view.
-        let line = Host.sync_join(parts, js(""))
-        let value = if Host.length(line) > 1024 {
-            let left = text(Host.sync_slice(line, int(0), int(512)))
-            let right = text(Host.sync_slice(line, int(-512), 0))
+        let line = Values.sync_join(parts, js(""))
+        let value = if Values.length(line) > 1024 {
+            let left = text(Values.sync_slice(line, int(0), int(512)))
+            let right = text(Values.sync_slice(line, int(-512), 0))
             "${left}${right}"
         } else { text(line) }
         for k in 0..value.len() {
@@ -68,22 +70,22 @@ priv fn hist_summary(turns: i32, start: i32, end: i32) -> str needs { Host } {
     let out = Vec.filled<u8>(512, 0)
     let size = compact(input, mut out)
     let excerpt = std.text.from_utf8_slice(out[..size.to_u64()]) ?? ""
-    let first = Host.at(Host.at(turns, start), 0)
-    let last = Host.at(Host.at(turns, end - 1), 0)
+    let first = Values.at(Values.at(turns, start), 0)
+    let last = Values.at(Values.at(turns, end - 1), 0)
     let dates = if get(first, "createdAt") <= 1 || get(last, "createdAt") <= 1 { "" } else {
         " ${text(hist_stamp(first))} to ${text(hist_stamp(last))}"
     }
     "[${end - start} turns${dates}; history_zoom id=${field(first, "id")}:${field(last, "id")}]\n${excerpt}"
 }
 
-priv fn hist_cost(value: i32) -> i32 needs { Host } { num(Host.sync_utf8Length(Host.sync_stringify(value))) }
+priv fn hist_cost(value: i32) -> i32 needs { Values } { num(Values.sync_utf8Length(Values.sync_stringify(value))) }
 
-priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32 needs { Host } {
+priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32 needs { Values } {
     let turns = hist_turns(state, context, threadId, origin, 0)
     let names = obj()
     let bots = get(state, "bots")
-    for i in 0..Host.length(bots) {
-        let bot = Host.at(bots, i)
+    for i in 0..Values.length(bots) {
+        let bot = Values.at(bots, i)
         put(names, field(bot, "id"), get(bot, "name"))
     }
     // UTF-16 length is a lower bound on serialized UTF-8 bytes. Limit the
@@ -92,12 +94,12 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
     let tail = Vec.new<(i32, i32)>()
     let bytes: i32 = 0
     let units: i32 = 0
-    let end = Host.length(turns)
+    let end = Values.length(turns)
     while end > 0 && units < budget {
-        let turn = Host.at(turns, end - 1)
+        let turn = Values.at(turns, end - 1)
         let rows = arr()
-        for j in 0..Host.length(turn) {
-            let m = Host.at(turn, j)
+        for j in 0..Values.length(turn) {
+            let m = Values.at(turn, j)
             let row = obj()
             let author = field(m, "author")
             if author == "user" { setstr(row, "role", "user") } else {
@@ -106,15 +108,15 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
                 put(row, "bot", if name > 1 { name } else { get(m, "author") })
             }
             put(row, "text", get(m, "text"))
-            Host.push(rows, row)
+            Values.push(rows, row)
         }
-        let wire = Host.sync_stringify(rows)
+        let wire = Values.sync_stringify(rows)
         // Tardigrade always retains its newest turn. Relay must summarize
         // even that turn if it alone would exceed the hard byte ceiling.
-        let cost = num(Host.sync_utf8Length(wire))
+        let cost = num(Values.sync_utf8Length(wire))
         if cost > budget { break }
         bytes += cost
-        units += Host.length(wire)
+        units += Values.length(wire)
         tail.push((rows, wire))
         end -= 1
     }
@@ -139,21 +141,21 @@ priv fn history_for(state: i32, context: i32, threadId: str, origin: i32) -> i32
     let slots: i32 = 8
     while start < end {
         let width = span(end - start, slots)
-        if width <= 0 { return hist_error("Cannot cover history") }
+        if width <= 0 { return host_error("Cannot cover history") }
         let stop = if width < end - start { start + width } else { end }
         let row = obj()
         setstr(row, "role", "assistant")
         setstr(row, "bot", "Relay history")
         setstr(row, "text", hist_summary(turns, start, stop))
-        Host.push(history, row)
+        Values.push(history, row)
         start = stop
         slots -= 1
     }
-    let i = Host.length(turns) - end
+    let i = Values.length(turns) - end
     while i > 0 {
         i -= 1
         let rows = tail[i.to_u64()].0
-        for j in 0..Host.length(rows) { Host.push(history, Host.at(rows, j)) }
+        for j in 0..Values.length(rows) { Values.push(history, Values.at(rows, j)) }
     }
     history
 }

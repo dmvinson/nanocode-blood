@@ -8,7 +8,7 @@ Messages and Apps use the same owner-only Cloudflare workspace. The browser and 
 
 `runtime/kernel/command.blood` decides whether to reject, replay or commit a chat command. `ws_actor.blood` initializes a Tardigrade graph from existing runs or restores its checkpoint and replays the last commit. The graph tracks revision, run status and pending dispatches. Message contents and credentials stay outside the graph. `provider_graph.blood` records generation separately from publication so a restart can publish saved output without repeating generation.
 
-`runtime/kernel/host.blood` declares the host interface. The Bun build generator `runtime/bindings.mjs` maps it to platform APIs, validates Wasm imports and emits the JavaScript bridge and Worker entrypoints in `runtime/dist/`. Asynchronous calls use WebAssembly JSPI. Edit the Blood handlers for application behavior and the generator for new platform bindings. The simulator supplies controlled I/O through the same bridge.
+`runtime/kernel/host.blood` groups imports by capability. `Values` manipulates invocation-local handles. Time, randomness, storage reads, storage writes, network and other effects require separate services in the caller’s `needs` list. `runtime/effects-check.mjs` checks compiler declarations against the generated bindings and simulation witnesses. The Bun build generator `runtime/bindings.mjs` emits the JavaScript bridge and Worker entrypoints in `runtime/dist/`. Asynchronous calls use WebAssembly JSPI. Edit the Blood handlers for application behavior and the generator for new platform bindings. The simulator supplies controlled I/O through the same bridge.
 
 ## Try the local build
 
@@ -48,7 +48,7 @@ Choose a [workspace account](provider/README.md) per bot. Each device authentica
 
 Relay sends the provider recent complete turns and hierarchical excerpts of earlier turns, within a 64 kB serialized history budget. The current prompt, attachment and shared facts are separate. Up to twelve history reads per turn can search, zoom or look up UTC dates. These reads require no MCP grant and operate only on authorized history. A nonmember receiving a reassigned prompt gets no history. Revoking a fact invalidates pending tool requests that depend on it. It cannot recall data a provider already received.
 
-The first write to an older workspace converts its inline transcript into separate message and run records. Back up the workspace before rollout: older Workers cannot read the new layout. Full sync and history selection still read the whole transcript. `bun runtime/history.sim.mjs 42` exercises conversion, restart, replay, exact recall and revocation with synthetic conversations.
+The first write to an older workspace converts its inline transcript into separate message and run records. Back up the workspace before rollout: older Workers cannot read the new layout. Unchanged polls and socket greetings validate the header and actor image without listing messages or runs. Full sync and history selection still read the whole transcript. `bun runtime/history.sim.mjs 42` exercises conversion, restart, replay, exact recall and revocation with synthetic conversations.
 
 ## Trace a send privately
 
@@ -109,7 +109,9 @@ The campaign samples one chat and approval journey. At scheduled steps it inspec
 
 ## What the checks cover
 
-`bun run verify` checks the production Blood transition function against an independent protocol for all 140 combinations of state, event and attempt validity. Every reachable state has a path to completion. This assumes the host reports attempt validity correctly and preserves state on rejection. It does not guarantee fair scheduling or eventual delivery.
+`bun run check:core` runs `bun run lint` across the Relay Blood workspaces. Warnings fail the gate. The protocol checks include all 49 approval state/event pairs, including the distinction between revocation during preparation and after dispatch. New tool requests have a durable creation sequence. Older requests retain their previous order because their creation times are unknown.
+
+`bun run verify` checks the production Blood transition function against an independent protocol for all 154 combinations of seven source states, eleven actions (including revocation) and two attempt-validity values. Every reachable state has a path to completion. It also checks 112 publication cases, including duplicate waits that rearm a lost alarm, and 16 approval-resume cases. These checks assume the host reports attempt validity and request identity correctly and preserves state on rejection. They do not guarantee fair scheduling or eventual delivery.
 
 The same gate checks 504 command cases: seven source states, three membership arrangements, two invocation lock states and twelve command/receipt combinations. It checks that only a matching receipt can replay, only queued replays wake the queue, and replacement attempts preserve the invocation ledger. This finite model assumes valid host projections, fixed IDs and a valid text payload. It does not verify storage or JSON decoding.
 

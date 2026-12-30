@@ -1,66 +1,69 @@
 namespace relay.kernel
 
-priv fn provider_key(tool: i32) -> str needs { Host } {
+priv fn provider_key(tool: i32) -> str needs { Values } {
     json(provider_args(get(tool, "connectionId"), get(tool, "name")))
 }
 
 // Only object keys are sorted. Arrays retain their order, including nested arrays.
-priv fn provider_sorted(value: i32) -> i32 needs { Host } {
-    if provider_array(value) {
+priv fn provider_sorted(value: i32) -> i32 needs { Values } {
+    if is_array(value) {
         let items = arr()
-        for i in 0..Host.length(value) { Host.push(items, provider_sorted(Host.at(value, i))) }
+        for i in 0..Values.length(value) { Values.push(items, provider_sorted(Values.at(value, i))) }
         return items
     }
-    if !provider_object(value) { return value }
-    let keys = Host.sync_sort(Host.sync_keys(value))
+    if !is_object(value) { return value }
+    let keys = Values.sync_sort(Values.sync_keys(value))
     let result = obj()
-    for i in 0..Host.length(keys) {
-        let key = text(Host.at(keys, i))
+    for i in 0..Values.length(keys) {
+        let key = text(Values.at(keys, i))
         put(result, key, provider_sorted(get(value, key)))
     }
     result
 }
 
-priv fn provider_result(history: i32, id: i32, value: i32) needs { Host } {
+priv fn provider_result(history: i32, id: i32, value: i32) needs { Values } {
     let result = tardigrade.agent.Message.Tool { call_id: text(id), output: text(value) }
-    Host.push(history, parse(tardigrade.model.openai_responses_encode_message(result)))
+    Values.push(history, parse(tardigrade.model.openai_responses_encode_message(result)))
 }
 
-priv fn provider_bit(value: bool) -> i32 { if value { 1 } else { 0 } }
-
-priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host } {
+priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
     let granted = get(input, "tools")
     let model = if yes(get(input, "model")) { field(input, "model") } else { "gpt-6.3-astra" }
     let turn = obj()
     if get(input, "continuation") == 0 {
         let aliases = arr()
-        for i in 0..Host.length(granted) { Host.push(aliases, js(provider_key(Host.at(granted, i)))) }
+        for i in 0..Values.length(granted) { Values.push(aliases, js(provider_key(Values.at(granted, i)))) }
         setstr(turn, "model", model)
         put(turn, "aliases", aliases)
         put(turn, "history", arr())
         put(turn, "seen", arr())
     } else {
         turn = parse(field(input, "continuation"))
-        if !provider_array(get(turn, "history")) || !provider_array(get(turn, "aliases")) || !provider_array(get(turn, "seen")) { return provider_error("Invalid resume") }
+        if !is_array(get(turn, "history")) || !is_array(get(turn, "aliases")) || !is_array(get(turn, "seen")) { return host_error("Invalid resume") }
         let pinned = get(turn, "model") > 1
-        let resume = continuation(provider_bit(pinned), provider_bit(model.contains(":")), provider_bit(yes(get(turn, "pending"))),
-            provider_bit(provider_string(get(input, "toolResult"))), Host.length(get(turn, "seen")))
-        if resume == 0 { return provider_error("Invalid resume") }
-        if resume == 2 { return provider_error("Invalid provider or model") }
+        match continuation(pinned, model.contains(":"), yes(get(turn, "pending")),
+            is_string(get(input, "toolResult")), Values.length(get(turn, "seen"))) {
+            .Invalid => { return host_error("Invalid resume") }
+            .InvalidProvider => { return host_error("Invalid provider or model") }
+            .Resume => {}
+        }
         if pinned { model = field(turn, "model") }
         provider_result(get(turn, "history"), get(turn, "pending"), get(input, "toolResult"))
-        Host.remove(turn, "pending")
+        Values.remove(turn, "pending")
     }
-    let parts = Host.sync_match(js(model), js("^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$"), 0)
-    if !yes(parts) { return provider_error("Invalid provider or model") }
-    let account = if yes(Host.at(parts, 1)) { text(Host.at(parts, 1)) } else { "chatgpt" }
-    let label = if account == "zen" { "OpenCode Zen" } else if account == "anthropic" { "Claude" } else { "ChatGPT" }
+    let parts = Values.sync_match(js(model), js("^(?:(zen|anthropic):)?([a-zA-Z0-9][a-zA-Z0-9._-]*)$"), 0)
+    if !yes(parts) { return host_error("Invalid provider or model") }
+    let account = match text(Values.at(parts, 1)) {
+        "zen" => Provider.Zen, "anthropic" => Provider.Claude, "" => Provider.ChatGPT,
+        _ => { return host_error("Invalid provider or model") }
+    }
+    let label = provider_label(account)
     let tools = obj()
     let aliases = get(turn, "aliases")
-    for i in 0..Host.length(aliases) {
-        let key = text(Host.at(aliases, i))
-        for j in 0..Host.length(granted) {
-            let tool = Host.at(granted, j)
+    for i in 0..Values.length(aliases) {
+        let key = text(Values.at(aliases, i))
+        for j in 0..Values.length(granted) {
+            let tool = Values.at(granted, j)
             if provider_key(tool) != key { continue }
             let name = if field(tool, "connectionId") == "relay:history" { field(tool, "name") } else { "mcp_${i}" }
             put(tools, name, tool)
@@ -70,74 +73,76 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
     let history = get(turn, "history")
     let messages = provider_messages(input)
     if messages < 0 { return messages }
-    if !yes(Host.sync_bound(js("CREDENTIALS"))) { return provider_error("Connect ${label} to continue") }
+    if !yes(Environment.sync_bound(js("CREDENTIALS"))) { return provider_reconnect(mut run, account) }
     let graph = tardigrade.Graph.new()
     let agent = tardigrade.agent.build_agent(mut graph, provider_program(input, tools))
     let _ = graph.send(agent.messages, tardigrade.agent.Event.MessageReceived { text: field(input, "prompt") })
     while true {
-        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
+        if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
         let pending = graph.pending_effects()
-        if pending.len() != 1 || pending[0].name != "model" { return provider_error("Unexpected agent effect") }
+        if pending.len() != 1 || pending[0].name != "model" { return host_error("Unexpected agent effect") }
         let inference = try { atoms.unpack<tardigrade.agent.ModelRequest>(pending[0].payload.view_of())? }
-            catch { _ => return provider_error("Invalid model request") }
-        let token = if account == "chatgpt" { rpc("CREDENTIALS", "chatgpt", "accessToken", arr()) }
-            else { rpc("CREDENTIALS", "chatgpt", "apiKey", provider_args(js(account))) }
+            catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid model request") }
+        let token = if account == Provider.ChatGPT { rpc("CREDENTIALS", "chatgpt", "accessToken", arr()) }
+            else { rpc("CREDENTIALS", "chatgpt", "apiKey", provider_args(js(provider_id(account)))) }
         if token < 0 { return token }
-        if !yes(token) { return provider_error("Connect ${label} to continue") }
-        let body = provider_body(account, Host.at(parts, 2), inference, messages, history)
+        if !yes(token) { return provider_reconnect(mut run, account) }
+        let body = provider_body(account, Values.at(parts, 2), inference, messages, history)
         if body < 0 { return body }
         let reply = ProviderReply { output: arr(), partial: arr(), reasoning: arr(), id: arr(), name: arr(), args: arr() }
-        let start = Host.length(run.fragments)
-        let result = provider_step(mut run, mut reply, account, label, token, body)
+        let start = Values.length(run.fragments)
+        let result = provider_step(mut run, mut reply, account, token, body)
         if result < 0 { return result }
-        if yes(Host.sync_aborted(run.signal)) { return provider_error("Aborted") }
+        if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
         let output = reply.output
         let call: i32 = 0
-        for i in 0..Host.length(output) {
-            let item = Host.at(output, i)
+        for i in 0..Values.length(output) {
+            let item = Values.at(output, i)
             if field(item, "type") == "function_call" {
-                if call != 0 { return provider_error("Unexpected parallel calls") }
+                if call != 0 { return host_error("Unexpected parallel calls") }
                 call = item
             }
         }
-        let content = text(Host.sync_join(Host.sync_slice(run.fragments, int(start), 0), js("")))
+        let content = text(Values.sync_join(Values.sync_slice(run.fragments, int(start), 0), js("")))
         if call == 0 {
-            if !reply.shown { return provider_error("Empty ${label} reply") }
+            if !reply.shown { return host_error("Empty ${label} reply") }
             let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned { text: move content, tool_calls: [] })
             return 0
         }
-        if get(call, "namespace") > 1 && field(call, "namespace") != "relay" { return provider_error("Unknown tool namespace") }
+        if get(call, "namespace") > 1 && field(call, "namespace") != "relay" { return host_error("Unknown tool namespace") }
         let id = get(call, "call_id")
         let raw = get(call, "arguments")
-        if !provider_string(id) || !yes(Host.sync_trim(id)) || !provider_string(get(call, "name")) || !provider_string(raw) {
-            return provider_error("Invalid ${label} tool call")
+        if !is_string(id) || !yes(Values.sync_trim(id)) || !is_string(get(call, "name")) || !is_string(raw) {
+            return host_error("Invalid ${label} tool call")
         }
-        for i in 0..Host.length(history) {
-            if field(Host.at(history, i), "call_id") == text(id) { return provider_error("Duplicate call ID") }
+        for i in 0..Values.length(history) {
+            if field(Values.at(history, i), "call_id") == text(id) { return host_error("Duplicate call ID") }
         }
         let proposed = tardigrade.agent.ToolCall { id: text(id), name: field(call, "name"), arg: text(raw) }
         let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned {
             text: move content, tool_calls: [move proposed],
         })
         let effects = graph.pending_effects()
-        if effects.len() != 1 || effects[0].name != "tool" { return provider_error("Unexpected tool effect") }
+        if effects.len() != 1 || effects[0].name != "tool" { return host_error("Unexpected tool effect") }
         let dispatch = try { atoms.unpack<tardigrade.agent.ToolRequest>(effects[0].payload.view_of())? }
-            catch { _ => return provider_error("Invalid tool request") }
+            catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid tool request") }
         let args = parse(dispatch.call.arg)
-        if !provider_object(args) { return provider_error("Invalid tool arguments") }
+        if !is_object(args) { return host_error("Invalid tool arguments") }
         let tool = get(tools, dispatch.call.name)
-        if tool <= 1 { return provider_error("Invalid ${label} tool call") }
+        if tool <= 1 { return host_error("Invalid ${label} tool call") }
         let read = field(tool, "connectionId") == "relay:history"
         if read && get(turn, "reads") <= 1 { put(turn, "reads", arr()) }
         let seen = get(turn, if read { "reads" } else { "seen" })
         let key = json(provider_args(js(provider_key(tool)), provider_sorted(args)))
         let duplicate = false
-        for i in 0..Host.length(seen) { if text(Host.at(seen, i)) == key { duplicate = true } }
-        let decision = tool_call(provider_bit(read), Host.length(seen), provider_bit(duplicate))
-        if decision == -1 { return provider_error("Tool call limit reached") }
-        if decision == -2 { return provider_error("Duplicate tool call") }
-        Host.push(seen, js(key))
-        for i in 0..Host.length(output) { Host.push(history, Host.at(output, i)) }
+        for i in 0..Values.length(seen) { if text(Values.at(seen, i)) == key { duplicate = true } }
+        match tool_call(read, Values.length(seen), duplicate) {
+            .Limit => { return host_error("Tool call limit reached") }
+            .Duplicate => { return host_error("Duplicate tool call") }
+            .Allow => {}
+        }
+        Values.push(seen, js(key))
+        for i in 0..Values.length(output) { Values.push(history, Values.at(output, i)) }
         let request = provider_invoke(mut run, tool, args)
         if request < 0 { return request }
         if field(request, "status") == "pending" {
@@ -145,7 +150,7 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Host }
             // new assignment, never by dispatching the same command again.
             let _ = graph.settle_only(effects[0].pos)
             put(turn, "pending", id)
-            return provider_approval(mut run, tool, request, Host.sync_stringify(turn), reply.shown)
+            return provider_approval(mut run, tool, request, Values.sync_stringify(turn), reply.shown)
         }
         let value = tool_output(field(tool, "name"), request)
         provider_result(history, id, js(value))

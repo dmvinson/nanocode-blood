@@ -23,6 +23,7 @@ let view,
   thread = 'scout',
   busy = false,
   signedOut = false,
+  chatGPTConnected = false,
   lastRoute
 const el = (tag, cls, text = '') => {
   const node = document.createElement(tag)
@@ -485,7 +486,7 @@ function render(trace) {
   let screen
   idle = false
   try {
-    screen = view({ state, thread, ...nav.route })
+    screen = view({ state, thread, chatGPTConnected, ...nav.route })
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
@@ -878,6 +879,10 @@ async function checkAccounts() {
     const plan = clientStep('accounts', { event: 'settings', status: response.status, connected, zen, anthropic })
     record('Provider account', authStart, plan.outcome)
     $('#connection').hidden = plan.effect !== 'show'
+    if (!signedOut && typeof connected === 'boolean' && connected !== chatGPTConnected) {
+      chatGPTConnected = connected
+      render()
+    }
   } catch {
     record('Provider account', authStart, 'failed')
   }
@@ -894,6 +899,7 @@ try {
   window.addEventListener('pagehide', () => $('.compose')?.cancelMedia('leave'))
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) $('.compose')?.cancelMedia('leave')
+    else if (!signedOut) checkAccounts()
   })
   setInterval(checkRelease, clientStep('transport', { event: 'check', hostname: location.hostname }).ms)
   document.addEventListener('visibilitychange', checkRelease)

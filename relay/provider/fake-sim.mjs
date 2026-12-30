@@ -51,6 +51,27 @@ for (const account of accounts) {
   console.log(`${account}: 429, incomplete stream and successful retry replayed`)
 }
 
+// A second client can restore the grant without refreshing this client's account.
+{
+  const upstream = syntheticUpstream('chatgpt', [{ prompt: 'second', chunks: ['success'] }])
+  let connected = false
+  upstream.env.CREDENTIALS.getByName = () => ({ accessToken: async () => connected ? upstream.key : null })
+  using world = host(upstream, {}, [])
+  const phone = peer('phone', [])
+  await world.drain()
+  for (const text of ['first', 'second', 'third']) {
+    connected = text === 'second'
+    await world.request('command', { type: 'message.send', threadId: 'scout', botId: 'scout', text, clientId: text })
+    while (await world.tick()) {}
+    phone.receive({ status: 200, state: await world.request('state') })
+    const rows = phone.screen().rows
+    assert.equal(phone.state.runs.at(-1).status, connected ? 'completed' : 'failed')
+    assert.equal(rows.filter(r => r.kind === 'connectChatGPT').length, connected ? 0 : 1)
+    assert.ok(rows.some(r => r.action.type === 'run.retry' && r.action.runId === phone.state.runs[0].id))
+  }
+  upstream.assertDone()
+}
+
 // A provider 401 asks for reconnection without signing out of the workspace.
 // A later workspace 401 must instead fence every outstanding client callback.
 async function chat({ account, offlineMs, lateFirst }, upstream) {
@@ -101,6 +122,10 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
     // OAuth is external. The synthetic token source supplies the next grant.
     assert.ok(rows().some(r => r.kind === 'connectChatGPT'))
     assert.equal(clientStep('accounts', { event: 'login', apple: true, action: 'callback', status: 200 }).effect, 'complete')
+    // Account recovery does not advance the transcript revision.
+    const connected = phone.screen('chat', true).rows
+    assert.ok(!connected.some(r => r.kind === 'connectChatGPT' || r.detail === failed.text))
+    assert.ok(connected.some(r => r.action.type === 'run.retry' && r.action.runId === failed.id))
   } else {
     assert.equal((await request('credential'))[account], false)
     await saveKey()

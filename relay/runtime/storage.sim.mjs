@@ -7,6 +7,49 @@ const seed = Number(process.argv[2] ?? 42)
 assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff)
 const plans = project('storage', seed)
 
+// Measure the production handler at the KV boundary, including cold polls.
+async function polls() {
+  using world = host({ env: { RELAY_FIXTURES: '1' } }, {}, [])
+  const kv = world.inbox.storage.kv
+  const { get, list } = kv
+  let scans = 0, rows = 0
+  kv.list = options => {
+    const result = list(options)
+    if (['message:', 'run:'].includes(options.prefix)) { scans++; rows += result.size }
+    return result
+  }
+  kv.get = key => {
+    if (/^(message|run):/.test(key)) rows++
+    return get(key)
+  }
+  const initial = await world.request('state?since=0')
+  let current = initial
+  for (let i = 0; i < 16; i++) {
+    current = await world.request('command', { type: 'message.send', threadId: 'scout', botId: 'scout',
+      text: `poll ${i}`, clientId: `poll-${i}` })
+  }
+  const poll = `state?since=${current.revision}`
+  scans = rows = 0
+  await world.request(poll, undefined, 204)
+  await world.restart()
+  await world.request(poll, undefined, 204)
+  await world.request(poll, undefined, 204)
+  console.log(`Three current polls: ${scans} history scans, ${rows} rows`)
+  assert.deepEqual([scans, rows], [0, 0])
+  const socket = await world.request('events', undefined, 101, { upgrade: 'websocket' })
+  assert.deepEqual(socket.frames, [current.revision])
+  assert.deepEqual([scans, rows], [0, 0])
+  assert.deepEqual(await world.request(`state?since=${initial.revision}`), current)
+  assert.deepEqual([scans, rows], [2, current.messages.length + current.runs.length])
+  kv.put('launcher', 'previous deployment')
+  await world.restart()
+  assert.deepEqual(await world.request(poll), { ...current, revision: current.revision + 1 })
+  await world.request(`state?since=${current.revision + 1}`, undefined, 204)
+  assert.deepEqual(socket.frames, [current.revision, current.revision + 1])
+}
+
+await polls()
+
 async function simulate({ fault, site, run, after, op, resend }) {
   const reply = { prompt: 'storage', chunks: ['Tool unavailable.'] }
   const upstream = syntheticUpstream('chatgpt', fault === 'BeforeOutput' ? [reply, reply] : [reply])
@@ -70,10 +113,14 @@ async function simulate({ fault, site, run, after, op, resend }) {
   if (fault === 'CorruptImage' || fault === 'CorruptClient') {
     const original = kv.get(site)
     assert.ok(original)
+    const poll = `state?since=${queued.revision}`
+    if (fault === 'CorruptImage') await request(poll, undefined, 204)
     kv.put(site, fault === 'CorruptImage' ? '!' : {})
+    if (fault === 'CorruptImage') await assert.rejects(() => request(poll), WebAssembly.RuntimeError)
     await restart()
     if (fault === 'CorruptImage') {
       const damaged = rows()
+      await assert.rejects(() => request(poll), WebAssembly.RuntimeError)
       await assert.rejects(() => request('state'), WebAssembly.RuntimeError)
       assert.deepEqual(rows(), damaged)
     } else {

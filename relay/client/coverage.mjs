@@ -39,7 +39,11 @@ for (const domain of domains) {
 
 async function replay(view) {
   const seen = new Set(), trace = []
-  using world = host({ env: { RELAY_FIXTURES: '1' } }, {}, trace)
+  // Make lexical KV order disagree with creation order on the frozen clock.
+  let serial = 0xffffffffffff
+  using world = host({ env: { RELAY_FIXTURES: '1' } }, {}, trace, {
+    uuid: () => `00000000-0000-4000-8000-${(serial--).toString(16)}`,
+  })
   await world.drain()
   for (const [domain, journey] of journeys) {
     await journey((input, want) => {

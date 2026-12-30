@@ -58,9 +58,19 @@ priv enum MediaEvent {
     @std.Json(rename: "response") Response,
 }
 
+@derive(Copy, Eq, std.Json)
+priv enum VoicePhase {
+    @std.Json(rename: "idle") Idle,
+    @std.Json(rename: "speech") Speech,
+    @std.Json(rename: "microphone") Microphone,
+    @std.Json(rename: "opening") Opening,
+    @std.Json(rename: "listening") Listening,
+    @std.Json(rename: "stopping") Stopping,
+}
+
 // File bytes, audio buffers and APNs tokens never cross this boundary.
 @derive(std.Json)
-priv struct MediaVoice { phase: str = "idle", session: str = "", transcript: str = "" }
+priv struct MediaVoice { phase: VoicePhase = VoicePhase.Idle, session: str = "", transcript: str = "" }
 @derive(std.Json)
 priv struct AlertRun { id: str, status: str }
 @derive(std.Json)
@@ -119,8 +129,8 @@ priv fn mediaDisable(req: MediaInput) -> MediaResult {
 priv fn mediaStep(req: MediaInput) -> MediaResult {
     let v = req.voice
     let same = v.session != "" && v.session == req.session
-    let listening = v.phase == "listening"
-    let stopping = v.phase == "stopping"
+    let listening = v.phase == VoicePhase.Listening
+    let stopping = v.phase == VoicePhase.Stopping
     match req.event {
         .Read => { return MediaResult { effect: MediaCapability.Read, limit: 131073 } },
         .Photo => { return mediaEncode(0) },
@@ -144,29 +154,29 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             return MediaResult { effect: MediaCapability.Attach, name: "Photo.jpg", mime: "image/jpeg" }
         },
         .Start => {
-            if v.phase == "idle" && req.session != "" {
+            if v.phase == VoicePhase.Idle && req.session != "" {
                 if !req.available { return MediaResult { message: "On-device dictation isn’t available for this language." } }
-                return MediaResult { effect: MediaCapability.Speech, voice: MediaVoice { phase: "speech", session: req.session.clone() } }
+                return MediaResult { effect: MediaCapability.Speech, voice: MediaVoice { phase: VoicePhase.Speech, session: req.session.clone() } }
             }
         },
         .Speech => {
-            if same && v.phase == "speech" {
+            if same && v.phase == VoicePhase.Speech {
                 if req.failed { return MediaResult { effect: MediaCapability.Release, message: "On-device dictation isn’t available for this language." } }
                 if !req.allowed { return MediaResult { effect: MediaCapability.Release, message: if req.restricted { "Speech recognition is restricted on this device." } else { "Allow Speech Recognition for Relay in Settings to dictate." } } }
-                return MediaResult { effect: MediaCapability.Microphone, voice: MediaVoice { phase: "microphone", session: req.session.clone() } }
+                return MediaResult { effect: MediaCapability.Microphone, voice: MediaVoice { phase: VoicePhase.Microphone, session: req.session.clone() } }
             }
         },
         .Microphone => {
-            if same && v.phase == "microphone" {
+            if same && v.phase == VoicePhase.Microphone {
                 if !req.allowed { return MediaResult { effect: MediaCapability.Release, message: "Allow microphone access for Relay in Settings to dictate." } }
                 if !req.available { return MediaResult { effect: MediaCapability.Release, message: "Dictation is currently unavailable." } }
-                return MediaResult { effect: MediaCapability.Open, voice: MediaVoice { phase: "opening", session: req.session.clone() } }
+                return MediaResult { effect: MediaCapability.Open, voice: MediaVoice { phase: VoicePhase.Opening, session: req.session.clone() } }
             }
         },
         .Audio => {
-            if same && v.phase == "opening" {
+            if same && v.phase == VoicePhase.Opening {
                 if !req.available { return MediaResult { effect: MediaCapability.Release, message: "No microphone is available." } }
-                return MediaResult { effect: MediaCapability.Record, voice: MediaVoice { phase: "listening", session: req.session.clone() } }
+                return MediaResult { effect: MediaCapability.Record, voice: MediaVoice { phase: VoicePhase.Listening, session: req.session.clone() } }
             }
         },
         .AudioError => {
@@ -176,12 +186,12 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             if same && (listening || stopping) {
                 let text = if req.text.is_empty() { v.transcript.clone() } else { req.text.clone() }
                 if req.final || req.failed { return mediaFinish(req, text) }
-                return MediaResult { voice: MediaVoice { phase: v.phase.clone(), session: v.session.clone(), transcript: move text } }
+                return MediaResult { voice: MediaVoice { phase: v.phase, session: v.session.clone(), transcript: move text } }
             }
         },
         .Stop => {
             if same && listening { return MediaResult { effect: MediaCapability.EndAudio, seconds: 3,
-                voice: MediaVoice { phase: "stopping", session: v.session.clone(), transcript: v.transcript.clone() } } }
+                voice: MediaVoice { phase: VoicePhase.Stopping, session: v.session.clone(), transcript: v.transcript.clone() } } }
         },
         .Timeout => { if same && stopping { return mediaFinish(req, v.transcript) } },
         .Leave => {
