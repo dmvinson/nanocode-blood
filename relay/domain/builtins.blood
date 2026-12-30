@@ -1,7 +1,7 @@
 namespace relay.domain
 
 @derive(std.Json)
-priv struct Bot {
+pub struct Bot {
     id: str, name: str,
     @std.Json(omit_empty: true) instructions: str = "",
     @std.Json(omit_empty: true) model: str = "",
@@ -13,15 +13,15 @@ pub fn private_thread(room: Thread) -> bool {
     room.botIds.len() == 1 && room.botIds[0] == room.id
 }
 @derive(std.Json)
-priv struct Item { id: str, label: str, done: bool = false }
+pub struct Item { id: str, label: str, done: bool = false }
 @derive(std.Json)
-priv struct Camp { id: str, name: str, cost: u64 }
+pub struct Camp { id: str, name: str, cost: u64 }
 @derive(std.Json)
-priv struct Expense { id: str, label: str, cost: f64 }
+pub struct Expense { id: str, label: str, cost: f64 }
 @derive(std.Json)
-priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
+pub struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
 @derive(std.Json)
-priv struct Approval { id: str, text: str, status: str }
+pub struct Approval { id: str, text: str, status: str }
 
 // The workspace keeps revisions, transcripts and runs outside the app reducer.
 @derive(std.Json)
@@ -30,15 +30,34 @@ pub struct Records {
     campId: str, expenses: Vec<Expense>, note: str, memories: Vec<Memory>, approvals: Vec<Approval>,
 }
 
+pub fn initial_records(fixtures: bool) -> Records {
+    let records = Records {
+        bots: [Bot { id: "scout", name: "Scout" }, Bot { id: "writer", name: "Writer" }],
+        threads: [Thread { id: "scout", name: "Scout", botIds: ["scout"] }, Thread { id: "writer", name: "Writer", botIds: ["writer"] }],
+        pack: [], camps: [], campId: "", expenses: [], note: "", memories: [], approvals: [],
+    }
+    if !fixtures { return move records }
+    records.threads.push(Thread { id: "big-sur", name: "Big Sur", botIds: ["scout", "writer"] })
+    records.camps = [Camp { id: "pfeiffer", name: "Pfeiffer Big Sur", cost: 90 },
+        Camp { id: "kirk", name: "Kirk Creek", cost: 70 }, Camp { id: "fernwood", name: "Fernwood", cost: 150 }]
+    records.expenses = [Expense { id: "camp", label: "", cost: 0.0 }, Expense { id: "food", label: "Groceries", cost: 60.0 },
+        Expense { id: "gas", label: "Gas", cost: 40.0 }]
+    records.memories = [Memory { id: "shortlist", botId: "scout", text: "Big Sur shortlist: Pfeiffer Big Sur, Kirk Creek, Fernwood.", sharedWith: [] },
+        Memory { id: "budget", botId: "scout", text: "My private trip budget is $$275.", sharedWith: [] }]
+    let error = apply(mut records, Command { kind: "trip.select", campId: "pfeiffer", done: .None, approve: .None, items: .None })
+    assert error.is_empty()
+    move records
+}
+
 @derive(std.Json)
 pub struct Command {
-    kind: str, name: str, botIds: Vec<str>, itemId: str, done: Option<bool>,
-    campId: str, text: str, botId: str, memoryId: str, approvalId: str, approve: Option<bool>,
-    label: str, cost: f64, expenseId: str, uid: str,
+    @std.Json(rename: "type") kind: str, name: str = "", botIds: Vec<str> = [], itemId: str = "", done: Option<bool>,
+    campId: str = "", text: str = "", botId: str = "", memoryId: str = "", approvalId: str = "", approve: Option<bool>,
+    label: str = "", cost: f64 = 0.0, expenseId: str = "", uid: str = "",
     instructions: str = "", model: str = "", items: Option<Vec<str>>,
 }
 
-priv fn known(records: Records, id: str) -> bool {
+pub fn known(records: Records, id: str) -> bool {
     records.bots.any { bot => bot.id == id }
 }
 

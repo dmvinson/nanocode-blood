@@ -1,90 +1,117 @@
 namespace relay.kernel
 
-priv fn mcp_oauth_exchange(client: i32, params: i32) -> i32 needs { Values, Clock, Network, Streams } {
-    let url = mcp_endpoint(get(client, "tokenUrl"))
+@derive(std.Json)
+priv struct McpPending {
+    clientId: str, resource: str, tokenUrl: str, issuer: str, requireIssuer: bool = false,
+    redirectUri: str, verifier: str, state: str, expires: f64,
+}
+@derive(std.Json)
+priv struct McpFlow { authorizeUrl: str, pending: McpPending }
+@derive(std.Json)
+priv struct McpToken {
+    clientId: str, resource: str, tokenUrl: str, access: str,
+    @std.Json(omit_empty: true) refresh: Option<str>, @std.Json(omit_empty: true) expires: Option<f64>,
+}
+@derive(std.Json)
+priv struct McpForm {
+    client_id: str, resource: str, grant_type: str,
+    @std.Json(omit_empty: true) code: str = "",
+    @std.Json(omit_empty: true) redirect_uri: str = "",
+    @std.Json(omit_empty: true) code_verifier: str = "",
+    @std.Json(omit_empty: true) refresh_token: Option<str> = Option.None,
+}
+
+priv fn mcp_bearer(value: [u8]) -> bool {
+    let padding = false
+    for i in 0..value.len() {
+        let ch = value[i]
+        if ch == 61 { padding = true; continue }
+        if padding || !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
+            ch == 45 || ch == 46 || ch == 95 || ch == 126 || ch == 43 || ch == 47) { return false }
+    }
+    value.len() > 0 && value[0] != 61
+}
+
+priv fn mcp_token(form: McpForm, endpoint: str, token: std.json.Value, time: f64) -> Option<McpToken> {
+    let access = string_field(token, "access_token")
+    if !mcp_bearer(access) || std.text.lower(string_field(token, "token_type")) != "bearer" { return .None }
+    let refresh = form.refresh_token.clone()
+    if mcp_has(token, "refresh_token") {
+        let next = string_field(token, "refresh_token")
+        if next.is_empty() { return .None }
+        refresh = .Some(move next)
+    }
+    let expires: Option<f64> = .None
+    if mcp_has(token, "expires_in") {
+        let ttl = member(token, "expires_in").as_f64() ?? 0.0
+        if !ttl.is_finite() || ttl <= 0.0 { return .None }
+        expires = .Some(time + ttl * 1000.0)
+    }
+    .Some(McpToken { clientId: form.client_id.clone(), resource: form.resource.clone(), tokenUrl: endpoint.clone(), access, refresh, expires })
+}
+
+priv fn mcp_oauth_exchange(endpoint: str, form: McpForm) -> i32 needs { Values, Clock, Network, Streams } {
+    let url = mcp_endpoint(js(endpoint))
     if url < 0 { return url }
-    let form = obj()
-    put(form, "client_id", get(client, "clientId"))
-    put(form, "resource", get(client, "resource"))
-    let _ = Values.sync_assign(form, params)
-    let res = mcp_send(url, mcp_oauth_request(form, true))
+    let res = mcp_send(url, mcp_oauth_request(text(Values.sync_encodeForm(host_json(form))), true))
     if res < 0 { return res }
     if !yes(Values.sync_prop(res, js("ok"))) { return host_error("OAuth token exchange failed") }
-    let token = mcp_read(res, 0)
-    if token < 0 { return token }
-    let access = get(token, "access_token")
-    let refresh = get(token, "refresh_token")
-    let ttl = get(token, "expires_in")
-    if text(access).is_empty() || !yes(Values.sync_match(access, js("^[-a-zA-Z0-9._~+/]+=*$"), js(""))) ||
-        text(Values.sync_lower(js(field(token, "token_type")))) != "bearer" ||
-        (refresh != 0 && text(refresh).is_empty()) || (ttl != 0 && (text(Values.sync_typeof(ttl)) != "number" ||
-        !Values.numeric(ttl).is_finite() || Values.numeric(ttl) <= 0.0)) {
-        return host_error("OAuth token exchange failed")
-    }
-    let grant = obj()
-    put(grant, "clientId", get(client, "clientId"))
-    put(grant, "resource", get(client, "resource"))
-    put(grant, "tokenUrl", get(client, "tokenUrl"))
-    put(grant, "access", access)
-    put(grant, "refresh", if refresh == 0 { get(params, "refresh_token") } else { refresh })
-    put(grant, "expires", if ttl == 0 { 0 } else { Values.number(now() + Values.numeric(ttl) * 1000.0) })
-    grant
+    let token = try { mcp_read(res, 0)? } catch { McpFailure { error } => return error }
+    let .Some(grant) = mcp_token(form, endpoint, token, now()) else { return host_error("OAuth token exchange failed") }
+    host_json(grant)
+}
+
+priv struct McpCallback {
+    redirect: str, codes: Vec<str>, states: Vec<str>, issuers: Vec<str>, errors: Vec<str>, unsafeUrl: bool,
+}
+
+priv fn mcp_callback_valid(callback: McpCallback, pending: McpPending, time: f64) -> bool {
+    !callback.unsafeUrl && callback.redirect == pending.redirectUri && callback.errors.is_empty() &&
+        callback.codes.len() == 1 && !callback.codes[0].is_empty() && !pending.state.is_empty() &&
+        callback.states.len() == 1 && callback.states[0] == pending.state && pending.expires > time &&
+        ((!pending.requireIssuer && callback.issuers.is_empty()) || (callback.issuers.len() == 1 && callback.issuers[0] == pending.issuer))
 }
 
 // The manager consumes the pending record before exchanging a single-use code.
-priv fn mcp_complete(pending: i32, callbackUrl: str) -> i32 needs { Values, Clock, Network, Streams } {
+priv fn mcp_complete(flow: McpPending, callbackUrl: str) -> i32 needs { Values, Clock, Network, Streams } {
     let raw = js(callbackUrl)
     let url = Values.sync_url(raw)
-    if !is_object(pending) || url <= 1 { return host_error("Invalid OAuth callback") }
-    let origin = field(url, "origin")
-    let path = field(url, "pathname")
-    let codes = Values.sync_paramsAll(raw, js("code"))
-    let states = Values.sync_paramsAll(raw, js("state"))
-    let issuers = Values.sync_paramsAll(raw, js("iss"))
-    if yes(get(url, "username")) || yes(get(url, "password")) || yes(get(url, "hash")) ||
-        "${origin}${path}" != field(pending, "redirectUri") || Values.length(Values.sync_paramsAll(raw, js("error"))) != 0 ||
-        Values.length(codes) != 1 || !yes(Values.at(codes, 0)) || !yes(get(pending, "state")) ||
-        Values.length(states) != 1 || text(Values.at(states, 0)) != field(pending, "state") ||
-        !(Values.numeric(get(pending, "expires")) > now()) || Values.length(issuers) > 1 ||
-        ((yes(get(pending, "requireIssuer")) || Values.length(issuers) > 0) &&
-         (Values.length(issuers) != 1 || text(Values.at(issuers, 0)) != field(pending, "issuer"))) {
-        return host_error("Invalid OAuth callback")
+    if url <= 1 { return host_error("Invalid OAuth callback") }
+    let callback = McpCallback {
+        redirect: "${field(url, "origin")}${field(url, "pathname")}",
+        codes: mcp_strings(Values.sync_paramsAll(raw, js("code"))), states: mcp_strings(Values.sync_paramsAll(raw, js("state"))),
+        issuers: mcp_strings(Values.sync_paramsAll(raw, js("iss"))), errors: mcp_strings(Values.sync_paramsAll(raw, js("error"))),
+        unsafeUrl: yes(get(url, "username")) || yes(get(url, "password")) || yes(get(url, "hash")),
     }
-    let params = obj()
-    setstr(params, "grant_type", "authorization_code")
-    put(params, "code", Values.at(codes, 0))
-    put(params, "redirect_uri", get(pending, "redirectUri"))
-    put(params, "code_verifier", get(pending, "verifier"))
-    let grant = mcp_oauth_exchange(pending, params)
+    if !mcp_callback_valid(callback, flow, now()) { return host_error("Invalid OAuth callback") }
+    let form = McpForm { client_id: flow.clientId.clone(), resource: flow.resource.clone(), grant_type: "authorization_code",
+        code: callback.codes[0].clone(), redirect_uri: flow.redirectUri.clone(), code_verifier: flow.verifier.clone() }
+    let grant = mcp_oauth_exchange(flow.tokenUrl, form)
     if grant < 0 { return grant }
-    let auth = obj()
-    setstr(auth, "type", "oauth")
-    put(auth, "clientId", get(pending, "clientId"))
-    put(auth, "grant", grant)
-    let target = obj()
-    setstr(target, "type", "http")
-    put(target, "url", get(pending, "resource"))
-    put(target, "auth", auth)
-    target
+    let auth = std.json.object()
+    auth.push("type", .Str("oauth"))
+    auth.push("clientId", .Str(flow.clientId.clone()))
+    auth.push("grant", mcp_value(grant))
+    host_json(McpTarget { kind: "http", url: .Some(flow.resource.clone()), auth: .Some(auth.finish()) })
 }
 
 priv fn mcp_credentials(auth: i32, url: i32) -> i32 needs { Values, Clock, Network, Streams } {
-    let grant = get(auth, "grant")
-    if !yes(grant) || field(grant, "resource") != field(url, "href") ||
-        !yes(Values.sync_equal(get(grant, "clientId"), get(auth, "clientId"))) { return host_error("Reconnect MCP OAuth") }
-    let expires = get(grant, "expires")
-    if expires != 0 && Values.numeric(expires) <= now() + 30000.0 {
-        let refresh = get(grant, "refresh")
-        if yes(refresh) {
-            let params = obj()
-            setstr(params, "grant_type", "refresh_token")
-            put(params, "refresh_token", refresh)
-            let rotated = mcp_oauth_exchange(grant, params)
-            if rotated < 0 { return rotated }
-            put(auth, "grant", rotated)
-            return rotated
+    let handle = get(auth, "grant")
+    let .Some(grant) = mcp_decode<McpToken>(handle) else { return host_error("Reconnect MCP OAuth") }
+    if grant.resource != field(url, "href") || grant.clientId != field(auth, "clientId") { return host_error("Reconnect MCP OAuth") }
+    if grant.expires is .Some(expires) {
+        if expires <= now() + 30000.0 {
+            if !(grant.refresh ?? "").is_empty() {
+                let form = McpForm { client_id: grant.clientId.clone(), resource: grant.resource.clone(), grant_type: "refresh_token",
+                    refresh_token: grant.refresh.clone() }
+                let rotated = mcp_oauth_exchange(grant.tokenUrl, form)
+                if rotated < 0 { return rotated }
+                // The transport ABI returns rotated credentials even on subsequent RPC failure.
+                put(auth, "grant", rotated)
+                return rotated
+            }
+            if expires <= now() { return host_error("Reconnect MCP OAuth") }
         }
-        if Values.numeric(expires) <= now() { return host_error("Reconnect MCP OAuth") }
     }
-    grant
+    handle
 }

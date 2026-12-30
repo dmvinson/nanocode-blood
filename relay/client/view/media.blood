@@ -74,15 +74,18 @@ priv struct MediaVoice { phase: VoicePhase = VoicePhase.Idle, session: str = "",
 @derive(std.Json)
 priv struct AlertRun { id: str, status: str }
 @derive(std.Json)
+priv struct StoredFile { named: bool, nameUnits: i32, mime: str, encoded: i32 }
+@derive(std.Json)
 priv struct MediaInput {
     event: MediaEvent, voice: MediaVoice = MediaVoice {}, session: str = "",
+    file: Option<StoredFile>,
     allowed: bool = false, restricted: bool = false, available: bool = false,
     text: str = "", final: bool = false, failed: bool = false, draft: str = "",
     attached: bool = false, cancelled: bool = false, bytes: i64 = 0, utf8: bool = false, nul: bool = false,
     name: str = "", nameUnits: i32 = 0, attempt: i32 = 0, error: str = "",
     enabled: bool = false, installed: bool = false, current: bool = false, expired: bool = false,
     removing: bool = false, provisional: bool = false, status: i32 = 0,
-    focused: bool = false, before: Vec<AlertRun> = [], after: Vec<AlertRun> = [],
+    tab: bool = false, focused: bool = false, before: Vec<AlertRun> = [], after: Vec<AlertRun> = [],
 }
 @derive(std.Json)
 priv struct MediaResult {
@@ -131,6 +134,7 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
     let same = v.session != "" && v.session == req.session
     let listening = v.phase == VoicePhase.Listening
     let stopping = v.phase == VoicePhase.Stopping
+    let denied = "Allow notifications in your browser settings."
     match req.event {
         .Read => { return MediaResult { effect: MediaCapability.Read, limit: 131073 } },
         .Photo => { return mediaEncode(0) },
@@ -204,6 +208,7 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
         .Cancel => { if same { return MediaResult { effect: MediaCapability.Release } } },
         .Snapshot => {
             // Hosts supply adjacent applied snapshots. Coalesce completions within one revision.
+            if req.tab && req.enabled && !req.allowed { return MediaResult { effect: MediaCapability.Disconnect, message: denied } }
             if !req.enabled || req.focused { return MediaResult {} }
             let completed = Map.new<str, bool>()
             for run in req.before {
@@ -216,10 +221,21 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             }
         },
         .Restore => {
+            if req.file is .Some(file) {
+                // The v1 tab format bounds the encoded length, not the decoded byte count.
+                if file.named && file.nameUnits <= 255 && (file.mime == "text/plain" || file.mime == "image/jpeg") &&
+                    file.encoded > 0 && file.encoded <= 174764 { return MediaResult { effect: MediaCapability.Attach } }
+                return MediaResult {}
+            }
+            if req.tab { return MediaResult { effect: if req.enabled && req.allowed { MediaCapability.Enable } else { MediaCapability.Disconnect } } }
             if req.enabled { return MediaResult { effect: MediaCapability.Settings } }
             if req.installed { return mediaDisable(req) }
         },
         .Settings => {
+            if req.tab {
+                if req.enabled && !req.allowed { return MediaResult { effect: MediaCapability.Disconnect, message: denied } }
+                return MediaResult {}
+            }
             if req.current && req.enabled {
                 if !req.allowed && !req.provisional { return mediaDisable(req) }
                 if !req.expired { return MediaResult { effect: MediaCapability.Register } }
@@ -227,6 +243,11 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
         },
         .Enable => { return MediaResult { effect: MediaCapability.Authorize } },
         .Authorization => {
+            if req.tab {
+                if req.failed { return MediaResult { effect: MediaCapability.Disconnect, message: "This browser couldn’t enable alerts." } }
+                if !req.allowed { return MediaResult { effect: MediaCapability.Disconnect, message: denied } }
+                return MediaResult { effect: if req.expired { MediaCapability.Disconnect } else { MediaCapability.Enable } }
+            }
             if req.current && !req.expired {
                 if req.allowed { return MediaResult { effect: MediaCapability.Enable, message: "Registering this iPhone…" } }
                 return MediaResult { effect: MediaCapability.Message, message: "Allow notifications for Relay in iPhone Settings." }
@@ -235,6 +256,7 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
         .Disable => { return mediaDisable(req) },
         .Token => { if req.enabled && req.current && !req.expired { return MediaResult { effect: MediaCapability.Upload } } },
         .RegistrationError => {
+            if req.tab { return MediaResult { effect: MediaCapability.Disconnect, message: "This browser couldn’t show an alert." } }
             if req.enabled { return MediaResult { effect: MediaCapability.Message, message: "Registration failed. Turn alerts off and on to retry." } }
         },
         .Response => {

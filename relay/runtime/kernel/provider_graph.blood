@@ -57,28 +57,36 @@ priv fn run_alarm() -> i32 needs { Values, Clock, Network, StorageRead, StorageW
     let a = kv("assignment")
     let armed = Schedule.wait_alarm_set(Values.number(now() + 15000.0))
     if armed < 0 { return armed }
-    let output = kv("output")
-    let recovered = output != 0
-    if recovered && !is_string(get(output, "text")) { return host_error("Invalid run checkpoint") }
+    let stored = kv("output")
+    let recovered = stored != 0
+    // Preserve older checkpoint fields without requiring today's full output schema.
+    let output: Option<str> = .None
+    if recovered {
+        let wire = json(stored)
+        if !(member(provider_json(wire), "text") is .Str { .. }) { return host_error("Invalid run checkpoint") }
+        output = .Some(move wire)
+    }
     let (graph, state) = restore_run(if recovered { .Some(text(kv("provider.receipt"))) } else { .None })
     while !yes(kv("done")) {
         let pending = graph.pending_effects()
         if pending.len() != 1 { return host_error("Invalid run checkpoint") }
         let pos = pending[0].pos
-        if pos.port == "generate" && !yes(output) {
+        if pos.port == "generate" && !output.is_some() {
             let controller = Streams.sync_abort_new()
             put(ActorState.sync_local(), "controller", controller)
-            let input = rpc("WORKSPACES", "owner", "claim", provider_args(a))
+            let input = rpc("WORKSPACES", "owner", "claim", [a])
             if input < 0 { return input }
             if !yes(input) || yes(kv("done")) { return Schedule.wait_alarm_delete() }
-            output = provider_stream(input, Streams.sync_signal(controller), a, 0)
-            if output <= 0 || yes(kv("done")) { return Schedule.wait_alarm_delete() }
+            let .Generated { wire } = provider_stream(input, Streams.sync_signal(controller), a, 0) else { return Schedule.wait_alarm_delete() }
+            if yes(kv("done")) { return Schedule.wait_alarm_delete() }
             let record = graph.settle(pos, state, ProviderReceipt.Generated)
             let packed = atoms.pack(record)
-            save("output", output)
+            save("output", parse(wire))
+            output = .Some(wire.clone())
             save("provider.receipt", js(std.enc.base64_str(packed.view_of(), std.enc.Base64.Standard)))
-        } else if pos.port == "publish" && yes(output) {
-            let finished = rpc("WORKSPACES", "owner", "finish", provider_args(a, output, flag(recovered)))
+        } else if pos.port == "publish" {
+            let .Some(wire) = output else { return host_error("Invalid run checkpoint") }
+            let finished = rpc("WORKSPACES", "owner", "finish", [a, parse(wire), flag(recovered)])
             if finished < 0 { return finished }
             let _ = graph.settle(pos, state, ProviderReceipt.Published)
             save("done", flag(true))

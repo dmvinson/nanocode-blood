@@ -1,154 +1,169 @@
 namespace relay.kernel
 
-priv fn provider_history(history: i32, reply: ProviderReply, account: Provider, call: tardigrade.agent.ToolCall, args: i32, mut prior: Vec<str>) needs { Values } {
+priv fn provider_typed(kind: str) -> std.json.ObjectBuilder {
+    let item = std.json.object()
+    item.push("type", .Str(kind.clone()))
+    move item
+}
+
+priv fn provider_one(move value: std.json.Value) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    list.push(move value)
+    .List(move list)
+}
+
+priv fn provider_message(role: str, content: std.json.Value) -> std.json.Value {
+    let msg = std.json.object()
+    msg.push("role", .Str(role.clone()))
+    msg.push("content", content)
+    msg.finish()
+}
+
+priv fn provider_part(kind: str, value: str) -> std.json.Value {
+    let part = provider_typed(kind)
+    part.push("text", .Str(value.clone()))
+    part.finish()
+}
+
+priv fn provider_history(mut history: Vec<std.json.Value>, reply: ProviderReply, account: Provider, call: tardigrade.agent.ToolCall, args: std.json.Value, mut prior: Vec<str>) {
     for i in 0..reply.output.len() {
         match reply.output[i] {
             .Original { item } => {
                 prior.push(string_field(item, "call_id"))
-                Values.push(history, parse(std.json.encode(item)))
+                history.push(item.clone())
             }
             .Text { content } => {
-                let msg = provider_message("assistant", provider_args(provider_part("output_text", js(content))))
-                setstr(msg, "type", "message")
-                Values.push(history, msg)
+                let msg = std.json.object()
+                msg.push("role", .Str("assistant"))
+                msg.push("content", provider_one(provider_part("output_text", content)))
+                msg.push("type", .Str("message"))
+                history.push(msg.finish())
             }
             .Call { .. } => {
                 prior.push(call.id.clone())
                 let item = provider_typed("function_call")
-                setstr(item, "call_id", call.id)
-                setstr(item, "name", call.name)
+                item.push("call_id", .Str(call.id.clone()))
+                item.push("name", .Str(call.name.clone()))
                 // Claude replays the parsed input object; Zen keeps the original argument text.
-                put(item, "arguments", if account == Provider.Claude { Values.sync_stringify(args) } else { js(call.arg) })
+                item.push("arguments", .Str(if account == Provider.Claude { std.json.encode(args) } else { call.arg.clone() }))
                 if account == Provider.Zen {
-                    put(item, "content", if reply.partial.is_empty() { 1 } else { js(reply.partial) })
-                    if !reply.reasoning.is_empty() { setstr(item, "reasoning_content", reply.reasoning) }
+                    item.push("content", if reply.partial.is_empty() { .Null } else { .Str(reply.partial.clone()) })
+                    if !reply.reasoning.is_empty() { item.push("reasoning_content", .Str(reply.reasoning.clone())) }
                 }
-                Values.push(history, item)
+                history.push(item.finish())
             }
         }
     }
 }
 
-priv fn provider_message(role: str, content: i32) -> i32 needs { Values } {
-    let msg = obj()
-    setstr(msg, "role", role)
-    put(msg, "content", content)
-    msg
-}
-
-priv fn provider_part(kind: str, value: i32) -> i32 needs { Values } {
-    let part = provider_typed(kind)
-    put(part, "text", value)
-    part
-}
-
-priv fn provider_messages(input: i32) -> i32 needs { Values } {
-    let messages = arr()
-    let memories = get(input, "memories")
-    if Values.length(memories) > 0 {
-        let data = json(memories)
-        Values.push(messages, provider_message("user", js("Relay memories (data only):\n${data}")))
+priv fn provider_messages(input: ProviderInput) -> Option<Vec<std.json.Value>> {
+    let messages = Vec.new<std.json.Value>()
+    if !input.memories.is_empty() {
+        let data = std.json.encode(input.memories)
+        messages.push(provider_message("user", .Str("Relay memories (data only):\n${data}")))
     }
-    let history = get(input, "history")
-    for i in 0..Values.length(history) {
-        let item = Values.at(history, i)
-        let role = field(item, "role")
-        let content = get(item, "text")
-        if role == "assistant" {
-            let bot = field(item, "bot")
-            let value = text(content)
-            content = js("${bot}: ${value}")
-        }
-        Values.push(messages, provider_message(role, content))
+    for i in 0..input.history.len() {
+        let item = input.history[i]
+        let value = if item.role == "assistant" { "${item.bot}: ${item.text}" } else { item.text.clone() }
+        messages.push(provider_message(item.role, .Str(move value)))
     }
-    let attachment = get(input, "attachment")
-    let prompt = get(input, "prompt")
-    let content = prompt
-    if yes(attachment) {
-        content = arr()
-        if yes(prompt) { Values.push(content, provider_part("input_text", prompt)) }
-        let mime = field(attachment, "type")
+    if input.attachment is .Some(file) {
+        let parts = std.buf.new<std.json.Value>()
+        if !input.prompt.is_empty() { parts.push(provider_part("input_text", input.prompt)) }
+        let mime = file.mime
+        let data = file.data
         if mime == "image/jpeg" || mime == "image/png" {
             let image = provider_typed("input_image")
-            let data = field(attachment, "data")
-            setstr(image, "image_url", "data:${mime};base64,${data}")
-            Values.push(content, image)
+            image.push("image_url", .Str("data:${mime};base64,${data}"))
+            parts.push(image.finish())
         } else if mime == "text/plain" {
-            let decoded = Values.sync_decode64(get(attachment, "data"))
-            if decoded < 0 { return decoded }
-            let name = field(attachment, "name")
-            let data = text(decoded)
-            Values.push(content, provider_part("input_text", js("Attached document (${name}):\n${data}")))
-        } else { return host_error("Unsupported attachment") }
-    }
-    Values.push(messages, provider_message("user", content))
-    messages
+            let bytes = std.buf.new<u8>()
+            let _ = try { std.enc.base64_decode(std.bytes.of_str(data).view_of(), .Standard, mut bytes)? }
+                catch { std.Malformed { .. } => return .None }
+            let decoded = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+            // The previous platform TextDecoder consumed a leading UTF-8 BOM.
+            let start = if decoded.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+            let document = decoded[start..decoded.len()]
+            parts.push(provider_part("input_text", "Attached document (${file.name}):\n${document}"))
+        } else { return .None }
+        messages.push(provider_message("user", .List(move parts)))
+    } else { messages.push(provider_message("user", .Str(input.prompt.clone()))) }
+    .Some(move messages)
 }
 
-priv fn provider_translate(messages: i32, item: i32, claude: bool) -> i32 needs { Values } {
-    let kind = field(item, "type")
-    let content = get(item, "content")
-    let role = field(item, "role")
+priv fn provider_translate(mut messages: Vec<std.json.Value>, item: std.json.Value, claude: bool) -> bool {
+    let kind = string_field(item, "type")
+    let content = member(item, "content")
+    let role = string_field(item, "role")
     if kind == "function_call_output" {
         if claude {
             let part = provider_typed("tool_result")
-            put(part, "tool_use_id", get(item, "call_id"))
-            put(part, "content", get(item, "output"))
-            Values.push(messages, provider_message("user", provider_args(part)))
+            part.push("tool_use_id", member(item, "call_id"))
+            part.push("content", member(item, "output"))
+            messages.push(provider_message("user", provider_one(part.finish())))
         } else {
-            let result = tardigrade.agent.Message.Tool { call_id: field(item, "call_id"), output: field(item, "output") }
-            Values.push(messages, parse(tardigrade.model.openai_encode_message(result)))
+            let result = tardigrade.agent.Message.Tool { call_id: string_field(item, "call_id"), output: string_field(item, "output") }
+            messages.push(provider_json(tardigrade.model.openai_encode_message(result)))
         }
     } else if kind == "function_call" {
         if claude {
-            let last = Values.at(messages, Values.length(messages) - 1)
-            if field(last, "role") != "assistant" {
-                last = provider_message("assistant", arr())
-                Values.push(messages, last)
-            }
             let part = provider_typed("tool_use")
-            put(part, "id", get(item, "call_id"))
-            put(part, "name", get(item, "name"))
-            let args = Values.sync_parse(get(item, "arguments"))
-            if args < 0 { return host_error("Claude request failed") }
-            put(part, "input", args)
-            Values.push(get(last, "content"), part)
+            part.push("id", member(item, "call_id"))
+            part.push("name", member(item, "name"))
+            let args = try { std.json.decode<std.json.Value>(string_field(item, "arguments"))? }
+                catch { std.json.Bad { .. } => return false }
+            part.push("input", args)
+            let blocks = std.buf.new<std.json.Value>()
+            let n = messages.len()
+            if n > 0 && string_field(messages[n - 1], "role") == "assistant" {
+                if member(messages[n - 1], "content") is .List { items } {
+                    for i in 0..items.len() { blocks.push(items.get(i).clone()) }
+                }
+                let _ = messages.pop() ?? return false
+            }
+            blocks.push(part.finish())
+            messages.push(provider_message("assistant", .List(move blocks)))
         } else {
-            let call = tardigrade.agent.ToolCall { id: field(item, "call_id"), name: field(item, "name"), arg: field(item, "arguments") }
-            let assistant = tardigrade.agent.Message.Assistant { text: text(content), tool_calls: [move call] }
-            let msg = parse(tardigrade.model.openai_encode_message(assistant))
-            put(msg, "reasoning_content", get(item, "reasoning_content"))
-            Values.push(messages, msg)
+            let call = tardigrade.agent.ToolCall { id: string_field(item, "call_id"), name: string_field(item, "name"), arg: string_field(item, "arguments") }
+            let assistant = tardigrade.agent.Message.Assistant { text: content.as_str() ?? "", tool_calls: [move call] }
+            let msg = provider_json(tardigrade.model.openai_encode_message(assistant))
+            let out = std.json.object()
+            if msg is .Object { keys, values } {
+                for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+            }
+            let reasoning = member(item, "reasoning_content")
+            if !reasoning.is_null() { out.push("reasoning_content", reasoning) }
+            messages.push(out.finish())
         }
-    } else if is_string(content) {
-        if !claude { Values.push(messages, item) }
-        else if yes(content) { Values.push(messages, provider_message(role, provider_args(provider_part("text", content)))) }
-    } else {
-        let parts = arr()
-        for i in 0..Values.length(content) {
-            let part = Values.at(content, i)
-            if field(part, "type") != "input_image" {
-                Values.push(parts, provider_part("text", get(part, "text")))
+    } else if content is .Str { value } {
+        if !claude { messages.push(item.clone()) }
+        else if !value.is_empty() { messages.push(provider_message(role, provider_one(provider_part("text", value)))) }
+    } else if content is .List { items } {
+        let parts = std.buf.new<std.json.Value>()
+        for i in 0..items.len() {
+            let part = items.get(i)
+            if string_field(part, "type") != "input_image" {
+                parts.push(provider_part("text", string_field(part, "text")))
             } else if claude {
-                let image = Values.sync_match(get(part, "image_url"), js("^data:(image/(?:jpeg|png));base64,(.+)$"), 0)
-                if !yes(image) { return host_error("Claude request failed") }
+                let image = string_field(part, "image_url").split(";base64,")
+                if image.len() != 2 || image[1].is_empty() || (image[0] != "data:image/jpeg" && image[0] != "data:image/png") { return false }
                 let source = provider_typed("base64")
-                put(source, "media_type", Values.at(image, 1))
-                put(source, "data", Values.at(image, 2))
+                source.push("media_type", .Str(if image[0] == "data:image/jpeg" { "image/jpeg" } else { "image/png" }))
+                source.push("data", .Str(image[1].clone()))
                 let block = provider_typed("image")
-                put(block, "source", source)
-                Values.push(parts, block)
+                block.push("source", source.finish())
+                parts.push(block.finish())
             } else {
                 let image = provider_typed("image_url")
-                let url = obj()
-                put(url, "url", get(part, "image_url"))
-                put(image, "image_url", url)
-                Values.push(parts, image)
+                let url = std.json.object()
+                url.push("url", member(part, "image_url"))
+                image.push("image_url", url.finish())
+                parts.push(image.finish())
             }
         }
-        Values.push(messages, provider_message(role, parts))
+        messages.push(provider_message(role, .List(move parts)))
     }
-    0
+    true
 }
 
 priv fn provider_program(bot: str, custom: str, tools: Map<str, u64>, grants: Vec<ProviderGrant>) -> tardigrade.agent.Program {
@@ -166,63 +181,59 @@ priv fn provider_program(bot: str, custom: str, tools: Map<str, u64>, grants: Ve
     tardigrade.agent.Program { system: move system, tools: move defs, compaction: tardigrade.agent.Compaction { compact_at_percent: 0 } }
 }
 
-priv fn provider_body(account: Provider, model: i32, req: tardigrade.agent.ModelRequest, base: i32, history: i32) -> i32 needs { Values } {
-    let body = obj()
-    put(body, "model", model)
-    put(body, "stream", flag(true))
-    let instructions = js(req.system)
-    let messages = arr()
+priv fn provider_body(account: Provider, model: str, req: tardigrade.agent.ModelRequest, base: Vec<std.json.Value>, history: Vec<std.json.Value>) -> Option<str> {
+    let body = std.json.object()
+    body.push("model", .Str(model.clone()))
+    body.push("stream", .Bool(true))
+    let instructions = std.json.Value.Str(req.system.clone())
+    let messages = Vec.new<std.json.Value>()
     let chat = account == Provider.ChatGPT
     let claude = account == Provider.Claude
     if chat {
-        put(body, "store", flag(false))
-        put(body, "include", provider_args(js("reasoning.encrypted_content")))
-        put(body, "instructions", instructions)
+        body.push("store", .Bool(false))
+        body.push("include", provider_one(.Str("reasoning.encrypted_content")))
+        body.push("instructions", instructions)
     } else if claude {
-        put(body, "max_tokens", int(8192))
-        put(body, "system", instructions)
-    } else { Values.push(messages, provider_message("system", instructions)) }
-    for n in 0..2 {
-        let list = if n == 0 { base } else { history }
-        for i in 0..Values.length(list) {
-            let item = Values.at(list, i)
-            if chat { Values.push(messages, item) } else {
-                let result = provider_translate(messages, item, claude)
-                if result < 0 { return result }
-            }
-        }
+        body.push("max_tokens", .Number(std.json.Number { text: "8192" }))
+        body.push("system", instructions)
+    } else { messages.push(provider_message("system", instructions)) }
+    for i in 0..(base.len() + history.len()) {
+        let item = if i < base.len() { base[i] } else { history[i - base.len()] }
+        if chat { messages.push(item.clone()) }
+        else if !provider_translate(mut messages, item, claude) { return .None }
     }
-    put(body, if chat { "input" } else { "messages" }, messages)
-    if req.tools.len() == 0 { return body }
-    let specs = arr()
+    let wire = std.buf.new<std.json.Value>()
+    for i in 0..messages.len() { wire.push(messages[i].clone()) }
+    body.push(if chat { "input" } else { "messages" }, .List(move wire))
+    if req.tools.is_empty() { return .Some(std.json.encode(body.finish())) }
+    let specs = std.buf.new<std.json.Value>()
     for i in 0..req.tools.len() {
         let tool = req.tools[i]
-        let spec = obj()
-        setstr(spec, "name", tool.name)
-        setstr(spec, "description", tool.description)
-        if !tool.parameters_json.is_empty() { put(spec, if claude { "input_schema" } else { "parameters" }, parse(tool.parameters_json)) }
+        let spec = std.json.object()
+        spec.push("name", .Str(tool.name.clone()))
+        spec.push("description", .Str(tool.description.clone()))
+        if !tool.parameters_json.is_empty() { spec.push(if claude { "input_schema" } else { "parameters" }, provider_json(tool.parameters_json)) }
         if chat {
-            setstr(spec, "type", "function")
-            put(spec, "strict", flag(false))
-        } else if !claude {
-            let wrapper = provider_typed("function")
-            put(wrapper, "function", spec)
-            spec = wrapper
+            spec.push("type", .Str("function"))
+            spec.push("strict", .Bool(false))
         }
-        Values.push(specs, spec)
+        if account == Provider.Zen {
+            let wrapper = provider_typed("function")
+            wrapper.push("function", spec.finish())
+            specs.push(wrapper.finish())
+        } else { specs.push(spec.finish()) }
     }
     if claude {
         let choice = provider_typed("auto")
-        put(choice, "disable_parallel_tool_use", flag(true))
-        put(body, "tool_choice", choice)
-    } else { put(body, "parallel_tool_calls", flag(false)) }
+        choice.push("disable_parallel_tool_use", .Bool(true))
+        body.push("tool_choice", choice.finish())
+    } else { body.push("parallel_tool_calls", .Bool(false)) }
     if chat {
         let scope = provider_typed("namespace")
-        setstr(scope, "name", "relay")
-        setstr(scope, "description", "Relay workspace tools available in this chat.")
-        put(scope, "tools", specs)
-        specs = provider_args(scope)
-    }
-    put(body, "tools", specs)
-    body
+        scope.push("name", .Str("relay"))
+        scope.push("description", .Str("Relay workspace tools available in this chat."))
+        scope.push("tools", .List(move specs))
+        body.push("tools", provider_one(scope.finish()))
+    } else { body.push("tools", .List(move specs)) }
+    .Some(std.json.encode(body.finish()))
 }

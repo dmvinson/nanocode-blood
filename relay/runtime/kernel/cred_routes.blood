@@ -1,15 +1,46 @@
 namespace relay.kernel
 
+@derive(std.Json)
+priv struct CredRegistration { clientId: str, @std.Json(omit_empty: true) subject: str = "" }
+@derive(std.Json)
+priv struct CredPending {
+    state: str, nonce: str, verifier: str,
+    @std.Json(omit_empty: true) registration: Option<CredRegistration>, expires: f64,
+}
+@derive(std.Json)
+priv struct CredAuthorization {
+    client_id: str, ext_agent_host_id: str, response_type: str = "code",
+    redirect_uri: str = "http://127.0.0.1:1455/auth/callback", resource: str = "https://api.openai.com/v1",
+    scope: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+    state: str, nonce: str, code_challenge: str, code_challenge_method: str = "S256",
+    @std.Json(omit_empty: true) agent_name_hint: str,
+}
+@derive(Copy, std.Json)
+priv struct CredStatus {
+    connected: bool, @std.Json(omit_empty: true) expires: Option<f64>, local: bool, zen: bool, anthropic: bool,
+}
+@derive(Copy, std.Json)
+priv struct CredConnection { connected: bool, @std.Json(omit_empty: true) revoked: Option<bool> = .None }
+@derive(std.Json)
+priv struct CredError { error: str }
+@derive(std.Json)
+priv struct CredUrl { url: str }
+
 priv fn credentials_init() -> i32 needs { Values, StorageRead, StorageWrite, ActorState } {
-    if yes(ActorState.sync_isLocal()) { put(ActorState.sync_local(), "session", kv("local-session")) }
+    if yes(ActorState.sync_isLocal()) {
+        let stored = kv("local-session")
+        if stored > 1 {
+            let generation = obj()
+            setstr(generation, "snapshot", json(stored))
+            put(ActorState.sync_local(), "session", generation)
+        } else { put(ActorState.sync_local(), "session", 0) }
+    }
     // Legacy grants lack a verified subject. Retain only an issued client ID.
     let legacy = kv("grant")
     if yes(legacy) {
-        let client = get(legacy, "clientId")
-        if yes(client) && text(client) != "dynamic_agent_client" && !yes(kv("registration")) {
-            let registration = obj()
-            put(registration, "clientId", client)
-            save("registration", registration)
+        let client = string_field(cred_value(legacy), "clientId")
+        if !client.is_empty() && client != "dynamic_agent_client" && !yes(kv("registration")) {
+            save("registration", host_json(CredRegistration { clientId: move client }))
         }
         drop_key("grant")
     }
@@ -24,112 +55,79 @@ priv fn credentials_key(provider: i32) -> i32 needs { Values, StorageRead } {
 
 priv fn credentials_reject(provider: i32, key: i32) -> i32 needs { Values, StorageRead, StorageWrite } {
     let name = text(provider)
-    if yes(Values.sync_same(kv("key:${name}"), key)) { drop_key("key:${name}") }
+    let saved = kv("key:${name}")
+    if is_string(key) && is_string(saved) && text(saved) == text(key) { drop_key("key:${name}") }
     0
 }
 
-priv fn cred_reply(body: i32, status: i32 = 200) -> i32 needs { Values } {
-    let headers = obj()
-    setstr(headers, "cache-control", "no-store")
-    Values.sync_response_json(body, int(status), headers)
+priv fn cred_reply<T: std.Json>(body: T, status: i32 = 200) -> i32 needs { Values } {
+    Values.sync_response_json(host_json(body), int(status), parse("{\"cache-control\":\"no-store\"}"))
 }
 
 priv fn cred_error(status: i32, message: str) -> i32 needs { Values } {
-    let body = obj()
-    setstr(body, "error", message)
-    cred_reply(body, status)
+    cred_reply(CredError { error: message.clone() }, status)
 }
 
 priv fn cred_login() -> i32 needs { Values, Clock, Entropy, StorageRead, StorageWrite } {
     let verifier = Entropy.sync_randomUrl(int(32))
     if verifier < 0 { return verifier }
-    let state = Entropy.sync_uuid()
-    let nonce = Entropy.sync_uuid()
+    let state = uuid()
+    let nonce = uuid()
     let challenge = Values.wait_sha256Url(verifier)
     if challenge < 0 { return challenge }
     let saved = kv("device")
     let device = if saved <= 1 { uuid() } else { text(saved) }
-    let registration = kv("registration")
-    let client = get(registration, "clientId")
-    let params = obj()
-    put(params, "client_id", if client <= 1 { js("dynamic_agent_client") } else { client })
-    setstr(params, "ext_agent_host_id", "urn:uuid:${device}")
-    setstr(params, "response_type", "code")
-    setstr(params, "redirect_uri", "http://127.0.0.1:1455/auth/callback")
-    setstr(params, "resource", "https://api.openai.com/v1")
-    setstr(params, "scope", "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")
-    put(params, "state", state)
-    put(params, "nonce", nonce)
-    put(params, "code_challenge", challenge)
-    setstr(params, "code_challenge_method", "S256")
-    if !yes(registration) { setstr(params, "agent_name_hint", "Relay") }
-    let query = text(Values.sync_encodeForm(params))
-    let pending = obj()
-    put(pending, "state", state)
-    put(pending, "nonce", nonce)
-    put(pending, "verifier", verifier)
-    put(pending, "registration", registration)
-    put(pending, "expires", Values.number(now() + 600000.0))
+    let registration = cred_decode<CredRegistration>(json(kv("registration")))
+    let client = match registration { .None => "dynamic_agent_client", .Some(r) => r.clientId.clone() }
+    let params = CredAuthorization { client_id: move client, ext_agent_host_id: "urn:uuid:${device}",
+        state: state.clone(), nonce: nonce.clone(), code_challenge: text(challenge),
+        agent_name_hint: if registration is .None { "Relay" } else { "" } }
+    let query = text(Values.sync_encodeForm(host_json(params)))
+    let pending = CredPending { state: move state, nonce: move nonce, verifier: text(verifier),
+        registration: move registration, expires: now() + 600000.0 }
     save("device", js(device))
-    save("pending", pending)
-    let body = obj()
-    setstr(body, "url", "https://auth.openai.com/api/accounts/authorize?${query}")
-    cred_reply(body)
+    save("pending", host_json(pending))
+    cred_reply(CredUrl { url: "https://auth.openai.com/api/accounts/authorize?${query}" })
 }
 
 // Called under blockConcurrencyWhile. Only a matching state consumes the attempt.
 priv fn credentials_callback(body: i32) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Streams } {
-    let raw = get(body, "url")
-    let url = text(raw)
-    let pending = kv("pending")
-    let nonce = get(pending, "nonce")
     let invalid = "Invalid ChatGPT callback"
-    if !yes(nonce) || Values.numeric(get(pending, "expires")) <= now() ||
+    let url = string_field(cred_value(body), "url")
+    let .Some(pending) = cred_decode<CredPending>(json(kv("pending"))) else { return cred_error(400, invalid) }
+    if pending.nonce.is_empty() || pending.expires <= now() ||
         !url.starts_with("http://127.0.0.1:1455/auth/callback?") || url.contains("#") { return cred_error(400, invalid) }
-    let states = Values.sync_paramsAll(raw, js("state"))
-    if states <= 1 || Values.length(states) != 1 || !yes(Values.sync_same(Values.at(states, 0), get(pending, "state"))) {
-        return cred_error(400, invalid)
-    }
+    let raw = js(url)
+    let states = text_list(Values.sync_paramsAll(raw, js("state")))
+    if states.len() != 1 || states[0] != pending.state { return cred_error(400, invalid) }
     drop_key("pending")
-    let codes = Values.sync_paramsAll(raw, js("code"))
-    let clients = Values.sync_paramsAll(raw, js("client_id"))
-    let saved = get(pending, "registration")
-    let client = if Values.length(clients) == 0 { get(saved, "clientId") } else { Values.at(clients, 0) }
-    if Values.length(Values.sync_paramsAll(raw, js("error"))) != 0 || Values.length(codes) != 1 ||
-        !cred_nonblank(Values.at(codes, 0)) || Values.length(clients) > 1 || !yes(client) ||
-        Values.length(Values.sync_words(client)) != 1 || text(client) == "dynamic_agent_client" ||
-        (yes(saved) && !yes(Values.sync_same(client, get(saved, "clientId")))) { return cred_error(400, invalid) }
-    let form = obj()
-    setstr(form, "grant_type", "authorization_code")
-    put(form, "code", Values.at(codes, 0))
-    put(form, "code_verifier", get(pending, "verifier"))
-    setstr(form, "redirect_uri", "http://127.0.0.1:1455/auth/callback")
+    let codes = text_list(Values.sync_paramsAll(raw, js("code")))
+    let clients = text_list(Values.sync_paramsAll(raw, js("client_id")))
+    let saved = match pending.registration { .None => CredRegistration { clientId: "" }, .Some(r) => r }
+    let client = if clients.is_empty() { saved.clientId.clone() } else { clients[0].clone() }
+    if Values.length(Values.sync_paramsAll(raw, js("error"))) != 0 || codes.len() != 1 ||
+        !cred_nonblank(codes[0]) || clients.len() > 1 || client.is_empty() || cred_words(client).len() != 1 ||
+        client == "dynamic_agent_client" || (!saved.clientId.is_empty() && client != saved.clientId) { return cred_error(400, invalid) }
+    let form = CredForm { grant_type: "authorization_code", code: codes[0].clone(), code_verifier: pending.verifier.clone(),
+        redirect_uri: "http://127.0.0.1:1455/auth/callback", client_id: client.clone() }
     let failed = "ChatGPT authorization failed"
-    let tokens = match cred_exchange(client, form) {
+    let tokens = match cred_exchange(form) {
         .Retry => { return cred_error(502, failed) }
         .Denied => { return cred_error(502, failed) }
         .Tokens(value) => value
     }
-    let subject = match cred_identity(get(tokens, "id_token"), client, nonce, get(saved, "subject")) {
+    let subject = match cred_identity(member(tokens, "id_token"), client, pending.nonce, saved.subject) {
         .Unavailable => { return cred_error(502, failed) }
         .Invalid => { return cred_error(502, failed) }
         .Verified(value) => value
     }
-    let registration = obj()
-    put(registration, "clientId", client)
-    put(registration, "subject", subject)
-    save("registration", registration)
-    let grant = cred_subscription(tokens, registration, nonce)
-    if grant == 0 {
-        cred_save(0)
+    save("registration", host_json(CredRegistration { clientId: client.clone(), subject: subject.clone() }))
+    let .Some(grant) = cred_subscription(tokens, client, subject, pending.nonce, [], now()) else {
+        cred_clear()
         return cred_error(502, "Missing ChatGPT subscription grant")
     }
-    let session = obj()
-    put(session, "grant", grant)
-    cred_save(session)
-    let result = obj()
-    put(result, "connected", flag(true))
-    cred_reply(result)
+    cred_save(obj(), CredSession { grant: move grant, verification: .None })
+    cred_reply(CredConnection { connected: true })
 }
 
 priv fn cred_valid_key(key: str) -> bool {
@@ -158,14 +156,11 @@ priv fn cred_route(path: str, method: str) -> CredentialRoute {
 }
 
 priv fn cred_status() -> i32 needs { Values, StorageRead, ActorState } {
-    let grant = get(get(ActorState.sync_local(), "session"), "grant")
-    let body = obj()
-    put(body, "connected", flag(yes(grant)))
-    put(body, "expires", get(grant, "expires"))
-    put(body, "local", ActorState.sync_isLocal())
-    put(body, "zen", flag(yes(kv("key:zen"))))
-    put(body, "anthropic", flag(yes(kv("key:anthropic"))))
-    cred_reply(body)
+    let expires: Option<f64> = match cred_session(get(ActorState.sync_local(), "session")) {
+        .Some(session) => .Some(session.grant.expires), .None => .None,
+    }
+    cred_reply(CredStatus { connected: expires is .Some(_), expires, local: yes(ActorState.sync_isLocal()),
+        zen: yes(kv("key:zen")), anthropic: yes(kv("key:anthropic")) })
 }
 
 priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Network, StorageRead, StorageWrite, ActorState, Dispatch, Streams } {
@@ -177,24 +172,20 @@ priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, N
         .Save(provider) => {
             let raw = limited_text(request, 4096)
             if raw == 1 { return cred_error(413, "Request too large") }
-            let value = if raw < 0 { 0 } else { Values.sync_parse(raw) }
-            if value <= 1 || Values.length(Values.sync_keys(value)) != 1 || !cred_valid_key(field(value, "key")) {
-                return cred_error(400, "Invalid API key")
-            }
-            save("key:${provider}", get(value, "key"))
+            if raw < 0 { return cred_error(400, "Invalid API key") }
+            let .Some(value) = cred_decode<Map<str, str>>(text(raw)) else { return cred_error(400, "Invalid API key") }
+            let key = value.get("key") ?? ""
+            if value.len() != 1 || !cred_valid_key(key) { return cred_error(400, "Invalid API key") }
+            save("key:${provider}", js(key))
             cred_status()
         },
         .Disconnect => {
             let session = get(ActorState.sync_local(), "session")
-            let grant = get(session, "grant")
             let rotating = yes(get(session, "refreshing"))
-            cred_save(0)
+            cred_clear()
             drop_key("pending")
-            let revoked = yes(session) && cred_revoke(grant)
-            let body = obj()
-            put(body, "connected", flag(false))
-            put(body, "revoked", flag(revoked && !rotating))
-            cred_reply(body)
+            let revoked = match cred_session(session) { .Some(s) => cred_revoke(s.grant), .None => false }
+            cred_reply(CredConnection { connected: false, revoked: .Some(revoked && !rotating) })
         },
         .Login => cred_login(),
         .Callback => {
@@ -209,9 +200,7 @@ priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, N
 pub fn credential_route(request: i32) -> i32 needs { Values, Environment, Dispatch } {
     let binding = js("CREDENTIALS")
     if !yes(Environment.sync_bound(binding)) || env("RELAY_FIXTURES") == "1" {
-        let body = obj()
-        put(body, "connected", flag(false))
-        return response(body, 503)
+        return response(host_json(CredConnection { connected: false }), 503)
     }
     Dispatch.wait_do_fetch(binding, js("chatgpt"), request)
 }

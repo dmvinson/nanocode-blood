@@ -2,11 +2,11 @@
 // A port operates on handles supplied by this world (ctx, env, stream, etc.).
 // A provider replaces platform globals entirely. Batch requests use that same
 // world's fetch even when the caller doesn't inject a separate batch fault.
-const intrinsic = `assign charCodeAt clone date decode decode64 decoder
-    encodeForm equal error fatalDecoder fromEntries header indexOf isArray iso join jose.header keys literalIndex
-    lower match metadata paramsAll parse prop request request.header response response.json same
-    schema sha256Url sha256hex slice sort splice stringify trim typeof unshift url urlProtocol urlSet utf8Length
-    wellFormed words`.split(/\s+/)
+const intrinsic = `assign date decode decoder
+    encodeForm equal error fatalDecoder fromEntries header isArray jose.header keys
+    match paramsAll parse prop request request.header response response.json same
+    schema sha256Url sha256hex slice stringify typeof url urlProtocol urlSet
+    wellFormed`.split(/\s+/)
 
 // Keep the marshalling ABI closed. Adding a method to the generator's ABI
 // table is not a way to acquire a new host capability without a policy.

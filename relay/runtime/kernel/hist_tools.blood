@@ -1,0 +1,51 @@
+namespace relay.kernel
+
+@derive(std.Json)
+priv struct HistoryProperty {
+    @std.Json(rename: "type") kind: str = "string",
+    @std.Json(omit_empty: true) minLength: Option<i32>,
+    @std.Json(omit_empty: true) maxLength: Option<i32>,
+    pattern: str,
+}
+
+@derive(std.Json)
+priv struct HistoryProperties {
+    @std.Json(omit_empty: true) query: Option<HistoryProperty>,
+    @std.Json(omit_empty: true) date: Option<HistoryProperty>,
+    @std.Json(omit_empty: true) id: Option<HistoryProperty>,
+    cursor: HistoryProperty,
+}
+
+@derive(std.Json)
+priv struct HistorySchema {
+    @std.Json(rename: "type") kind: str = "object", additionalProperties: bool = false,
+    properties: HistoryProperties,
+    @std.Json(omit_empty: true) required: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty: true) minProperties: Option<i32>,
+}
+
+priv fn history_catalog() -> Vec<ClaimTool> {
+    let tools = Vec.new<ClaimTool>()
+    for name in ["history_search", "history_date", "history_zoom"] {
+        let cursor = HistoryProperty { pattern: "^(0|[1-9][0-9]{0,8}):(0|[1-9][0-9]{0,8})$", minLength: .None, maxLength: .None }
+        let properties = HistoryProperties { query: .None, date: .None, id: .None, cursor }
+        let schema = HistorySchema { properties, minProperties: .None }
+        let description = if name == "history_search" {
+            schema.properties.query = .Some(HistoryProperty { pattern: "\\S", minLength: .Some(1), maxLength: .Some(256) })
+            schema.required.push("query")
+            "Find case-insensitive literal text in originals. Zoom a result id for full text."
+        } else if name == "history_date" {
+            schema.properties.date = .Some(HistoryProperty { pattern: "^\\d{4}-\\d{2}-\\d{2}$", minLength: .None, maxLength: .None })
+            schema.properties.id = .Some(HistoryProperty { pattern: "^[^:\\s]+$", minLength: .Some(1), maxLength: .Some(128) })
+            schema.minProperties = .Some(1)
+            "List originals on a UTC day (YYYY-MM-DD), or give only a message id for its exact UTC timestamp."
+        } else {
+            schema.properties.id = .Some(HistoryProperty { pattern: "^[^:\\s]{1,128}(:[^:\\s]{1,128})?$", minLength: .None, maxLength: .Some(257) })
+            schema.required.push("id")
+            "Read an original message by id or expand an inclusive summary range firstRootId:lastRootId with replies."
+        }
+        tools.push(ClaimTool { connectionId: "relay:history", connection: "History", readOnly: true, name: name.clone(),
+            description: "${description} Repeat with the returned cursor to continue.", inputSchema: provider_json(std.json.encode(schema)) })
+    }
+    move tools
+}

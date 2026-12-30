@@ -90,9 +90,10 @@ async function exercise({ account, fault, width, delay, skew }) {
     CREDENTIALS: { getByName: () => credentials } }
   const credentials = new RelayCredentials(ctx, env)
   await ready
-  if (account === 'chatgpt') credentials.local.session = { grant: {
+  if (account === 'chatgpt') credentials.local.session = { snapshot: JSON.stringify({ grant: {
     access: upstream.key, expires: issued + 181000, refresh: 'synthetic', clientId: 'simulation',
-  } }
+    subject: 'synthetic', nonce: 'synthetic', scopes: ['resource.invoke'],
+  } }) }
   else ctx.storage.kv.put(`key:${account}`, upstream.key)
   const input = { model: upstream.model, bot: 'Scout', memories: [], history: [], prompt: 'Post Trip',
     tools: textReply ? [] : [{ connection: 'Notes', connectionId: 'notes', name: 'post_note',

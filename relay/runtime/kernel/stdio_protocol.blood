@@ -1,101 +1,63 @@
 namespace relay.kernel
 
-priv struct StdioSession {
-    reader: i32, writer: i32, decoder: i32, buffer: i32, remaining: i32,
+@derive(Copy)
+priv enum StdioConfig { Unknown, Invalid, Allowed }
+
+priv fn stdio_config(present: bool, string_args: Vec<bool>) -> StdioConfig {
+    if !present { return .Unknown }
+    if string_args.is_empty() || string_args.contains(false) { return .Invalid }
+    .Allowed
 }
 
-priv fn stdio_write(writer: i32, message: i32) -> i32 needs { Values, Sandbox } {
-    let line = Values.sync_stringify(message)
-    if line < 0 { return line }
-    Sandbox.wait_writer_write(writer, js("${text(line)}\n"))
+// Charge raw bytes before decoding, once per read across all requests. Keep
+// the unread suffix of a multi-frame chunk and scan each decoded byte once.
+priv struct StdioInput {
+    remaining: i32 = 2097152, chunk: Vec<u8> = [], offset: u64 = 0, line: Vec<u8> = [],
 }
 
-// Charge bytes once per chunk across the entire session. A read can contain
-// several frames, or end inside a UTF-8 character or an unfinished line.
-priv fn stdio_frame(mut session: StdioSession) -> i32 needs { Values, Streams } {
-    let parts = arr()
-    while true {
-        let end = num(Values.sync_indexOf(session.buffer, js("\n")))
-        if end >= 0 {
-            Values.push(parts, Values.sync_slice(session.buffer, int(0), int(end)))
-            session.buffer = Values.sync_slice(session.buffer, int(end + 1), 0)
-            return Values.sync_parse(Values.sync_join(parts, js("")))
-        }
-        Values.push(parts, session.buffer)
-        let chunk = Streams.wait_read(session.reader)
-        if chunk < 0 { return chunk }
-        if chunk == 0 { return host_error("MCP server closed stdout") }
-        session.remaining -= Values.length(chunk)
-        if session.remaining < 0 { return host_error("MCP output too large") }
-        session.buffer = Values.sync_decode(session.decoder, chunk, flag(true))
-        if session.buffer < 0 { return session.buffer }
+priv fn stdio_charge(mut input: StdioInput, size: i32) -> bool {
+    if size < 0 || size > input.remaining { return false }
+    input.remaining -= size
+    true
+}
+
+priv fn stdio_line(mut input: StdioInput) -> Option<str> {
+    let start = input.offset
+    while input.offset < input.chunk.len() {
+        input.offset += 1
+        if input.chunk[input.offset - 1] != 10 { continue }
+        input.line.push_bytes(input.chunk[start..input.offset - 1])
+        let line = std.text.from_utf8_slice(input.line) ?? ""
+        input.line.clear()
+        return .Some(move line)
     }
-    host_error("Invalid MCP response")
+    input.line.push_bytes(input.chunk[start..])
+    .None
 }
 
-priv fn stdio_exchange(mut session: StdioSession, message: i32) -> i32 needs { Values, Streams, Sandbox } {
-    let sent = stdio_write(session.writer, message)
-    if sent < 0 { return sent }
-    while true {
-        let frame = stdio_frame(mut session)
-        if frame < 0 { return frame }
-        if field(frame, "jsonrpc") != "2.0" { return host_error("Invalid MCP response") }
-        let id = get(frame, "id")
-        if is_string(get(frame, "method")) {
-            if id == 0 { continue }
-            let reply = obj()
-            setstr(reply, "jsonrpc", "2.0")
-            put(reply, "id", id)
-            if field(frame, "method") == "ping" { put(reply, "result", obj()) }
-            else { put(reply, "error", parse("{\"code\":-32601,\"message\":\"Unsupported method\"}")) }
-            let written = stdio_write(session.writer, reply)
-            if written < 0 { return written }
-            continue
-        }
-        let result = get(frame, "result")
-        if !yes(Values.sync_same(id, get(message, "id"))) || yes(get(frame, "error")) || !is_object(result) {
-            return host_error("MCP request failed")
-        }
-        return result
+priv enum StdioFrame { Malformed, Reject { message: str }, Ignore, Reply { message: str }, Result(std.json.Value) }
+
+priv fn stdio_frame(line: str, expected: i32) -> StdioFrame {
+    let frame = try { std.json.decode<std.json.Value>(line)? } catch { std.json.Bad { .. } => return .Malformed }
+    if string_field(frame, "jsonrpc") != "2.0" { return .Reject { message: "Invalid MCP response" } }
+    if member(frame, "method").as_str() is .Some(method) {
+        let id = try { frame.get("id")? } catch { std.NotFound { .. } => return .Ignore }
+        let key = std.json.encode(id)
+        if method == "ping" { return .Reply { message: "{\"jsonrpc\":\"2.0\",\"id\":$key,\"result\":{}}" } }
+        return .Reply { message: "{\"jsonrpc\":\"2.0\",\"id\":$key,\"error\":{\"code\":-32601,\"message\":\"Unsupported method\"}}" }
     }
-    host_error("MCP request failed")
+    let result = member(frame, "result")
+    if (member(frame, "id").as_f64() ?? -1.0) != expected.to_f64() || frame_present(member(frame, "error")) ||
+        !(result is .Object { .. }) { return .Reject { message: "MCP request failed" } }
+    .Result(move result)
 }
 
-priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Values, Streams, Sandbox } {
-    let tools = arr()
-    let names = obj()
-    let cursors = Vec.new<str>()
-    let params = obj()
-    while true {
-        let id = 2 + cursors.len().to_i32()
-        let page = stdio_exchange(mut session, mcp_http_envelope(id, "tools/list", params))
-        if page < 0 { return page }
-        let added = mcp_add_tools(tools, names, get(page, "tools"), true)
-        if added < 0 { return added }
-        let cursor = get(page, "nextCursor")
-        if cursor == 0 { return tools }
-        let key = text(cursor)
-        if key.is_empty() || cursors.contains(key) || cursors.len() >= 39 {
-            return host_error("Invalid or excessive MCP pagination")
-        }
-        cursors.push(move key)
-        put(params, "cursor", cursor)
-    }
-    tools
-}
+@derive(Copy)
+priv enum StdioRequest { List, Call, Reject }
 
-priv fn stdio_session(mut session: StdioSession, request: i32) -> i32 needs { Values, Streams, Sandbox } {
-    let info = stdio_exchange(mut session, mcp_initialize())
-    if info < 0 { return info }
-    let version = field(info, "protocolVersion")
+priv fn stdio_request(version: str, calling: bool) -> StdioRequest {
     if version != "2025-11-25" && version != "2025-06-18" && version != "2025-03-26" && version != "2024-11-05" {
-        return host_error("Unsupported MCP protocol version")
+        return .Reject
     }
-    let sent = stdio_write(session.writer, parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
-    if sent < 0 { return sent }
-    if !yes(request) { return stdio_tools(mut session) }
-    let params = obj()
-    put(params, "name", get(request, "tool"))
-    put(params, "arguments", get(request, "args"))
-    mcp_http_result(stdio_exchange(mut session, mcp_http_envelope(2, "tools/call", params)))
+    if calling { .Call } else { .List }
 }

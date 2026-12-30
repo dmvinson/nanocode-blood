@@ -11,117 +11,76 @@ priv fn allowed(kind: str, fixtures: bool) -> Option<relay.protocol.RowCommand> 
     }
 }
 
-priv fn launcher(fixtures: bool) -> i32 needs { Values } {
-    let result = obj()
-    put(result, "version", int(1))
-    let tiles = if fixtures {
-        parse("[{\"target\":\"trip\",\"title\":\"Trip planner\"},{\"target\":\"pack\",\"title\":\"Pack list\"},{\"target\":\"expenses\",\"title\":\"Expenses\"},{\"target\":\"notes\",\"title\":\"Field notes\"}]")
-    } else {
-        parse("[{\"target\":\"connections\",\"title\":\"Connections\"},{\"target\":\"memory\",\"title\":\"Saved facts\"},{\"target\":\"approvals\",\"title\":\"Approvals\"}]")
-    }
-    put(result, "tiles", tiles)
-    result
-}
-
-priv fn initial_state(fixtures: bool) -> i32 needs { Values, Entropy } {
-    let state = obj()
-    put(state, "revision", int(0))
-    put(state, "bots", parse("[{\"id\":\"scout\",\"name\":\"Scout\"},{\"id\":\"writer\",\"name\":\"Writer\"}]"))
-    let threads = parse("[{\"id\":\"scout\",\"name\":\"Scout\",\"botIds\":[\"scout\"]},{\"id\":\"writer\",\"name\":\"Writer\",\"botIds\":[\"writer\"]}]")
-    put(state, "threads", threads)
-    for key in ["messages", "runs", "pack", "approvals", "camps", "expenses", "memories"] { put(state, key, arr()) }
-    setstr(state, "campId", "")
-    setstr(state, "note", "")
-    if !fixtures { return state }
-    Values.push(threads, parse("{\"id\":\"big-sur\",\"name\":\"Big Sur\",\"botIds\":[\"scout\",\"writer\"]}"))
-    put(state, "camps", parse("[{\"id\":\"pfeiffer\",\"name\":\"Pfeiffer Big Sur\",\"cost\":90},{\"id\":\"kirk\",\"name\":\"Kirk Creek\",\"cost\":70},{\"id\":\"fernwood\",\"name\":\"Fernwood\",\"cost\":150}]"))
-    put(state, "expenses", parse("[{\"id\":\"camp\",\"label\":\"\",\"cost\":0},{\"id\":\"food\",\"label\":\"Groceries\",\"cost\":60},{\"id\":\"gas\",\"label\":\"Gas\",\"cost\":40}]"))
-    put(state, "memories", parse("[{\"id\":\"shortlist\",\"botId\":\"scout\",\"text\":\"Big Sur shortlist: Pfeiffer Big Sur, Kirk Creek, Fernwood.\",\"sharedWith\":[]},{\"id\":\"budget\",\"botId\":\"scout\",\"text\":\"My private trip budget is $$275.\",\"sharedWith\":[]}]"))
-    let result = app_apply(state, parse("{\"type\":\"trip.select\",\"campId\":\"pfeiffer\"}"))
-    if result < 0 { return result }
-    state
-}
-
 @derive(std.Json)
-priv struct AppInput { records: relay.domain.Records, command: relay.domain.Command }
+priv struct Tile { target: str, title: str }
+@derive(std.Json)
+priv struct Launcher { version: u64 = 1, tiles: Vec<Tile> }
 
-priv fn app_records(state: i32) -> i32 needs { Values } {
-    let records = Values.sync_assign(obj(), state)
-    for key in ["revision", "messages", "runs"] { Values.remove(records, key) }
-    records
+priv fn launcher(fixtures: bool) -> str {
+    let tiles: Vec<Tile> = if fixtures {
+        [Tile { target: "trip", title: "Trip planner" }, Tile { target: "pack", title: "Pack list" },
+         Tile { target: "expenses", title: "Expenses" }, Tile { target: "notes", title: "Field notes" }]
+    } else {
+        [Tile { target: "connections", title: "Connections" }, Tile { target: "memory", title: "Saved facts" },
+         Tile { target: "approvals", title: "Approvals" }]
+    }
+    std.json.encode(Launcher { tiles })
 }
 
-priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Values, Entropy } {
+// The platform stores the header separately from the append-only transcript.
+// Decode the header before joining it to the owner response.
+priv fn app_records(header: i32) -> Option<relay.domain.Records> needs { Values } {
+    try { .Some(std.json.decode<relay.domain.Records>(json(header))?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn app_apply(mut records: relay.domain.Records, cmd: i32) -> str needs { Values, Entropy } {
     let kind = field(cmd, "type")
-    if kind == "note.edit" && !is_string(get(cmd, "text")) { return host_error("Missing note") }
-    if kind == "bot.update" && (!is_string(get(cmd, "instructions")) || !is_string(get(cmd, "model"))) {
-        return host_error("Missing bot settings")
-    }
+    if kind == "note.edit" && !is_string(get(cmd, "text")) { return "Missing note" }
+    if kind == "bot.update" && (!is_string(get(cmd, "instructions")) || !is_string(get(cmd, "model"))) { return "Missing bot settings" }
     let creates = kind == "pack.add" || kind == "pack.create" || kind == "expense.add"
-    let records = app_records(state)
-    let command = obj()
-    for key in ["name", "itemId", "campId", "text", "botId", "memoryId", "approvalId", "label", "expenseId"] {
-        setstr(command, key, "")
+    let uid = if creates { uuid() } else { "" }
+    if kind == "pack.add" && !is_string(get(cmd, "label")) { return "Invalid packing list" }
+    if kind == "pack.create" && get(cmd, "items") == 1 { return "Invalid packing list" }
+    let command = try { std.json.decode<relay.domain.Command>(json(cmd))? } catch {
+        std.json.Bad { .. } => return if kind == "pack.create" { "Invalid packing list" } else { "Invalid plugin response" }
     }
-    put(command, "botIds", arr())
-    put(command, "cost", int(0))
-    let _ = Values.sync_assign(command, cmd)
-    Values.remove(command, "type")
-    put(command, "kind", get(cmd, "type"))
-    setstr(command, "uid", if creates { uuid() } else { "" })
-    if kind == "pack.add" {
-        if !is_string(get(cmd, "label")) { return host_error("Invalid packing list") }
-        put(command, "label", Values.sync_trim(get(cmd, "label")))
+    command.uid = move uid
+    apply_command(mut records, command)
+}
+
+priv fn apply_command(mut records: relay.domain.Records, input: relay.domain.Command) -> str {
+    // Packing can fail after appending an item. Publish only a complete edit.
+    let next = records.clone()
+    let cmd = input.clone()
+    if cmd.kind == "pack.add" { cmd.label = relay.protocol.wire_trim(cmd.label) }
+    if cmd.kind == "pack.create" && cmd.items is .Some(items) {
+        let labels = Vec.new<str>()
+        for item in items { labels.push(relay.protocol.wire_trim(item)) }
+        cmd.items = .Some(move labels)
+        for item in mut next.pack { item.label = relay.protocol.wire_trim(item.label) }
     }
-    let items = get(cmd, "items")
-    if kind == "pack.create" && items != 0 {
-        if !is_array(items) { return host_error("Invalid packing list") }
-        let labels = arr()
-        for i in 0..Values.length(items) {
-            let item = Values.at(items, i)
-            if !is_string(item) { return host_error("Invalid packing list") }
-            Values.push(labels, Values.sync_trim(item))
-        }
-        put(command, "items", labels)
-        // Normalize legacy labels on a copy: rejection must leave state untouched.
-        let pack = Values.sync_clone(get(records, "pack"))
-        for i in 0..Values.length(pack) {
-            let item = Values.at(pack, i)
-            put(item, "label", Values.sync_trim(get(item, "label")))
-        }
-        put(records, "pack", pack)
-    }
-    let input = obj()
-    put(input, "records", records)
-    put(input, "command", command)
-    let raw = json(input)
-    let data = try { std.json.decode<AppInput>(raw)? } catch {
-        std.json.Bad { .. } => return host_error("Invalid plugin response")
-    }
-    let error = relay.domain.apply(mut data.records, data.command)
-    if !error.is_empty() { return host_error(error) }
-    let result = std.json.encode(data.records)
-    // Keep the former dispatcher’s byte limit for legacy responses.
-    if result.len() > 10240 + 2 * raw.len() { return host_error("Invalid plugin response") }
-    Values.sync_assign(state, parse(result))
+    let error = relay.domain.apply(mut next, cmd)
+    if !error.is_empty() { return error }
+    records = move next
+    ""
 }
 
 @derive(std.Json)
 priv struct ConversationContext { memories: Vec<str>, grants: Vec<str>, member: bool }
 
-priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values } {
-    let records = try { std.json.decode<relay.domain.Records>(json(app_records(state)))? } catch {
-        std.json.Bad { .. } => return host_error("Invalid plugin response")
-    }
+priv fn conversation(records: relay.domain.Records, threadId: str, botId: str) -> ConversationContext {
     let member = records.threads.any { room => room.id == threadId && room.botIds.contains(botId) }
     let context = ConversationContext { memories: [], grants: [], member }
     if member {
         for fact in relay.domain.recall(records, threadId, botId) {
             context.memories.push(fact.text.clone())
-            if !fact.grantId.is_empty() && !context.grants.contains(fact.grantId) {
-                context.grants.push(fact.grantId.clone())
-            }
+            if !fact.grantId.is_empty() && !context.grants.contains(fact.grantId) { context.grants.push(fact.grantId.clone()) }
         }
     }
-    parse(std.json.encode(context))
+    move context
+}
+
+priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values } {
+    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
+    host_json(conversation(records, threadId, botId))
 }

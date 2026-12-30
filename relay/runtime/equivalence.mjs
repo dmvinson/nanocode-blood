@@ -117,7 +117,7 @@ async function profile(queued, command) {
   using world = host({}, {}, [])
   await world.request('state')
   for (let i = 0; i < queued; i++) await world.request('command', { ...send, clientId: `queue-${i}` })
-  const stats = { queued, imports: 0, afterBroadcast: 0, toKernel: 0, fromKernel: 0,
+  const stats = { queued, imports: 0, constructors: 0, materializations: 0, afterBroadcast: 0, toKernel: 0, fromKernel: 0,
     historyRows: 0, historyJSON: 0, checkpointBytes: 0 }
   const kv = world.inbox.storage.kv
   const { list, get, put } = kv
@@ -147,6 +147,8 @@ async function profile(queued, command) {
       if (typeof fn !== 'function') continue
       env[name] = (...args) => {
         stats.imports++
+        if (name === 'cf_object' || name === 'cf_array') stats.constructors++
+        if (['cf_sync_parse', 'cf_sync_clone', 'cf_sync_fromEntries'].includes(name)) stats.materializations++
         if (broadcast) stats.afterBroadcast++
         if (name === 'cf_sync_socket_broadcast') broadcast = true
         if (name === 'cf_read') stats.toKernel += args[2]

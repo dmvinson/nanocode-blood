@@ -1,29 +1,47 @@
 namespace relay.kernel
 
-priv fn rpc(binding: str, id: str, method: str, args: i32) -> i32 needs { Values, Dispatch } {
+priv fn rpc_args(method: str, args: Vec<i32>) -> i32 needs { Values } {
     let call = arr()
     Values.push(call, js(method))
-    for i in 0..Values.length(args) { Values.push(call, Values.at(args, i)) }
-    Dispatch.wait_rpc(js(binding), js(id), call)
+    for arg in args { Values.push(call, arg) }
+    call
+}
+
+priv fn rpc(binding: str, id: str, method: str, args: Vec<i32>) -> i32 needs { Values, Dispatch } {
+    Dispatch.wait_rpc(js(binding), js(id), rpc_args(method, args))
 }
 
 priv fn tool_output(name: str, request: i32) -> str needs { Values } {
-    let status = field(request, "status")
+    tool_message(name, field(request, "status"), field(request, "result"))
+}
+
+priv fn tool_message(name: str, status: str, result: str) -> str {
     if status != "completed" { return "$name: $status. Check Approvals before retrying." }
-    let result = field(request, "result")
-    if result.is_empty() { "Tool completed." } else { result }
+    if result.is_empty() { "Tool completed." } else { result.clone() }
 }
 
 priv fn header(request: i32, name: str) -> str needs { Values } {
     text(Values.sync_header(request, js(name)))
 }
 
-priv fn owner(request: i32, url: i32) -> bool needs { Values, Identity, Environment } {
+@derive(std.Json)
+priv struct VerifyOptions {
+    issuer: str, audience: str, algorithms: Vec<str> = ["RS256"], requiredClaims: Vec<str>,
+    @std.Json(omit_empty: true) clockTolerance: Option<i32> = .None,
+}
+
+priv fn owner_team(team: str) -> bool {
+    for c in team.chars() {
+        if !(c == 45 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return false }
+    }
+    !team.is_empty()
+}
+
+priv fn owner(request: i32, host: str) -> bool needs { Values, Identity, Environment } {
     let team = env("ACCESS_TEAM")
     let audience = env("ACCESS_AUD")
     let email = env("OWNER_EMAIL")
     let local = env("LOCAL_TOKEN")
-    let host = field(url, "hostname")
     if team.is_empty() && audience.is_empty() && email.is_empty() && !local.is_empty() && (host == "localhost" || host == "127.0.0.1") {
         if header(request, "Authorization") == "Bearer $local" { return true }
         for cookie in header(request, "Cookie").split(";") {
@@ -32,45 +50,46 @@ priv fn owner(request: i32, url: i32) -> bool needs { Values, Identity, Environm
         return false
     }
     let jwt = header(request, "Cf-Access-Jwt-Assertion")
-    if jwt.is_empty() || audience.is_empty() || email.is_empty() || !yes(Values.sync_match(js(team), js("^[a-zA-Z0-9-]+$"), 0)) { return false }
+    if jwt.is_empty() || audience.is_empty() || email.is_empty() || !owner_team(team) { return false }
     let issuer = "https://$team.cloudflareaccess.com"
-    let options = obj()
-    setstr(options, "issuer", issuer)
-    setstr(options, "audience", audience)
-    put(options, "algorithms", parse("[\"RS256\"]"))
-    put(options, "requiredClaims", parse("[\"exp\",\"sub\"]"))
+    let options = host_json(VerifyOptions { issuer: issuer.clone(), audience: move audience, requiredClaims: ["exp", "sub"] })
     let claims = Identity.wait_jwt_verify(js(jwt), js("$issuer/cdn-cgi/access/certs"), options)
-    claims > 1 && field(claims, "email") == email
+    string_field(cred_value(claims), "email") == email
+}
+
+priv enum OwnerRoute { Assets, Credential, Workspace, Command, Reject(i32, str) }
+priv struct OwnerRequest { path: str, method: str, origin: str, source: str, media: str }
+
+priv fn owner_route(req: OwnerRequest) -> OwnerRoute {
+    let path = req.path
+    let method = req.method
+    if path == "/mcp-callback" && method == "GET" { return .Workspace }
+    if !path.starts_with("/api/") { return .Assets }
+    if !req.source.is_empty() && req.source != req.origin { return .Reject(403, "Cross-origin request") }
+    if method == "POST" && req.media != "application/json" && !req.media.starts_with("application/json;") {
+        return .Reject(415, "Expected application/json")
+    }
+    if path == "/api/credential" || path.starts_with("/api/credential/") { return .Credential }
+    if method == "POST" && path == "/api/command" { return .Command }
+    if (method == "GET" && (path == "/api/state" || path == "/api/events" || path == "/api/diagnostics")) ||
+        (method == "POST" && (path == "/api/mcp" || path == "/api/notifications")) { return .Workspace }
+    .Reject(404, "Unknown endpoint")
 }
 
 @export("relay_fetch")
 pub fn route(request: i32) -> i32 needs { Values, Clock, Identity, Environment, Dispatch } {
     let url = Values.sync_url(Values.sync_prop(request, js("url")))
     let start = now()
-    if !owner(request, url) { return problem(401, "Owner sign-in required") }
+    if !owner(request, field(url, "hostname")) { return problem(401, "Owner sign-in required") }
     let elapsed = now() - start
-    let path = field(url, "pathname")
-    let origin = field(url, "origin")
-    let method = text(Values.sync_prop(request, js("method")))
-    if path == "/mcp-callback" && method == "GET" {
-        let args = arr()
-        Values.push(args, request)
-        return rpc("WORKSPACES", "owner", "fetch", args)
+    let req = OwnerRequest { path: field(url, "pathname"), origin: field(url, "origin"),
+        method: text(Values.sync_prop(request, js("method"))), source: header(request, "Origin"), media: header(request, "Content-Type") }
+    let forwarded = match owner_route(req) {
+        .Assets => { return Dispatch.wait_assets(request) }
+        .Credential => { return credential_route(request) }
+        .Reject(status, message) => { return problem(status, message) }
+        .Workspace => request,
+        .Command => Values.sync_request_header(request, js("X-Relay-Auth-Ms"), Values.number(elapsed)),
     }
-    if !path.starts_with("/api/") { return Dispatch.wait_assets(request) }
-    let source = header(request, "Origin")
-    if !source.is_empty() && source != origin { return problem(403, "Cross-origin request") }
-    if method == "POST" {
-        let media = header(request, "Content-Type")
-        if media != "application/json" && !media.starts_with("application/json;") { return problem(415, "Expected application/json") }
-    }
-    if path == "/api/credential" || path.starts_with("/api/credential/") { return credential_route(request) }
-    if (method == "GET" && (path == "/api/state" || path == "/api/events" || path == "/api/diagnostics")) ||
-        (method == "POST" && (path == "/api/command" || path == "/api/mcp" || path == "/api/notifications")) {
-        let args = arr()
-        let forwarded = if path == "/api/command" { Values.sync_request_header(request, js("X-Relay-Auth-Ms"), Values.number(elapsed)) } else { request }
-        Values.push(args, forwarded)
-        return rpc("WORKSPACES", "owner", "fetch", args)
-    }
-    problem(404, "Unknown endpoint")
+    rpc("WORKSPACES", "owner", "fetch", [forwarded])
 }

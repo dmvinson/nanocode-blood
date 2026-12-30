@@ -6,11 +6,10 @@ priv fn ws_private(body: i32) -> i32 needs { Values } {
     Values.sync_response_json(body, int(200), headers)
 }
 
-priv fn ws_owner(state: i32) -> i32 needs { Values, StorageRead, Environment } {
-    let view = Values.sync_assign(obj(), state)
+priv fn ws_owner(view: i32) -> i32 needs { Values, StorageRead, Environment } {
     let fixtures = ws_fixtures()
     if !fixtures { put(view, "approvals", arr()) }
-    put(view, "launcher", launcher(fixtures))
+    put(view, "launcher", parse(launcher(fixtures)))
     put(view, "mcp", mcp_snapshot())
     ws_private(view)
 }
@@ -21,8 +20,7 @@ priv fn ws_reply(state: i32, wake: bool, stop: str) -> i32 needs { Values, Clock
         if alarm < 0 { return alarm }
     }
     if !stop.is_empty() {
-        let call = arr()
-        Values.push(call, js("cancel"))
+        let call = rpc_args("cancel", [])
         let _ = Schedule.sync_waitUntil(Dispatch.sync_rpc_start(js("RUNS"), js(stop), call))
     }
     ws_owner(state)
@@ -33,27 +31,24 @@ priv fn ws_error(err: i32, fallback: str) -> i32 needs { Values } {
     problem(400, if message > 1 { text(message) } else { fallback.clone() })
 }
 
-priv fn ws_bots(state: i32) -> i32 needs { Values } {
-    let bots = get(state, "bots")
-    let ids = arr()
-    for i in 0..Values.length(bots).to_u64() { Values.push(ids, get(Values.at(bots, i.to_i32()), "id")) }
-    ids
+priv fn ws_bots(edit: Workspace) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for bot in edit.records.bots { ids.push(bot.id.clone()) }
+    move ids
 }
 
 priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let cmd = Streams.wait_json(request)
     if cmd <= 1 || text(Values.sync_typeof(get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
     let edit = workspace_state()
-    let state = edit.state
     let deciding = field(cmd, "type") == "decide"
     let id = field(cmd, "requestId")
     let local = ActorState.sync_local()
     if deciding {
         if yes(get(local, "deciding:$id")) { return problem(400, "Decision in progress") }
         put(local, "deciding:$id", flag(true))
-        let runs = get(state, "runs")
         for i in 0..edit.actor.statuses.len() {
-            if edit.actor.statuses[i] != .Waiting || field(Values.at(runs, i.to_i32()), "requestId") != id { continue }
+            if edit.actor.statuses[i] != .Waiting || edit.runs[i].requestId != id { continue }
             // Retry only the wakeup. A decision can perform a non-repeatable write.
             for attempt in 0..3 {
                 if Schedule.wait_alarm_set(Clock.sync_now()) >= 0 { break }
@@ -65,7 +60,7 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, C
             break
         }
     }
-    let reply = mcp_execute(cmd, ws_bots(state), "$origin/mcp-callback", "", 0)
+    let reply = mcp_execute(cmd, ws_bots(edit), "$origin/mcp-callback", "")
     if deciding { Values.remove(local, "deciding:$id") }
     if reply < 0 {
         record("mcp", "failed", 0, now() - started)
@@ -81,15 +76,12 @@ priv fn workspace_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Ide
     let path = field(url, "pathname")
     let started = now()
     if path == "/mcp-callback" {
-        let cmd = obj()
-        setstr(cmd, "type", "oauth.callback")
-        put(cmd, "url", get(url, "href"))
-        let result = mcp_connect(cmd, "")
+        let (result, app) = mcp_callback(field(url, "href"))
         record("mcp", if result < 0 { "failed" } else { "ok" }, 0, now() - started)
         let headers = obj()
         setstr(headers, "cache-control", "no-store")
         setstr(headers, "referrer-policy", "no-referrer")
-        if yes(get(Values.sync_metadata(cmd), "native")) {
+        if app {
             setstr(headers, "location", if result < 0 { "relay://mcp-callback?error=1" } else { "relay://mcp-callback" })
         } else if result < 0 {
             return Values.sync_response(js("Could not connect. Return to Relay and restart sign-in."), int(400), headers)
@@ -100,7 +92,7 @@ priv fn workspace_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Ide
     if path == "/api/notifications" { return notifications_fetch(request) }
     if path == "/api/events" {
         if text(Values.sync_header(request, js("Upgrade"))) != "websocket" { return problem(426, "Expected WebSocket") }
-        let socket = Sockets.wait_socket_open(ws_revision(ws_poll(.None)))
+        let socket = Sockets.wait_socket_open(ws_revision(Values.numeric(get(ws_poll(.None), "revision")).to_u64()))
         if socket >= 0 { record("socket", "ok") }
         return socket
     }

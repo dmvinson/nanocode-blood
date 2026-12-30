@@ -19,11 +19,8 @@ extern service Values {
     fn set(obj: i32, key: [u8], value: i32) = "cf_set"
     fn remove(obj: i32, key: [u8]) = "cf_remove"
     fn sync_assign(a: i32, b: i32) -> i32 = "cf_sync_assign"
-    fn sync_charCodeAt(a: i32, b: i32) -> i32 = "cf_sync_charCodeAt"
-    fn sync_clone(a: i32) -> i32 = "cf_sync_clone"
     fn sync_date(a: i32) -> i32 = "cf_sync_date"
     fn sync_decode(a: i32, b: i32, c: i32) -> i32 = "cf_sync_decode"
-    fn sync_decode64(a: i32) -> i32 = "cf_sync_decode64"
     fn sync_decoder() -> i32 = "cf_sync_decoder"
     fn sync_encodeForm(a: i32) -> i32 = "cf_sync_encodeForm"
     fn sync_equal(a: i32, b: i32) -> i32 = "cf_sync_equal"
@@ -31,16 +28,10 @@ extern service Values {
     fn sync_fatalDecoder() -> i32 = "cf_sync_fatalDecoder"
     fn sync_fromEntries(entries: i32) -> i32 = "cf_sync_fromEntries"
     fn sync_header(a: i32, b: i32) -> i32 = "cf_sync_header"
-    fn sync_indexOf(a: i32, b: i32) -> i32 = "cf_sync_indexOf"
     fn sync_isArray(a: i32) -> i32 = "cf_sync_isArray"
-    fn sync_iso(a: i32) -> i32 = "cf_sync_iso"
-    fn sync_join(a: i32, b: i32) -> i32 = "cf_sync_join"
     fn sync_jose_header(a: i32) -> i32 = "cf_sync_jose_header"
     fn sync_keys(a: i32) -> i32 = "cf_sync_keys"
-    fn sync_literalIndex(a: i32, b: i32) -> i32 = "cf_sync_literalIndex"
-    fn sync_lower(a: i32) -> i32 = "cf_sync_lower"
     fn sync_match(a: i32, b: i32, c: i32) -> i32 = "cf_sync_match"
-    fn sync_metadata(a: i32) -> i32 = "cf_sync_metadata"
     fn sync_paramsAll(a: i32, b: i32) -> i32 = "cf_sync_paramsAll"
     fn sync_parse(a: i32) -> i32 = "cf_sync_parse"
     fn sync_prop(a: i32, b: i32) -> i32 = "cf_sync_prop"
@@ -51,18 +42,12 @@ extern service Values {
     fn sync_same(a: i32, b: i32) -> i32 = "cf_sync_same"
     fn sync_schema(a: i32, b: i32) -> i32 = "cf_sync_schema"
     fn sync_slice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_slice"
-    fn sync_sort(a: i32) -> i32 = "cf_sync_sort"
-    fn sync_splice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_splice"
-    fn sync_unshift(array: i32, item: i32) -> i32 = "cf_sync_unshift"
     fn sync_stringify(a: i32) -> i32 = "cf_sync_stringify"
-    fn sync_trim(a: i32) -> i32 = "cf_sync_trim"
     fn sync_typeof(a: i32) -> i32 = "cf_sync_typeof"
     fn sync_url(a: i32) -> i32 = "cf_sync_url"
     fn sync_urlProtocol(a: i32, b: i32) -> i32 = "cf_sync_urlProtocol"
     fn sync_urlSet(a: i32, b: i32) -> i32 = "cf_sync_urlSet"
-    fn sync_utf8Length(a: i32) -> i32 = "cf_sync_utf8Length"
     fn sync_wellFormed(a: i32) -> i32 = "cf_sync_wellFormed"
-    fn sync_words(a: i32) -> i32 = "cf_sync_words"
     fn wait_sha256Url(a: i32) -> i32 = "cf_wait_sha256Url"
     fn wait_sha256hex(a: i32) -> i32 = "cf_wait_sha256hex"
 }
@@ -205,12 +190,10 @@ priv fn yes(h: i32) -> bool needs { Values } { Values.truth(h) }
 priv fn flag(v: bool) -> i32 needs { Values } { Values.flag(v) }
 priv fn json(h: i32) -> str needs { Values } { text(Values.sync_stringify(h)) }
 priv fn parse(s: str) -> i32 needs { Values } { Values.sync_parse(js(s)) }
+priv fn host_json<T: std.Json>(value: T) -> i32 needs { Values } { parse(std.json.encode(value)) }
 priv fn host_error(message: str) -> i32 needs { Values } { -Values.sync_error(js(message)) }
 priv fn is_string(h: i32) -> bool needs { Values } { text(Values.sync_typeof(h)) == "string" }
 priv fn is_array(h: i32) -> bool needs { Values } { yes(Values.sync_isArray(h)) }
-priv fn is_object(h: i32) -> bool needs { Values } {
-    h > 1 && text(Values.sync_typeof(h)) == "object" && !is_array(h)
-}
 priv fn read_status<T: std.Json>(record: i32) -> Option<T> needs { Values } {
     if record <= 1 { return .None }
     try { Option.Some(std.json.decode<T>(json(get(record, "status")))?) } catch { std.json.Bad { .. } => Option.None }

@@ -1,30 +1,71 @@
 namespace relay.kernel
 
-priv enum CredExchange { Retry, Denied, Tokens(i32) }
-priv enum CredIdentity { Unavailable, Invalid, Verified(i32) }
+@derive(std.Json)
+priv struct CredGrant {
+    clientId: str, subject: str, nonce: str, scopes: Vec<str>, access: str, refresh: str, expires: f64,
+}
+@derive(std.Json)
+priv struct CredVerification { token: std.json.Value, received: str }
+@derive(std.Json)
+priv struct CredSession {
+    grant: CredGrant, @std.Json(omit_empty: true) verification: Option<CredVerification>,
+}
+@derive(std.Json)
+priv struct CredForm {
+    grant_type: str,
+    @std.Json(omit_empty: true) code: str = "",
+    @std.Json(omit_empty: true) code_verifier: str = "",
+    @std.Json(omit_empty: true) redirect_uri: str = "",
+    @std.Json(omit_empty: true) refresh_token: str = "",
+    client_id: str, resource: str = "https://api.openai.com/v1",
+}
+@derive(std.Json)
+priv struct CredRevoke { client_id: str, token: str, token_type_hint: str = "refresh_token" }
 
-priv fn cred_nonblank(value: i32) -> bool needs { Values } {
-    is_string(value) && yes(Values.sync_trim(value))
+priv enum CredExchange { Retry, Denied, Tokens(std.json.Value) }
+priv enum CredIdentity { Unavailable, Invalid, Verified(str) }
+
+priv fn cred_decode<T: std.Json>(source: str) -> Option<T> {
+    try { Option.Some(std.json.decode<T>(source)?) } catch { std.json.Bad { .. } => Option.None }
+}
+priv fn cred_value(handle: i32) -> std.json.Value needs { Values } {
+    if handle <= 1 { return .Null }
+    cred_decode<std.json.Value>(json(handle)) ?? std.json.Value.Null
+}
+priv fn cred_optional(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { Option.Some(value.get(key)?) } catch { std.NotFound { .. } => Option.None }
 }
 
-priv fn cred_post(endpoint: str, form: i32, timeout: i32) -> i32 needs { Values, Clock, Network } {
-    let init = obj()
-    setstr(init, "method", "POST")
-    setstr(init, "redirect", "manual")
+// ECMAScript whitespace, including BOM. Keep leading/trailing empty scope
+// entries for compatibility with the original persisted split(/\s+/).
+priv fn cred_nonblank(value: str) -> bool {
+    !relay.protocol.wire_blank(value)
+}
+priv fn cred_words(value: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let start = 0u64
+    let space = false
+    for i in 0..value.len() {
+        if !value.is_char_boundary(i) { continue }
+        let next = relay.protocol.wire_space(std.text.decode_char(value, i).c)
+        if next && !space { result.push(value[start..i].clone()) }
+        if !next && space { start = i }
+        space = next
+    }
+    result.push(if space { "" } else { value[start..value.len()].clone() })
+    move result
+}
+
+priv fn cred_post<T: std.Json>(endpoint: str, form: T, timeout: i32) -> i32 needs { Values, Clock, Network } {
+    let init = parse("{\"method\":\"POST\",\"redirect\":\"manual\",\"headers\":{\"content-type\":\"application/x-www-form-urlencoded;charset=UTF-8\"}}")
     put(init, "signal", Clock.sync_timeout(int(timeout)))
-    let headers = obj()
-    setstr(headers, "content-type", "application/x-www-form-urlencoded;charset=UTF-8")
-    if endpoint == "token" { setstr(headers, "accept", "application/json") }
-    put(init, "headers", headers)
-    put(init, "body", Values.sync_encodeForm(form))
+    if endpoint == "token" { setstr(get(init, "headers"), "accept", "application/json") }
+    put(init, "body", Values.sync_encodeForm(host_json(form)))
     Network.wait_fetch(js("https://auth.openai.com/api/accounts/oauth/${endpoint}"), init)
 }
 
-priv fn cred_revoke(grant: i32) -> bool needs { Values, Clock, Network } {
-    let form = obj()
-    put(form, "client_id", get(grant, "clientId"))
-    put(form, "token", get(grant, "refresh"))
-    setstr(form, "token_type_hint", "refresh_token")
+priv fn cred_revoke(grant: CredGrant) -> bool needs { Values, Clock, Network } {
+    let form = CredRevoke { client_id: grant.clientId.clone(), token: grant.refresh.clone() }
     for attempt in 0..2 {
         if attempt > 0 { let _ = Clock.wait_sleep(int(300)) }
         let res = cred_post("revoke", form, 4000)
@@ -36,20 +77,20 @@ priv fn cred_revoke(grant: i32) -> bool needs { Values, Clock, Network } {
     false
 }
 
-priv fn cred_exchange(client: i32, form: i32) -> CredExchange needs { Values, Clock, Network, Streams } {
-    put(form, "client_id", client)
-    setstr(form, "resource", "https://api.openai.com/v1")
+priv fn cred_exchange(form: CredForm) -> CredExchange needs { Values, Clock, Network, Streams } {
     let res = cred_post("token", form, 15000)
     if res <= 1 { return .Retry }
-    let tokens = Streams.wait_json(res)
-    if tokens < 0 { return .Retry }
-    let status = num(Values.sync_prop(res, js("status")))
-    if status == 200 { return .Tokens(tokens) }
+    let body = Streams.wait_json(res)
+    if body < 0 { return .Retry }
+    cred_result(num(Values.sync_prop(res, js("status"))), cred_value(body))
+}
+
+priv fn cred_result(status: i32, tokens: std.json.Value) -> CredExchange {
+    if status == 200 { return .Tokens(tokens.clone()) }
     if status == 400 || status == 401 {
-        let error = get(tokens, "error")
-        let nested = get(error, "code")
-        let code = if is_string(error) { text(error) }
-            else if nested > 1 { text(nested) } else { field(tokens, "code") }
+        let error = member(tokens, "error")
+        let nested = member(error, "code")
+        let code = error.as_str() ?? (if nested is .Null { string_field(tokens, "code") } else { nested.as_str() ?? "" })
         if code == "invalid_grant" || code == "invalid_refresh_token" || code == "token_expired" ||
             code == "refresh_token_expired" || code == "refresh_token_invalidated" || code == "refresh_token_reused" {
             return .Denied
@@ -58,137 +99,111 @@ priv fn cred_exchange(client: i32, form: i32) -> CredExchange needs { Values, Cl
     .Retry
 }
 
-priv fn cred_identity(token: i32, client: i32, nonce: i32, expected: i32, received: i32 = 0) -> CredIdentity needs { Values, Identity } {
-    if !is_string(token) { return .Invalid }
-    let header = Values.sync_jose_header(token)
-    if header <= 1 || !cred_nonblank(get(header, "kid")) { return .Invalid }
-    let options = obj()
-    let algorithms = arr()
-    Values.push(algorithms, js("RS256"))
-    put(options, "algorithms", algorithms)
-    setstr(options, "issuer", "https://auth.openai.com")
-    put(options, "audience", client)
-    let claims = arr()
-    Values.push(claims, js("sub"))
-    Values.push(claims, js("exp"))
-    Values.push(claims, js("iat"))
-    put(options, "requiredClaims", claims)
-    put(options, "clockTolerance", int(5))
-    if received != 0 { put(options, "currentDate", received) }
-    let payload = Identity.wait_jose_verify(token, js("https://auth.openai.com/.well-known/jwks.json"), options)
+priv fn cred_identity(token: std.json.Value, client: str, nonce: str, expected: str, received: Option<str> = .None) -> CredIdentity needs { Values, Identity } {
+    let .Some(raw) = token.as_str() else { return .Invalid }
+    let jwt = js(raw)
+    let header = cred_value(Values.sync_jose_header(jwt))
+    if !cred_nonblank(string_field(header, "kid")) { return .Invalid }
+    let options = host_json(VerifyOptions { issuer: "https://auth.openai.com", audience: client.clone(),
+        requiredClaims: ["sub", "exp", "iat"], clockTolerance: .Some(5) })
+    if received is .Some(at) { put(options, "currentDate", Values.sync_date(js(at))) }
+    let payload = Identity.wait_jose_verify(jwt, js("https://auth.openai.com/.well-known/jwks.json"), options)
     if payload == 0 { return .Unavailable }
-    if payload <= 1 { return .Invalid }
-    let subject = get(payload, "sub")
-    let aud = get(payload, "aud")
-    let azp = get(payload, "azp")
-    let actual = get(payload, "nonce")
-    if !cred_nonblank(subject) || (expected != 0 && !yes(Values.sync_same(subject, expected))) ||
-        ((received == 0 || actual != 0) && !yes(Values.sync_same(actual, nonce))) ||
-        ((azp != 0 || (is_array(aud) && Values.length(aud) > 1)) && !yes(Values.sync_same(azp, client))) {
+    cred_claims(cred_value(payload), client, nonce, expected, received is .Some(_))
+}
+
+priv fn cred_claims(payload: std.json.Value, client: str, nonce: str, expected: str, refresh: bool) -> CredIdentity {
+    let subject = string_field(payload, "sub")
+    let multi = match member(payload, "aud") { .List { items } => items.len() > 1, _ => false }
+    if !cred_nonblank(subject) || (!expected.is_empty() && subject != expected) ||
+        ((!refresh || cred_optional(payload, "nonce") is .Some(_)) && string_field(payload, "nonce") != nonce) ||
+        ((multi || cred_optional(payload, "azp") is .Some(_)) && string_field(payload, "azp") != client) {
         return .Invalid
     }
-    .Verified(subject)
+    .Verified(move subject)
 }
 
-priv fn cred_scopes(scopes: Vec<str>) -> bool {
+priv fn cred_subscription(tokens: std.json.Value, client: str, subject: str, nonce: str, previous: Vec<str>, at: f64) -> Option<CredGrant> {
+    let scopes = match cred_optional(tokens, "scope") {
+        .None => previous.clone(),
+        .Some(value) => cred_words(value.as_str() ?? ""),
+    }
     for required in ["openid", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"] {
-        if !scopes.contains(required) { return false }
+        if !scopes.contains(required) { return .None }
     }
-    true
+    let access = string_field(tokens, "access_token")
+    let refresh = string_field(tokens, "refresh_token")
+    let seconds = member(tokens, "expires_in").as_f64() ?? 0.0
+    if std.text.lower(string_field(tokens, "token_type")) != "bearer" || !cred_nonblank(access) || !cred_nonblank(refresh) ||
+        seconds <= 0.0 || seconds > 9007199254740991.0 || seconds.to_i64().to_f64() != seconds { return .None }
+    .Some(CredGrant { clientId: client.clone(), subject: subject.clone(), nonce: nonce.clone(),
+        scopes: move scopes, access: move access, refresh: move refresh, expires: at + seconds * 1000.0 })
 }
 
-priv fn cred_subscription(tokens: i32, registration: i32, nonce: i32) -> i32 needs { Values, Clock } {
-    let scope = get(tokens, "scope")
-    let scopes = if scope == 0 { get(registration, "scopes") } else {
-        if !is_string(scope) { return 0 }
-        Values.sync_words(scope)
-    }
-    if scopes <= 1 || !cred_scopes(text_list(scopes)) { return 0 }
-    let kind = get(tokens, "token_type")
-    let expiry = get(tokens, "expires_in")
-    if !is_string(kind) || text(Values.sync_lower(kind)) != "bearer" ||
-        !cred_nonblank(get(tokens, "access_token")) || !cred_nonblank(get(tokens, "refresh_token")) ||
-        text(Values.sync_typeof(expiry)) != "number" { return 0 }
-    let seconds = Values.numeric(expiry)
-    if seconds <= 0.0 || seconds > 9007199254740991.0 || seconds.to_i64().to_f64() != seconds { return 0 }
-    let grant = obj()
-    put(grant, "clientId", get(registration, "clientId"))
-    put(grant, "subject", get(registration, "subject"))
-    put(grant, "nonce", nonce)
-    put(grant, "scopes", scopes)
-    put(grant, "access", get(tokens, "access_token"))
-    put(grant, "refresh", get(tokens, "refresh_token"))
-    put(grant, "expires", Values.number(now() + seconds * 1000.0))
-    grant
+// The actor holds an opaque generation (identity + shared promise) and a
+// serialized snapshot. Only the standalone entry point persists the snapshot.
+priv fn cred_session(generation: i32) -> Option<CredSession> needs { Values } {
+    if generation <= 1 { return .None }
+    cred_decode<CredSession>(field(generation, "snapshot"))
 }
-
-priv fn cred_save(session: i32) needs { Values, StorageWrite, ActorState } {
-    // The standalone entry point alone persists tokens. Never serialize a pending promise.
+priv fn cred_clear() needs { Values, StorageWrite, ActorState } {
+    if yes(ActorState.sync_isLocal()) { drop_key("local-session") }
+    put(ActorState.sync_local(), "session", 0)
+}
+priv fn cred_save(generation: i32, session: CredSession) needs { Values, StorageWrite, ActorState } {
+    let snapshot = std.json.encode(session)
     if yes(ActorState.sync_isLocal()) {
-        if session == 0 { drop_key("local-session") } else {
-            let stored = obj()
-            put(stored, "grant", get(session, "grant"))
-            put(stored, "verification", get(session, "verification"))
-            save("local-session", stored)
-        }
+        let stored = parse(snapshot)
+        let pending = get(stored, "verification")
+        if pending > 1 { put(pending, "received", Values.sync_date(get(pending, "received"))) }
+        save("local-session", stored)
     }
-    put(ActorState.sync_local(), "session", session)
+    setstr(generation, "snapshot", snapshot)
+    put(ActorState.sync_local(), "session", generation)
 }
 
-priv fn cred_refresh(session: i32) -> i32 needs { Values, Clock, Identity, Network, StorageWrite, ActorState, Streams } {
+priv fn cred_refresh(generation: i32, mut session: CredSession) -> i32 needs { Values, Clock, Identity, Network, StorageWrite, ActorState, Streams } {
     let local = ActorState.sync_local()
-    if !yes(get(session, "verification")) {
-        let prior = get(session, "grant")
-        let form = obj()
-        setstr(form, "grant_type", "refresh_token")
-        put(form, "refresh_token", get(prior, "refresh"))
-        let exchange = cred_exchange(get(prior, "clientId"), form)
-        if !yes(Values.sync_same(get(local, "session"), session)) { return 1 }
+    if session.verification is .None {
+        let exchange = cred_exchange(CredForm { grant_type: "refresh_token", refresh_token: session.grant.refresh.clone(),
+            client_id: session.grant.clientId.clone() })
+        if !yes(Values.sync_same(get(local, "session"), generation)) { return 1 }
         let tokens = match exchange {
             .Retry => { return 1 }
-            .Denied => { cred_save(0); return 1 }
+            .Denied => { cred_clear(); return 1 }
             .Tokens(value) => value
         }
-        let next = cred_subscription(tokens, prior, get(prior, "nonce"))
-        if next == 0 { cred_save(0); return 1 }
+        let .Some(next) = cred_subscription(tokens, session.grant.clientId, session.grant.subject,
+            session.grant.nonce, session.grant.scopes, now()) else { cred_clear(); return 1 }
         // Rotation consumes the old token. A key outage must retry only verification.
-        put(session, "grant", next)
-        if get(tokens, "id_token") != 0 {
-            let pending = obj()
-            put(pending, "token", get(tokens, "id_token"))
-            put(pending, "received", Values.sync_date(Clock.sync_now()))
-            put(session, "verification", pending)
+        session.grant = move next
+        if cred_optional(tokens, "id_token") is .Some(token) {
+            session.verification = .Some(CredVerification { token: token.clone(), received: utc_stamp(now().to_i64()) ?? "" })
         }
-        cred_save(session)
+        cred_save(generation, session)
     }
-    let grant = get(session, "grant")
-    let verification = get(session, "verification")
-    if yes(verification) {
-        let identity = cred_identity(get(verification, "token"), get(grant, "clientId"), get(grant, "nonce"),
-            get(grant, "subject"), get(verification, "received"))
-        if !yes(Values.sync_same(get(local, "session"), session)) { return 1 }
+    if session.verification is .Some(pending) {
+        let identity = cred_identity(pending.token, session.grant.clientId, session.grant.nonce, session.grant.subject, .Some(pending.received.clone()))
+        if !yes(Values.sync_same(get(local, "session"), generation)) { return 1 }
         match identity {
             .Unavailable => { return 1 }
-            .Invalid => { cred_save(0); return 1 }
-            .Verified(_) => { put(session, "verification", 0); cred_save(session) }
+            .Invalid => { cred_clear(); return 1 }
+            .Verified(_) => { session.verification = .None; cred_save(generation, session) }
         }
     }
-    if Values.numeric(get(grant, "expires")) > now() { get(grant, "access") } else { 1 }
+    if session.grant.expires > now() { js(session.grant.access) } else { 1 }
 }
 
 priv fn credentials_access() -> i32 needs { Values, Clock, Identity, Network, StorageWrite, ActorState, Schedule, Streams } {
-    let session = get(ActorState.sync_local(), "session")
-    if !yes(session) { return 1 }
-    let grant = get(session, "grant")
-    if !yes(get(session, "verification")) && Values.numeric(get(grant, "expires")) > now() + 180000.0 {
-        return get(grant, "access")
-    }
-    let active = get(session, "refreshing")
+    let generation = get(ActorState.sync_local(), "session")
+    let .Some(session) = cred_session(generation) else { return 1 }
+    if session.verification is .None && session.grant.expires > now() + 180000.0 { return js(session.grant.access) }
+    let active = get(generation, "refreshing")
     if yes(active) { return Schedule.wait_settle(get(active, "promise")) }
     let deferred = Schedule.sync_deferred()
-    put(session, "refreshing", deferred)
-    let result = cred_refresh(session)
-    put(session, "refreshing", 0)
+    put(generation, "refreshing", deferred)
+    let result = cred_refresh(generation, mut session)
+    put(generation, "refreshing", 0)
     let _ = Schedule.sync_resolve(deferred, result)
     result
 }

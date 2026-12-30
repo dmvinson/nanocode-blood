@@ -19,13 +19,18 @@ priv enum DebugEvent {
     @std.Json(rename: "correlate") Correlate,
 }
 @derive(std.Json)
+priv struct DebugTag { stage: str, outcome: str }
+@derive(std.Json)
 priv struct DebugInput {
     event: DebugEvent, status: i32 = 0, cancelled: bool = false, now: i64 = 0,
     dates: Vec<i64> = [], runs: Vec<str> = [], selected: str = "",
+    recording: bool = false, apple: bool = false, local: u64 = 0, server: Vec<DebugTag> = [],
     before: Vec<Run> = [], after: Vec<Run> = [], messages: Vec<Message> = [], clientId: str = "",
 }
 @derive(std.Json)
-priv struct DebugOutput { effect: DebugCapability, indices: Vec<u64> = [], path: str = "", run: str = "" }
+priv struct DebugOutput {
+    effect: DebugCapability, indices: Vec<u64> = [], path: str = "", run: str = "", limit: u64 = 128, timeout: i32 = 10000,
+}
 
 // A poll can coalesce several chats. Never guess which one caused an update.
 priv fn trace_run(req: DebugInput) -> str {
@@ -65,8 +70,22 @@ priv fn debug_plan(req: DebugInput) -> DebugOutput {
             DebugOutput { effect }
         },
         .Display => {
+            let plan = DebugOutput { effect: DebugCapability.Show }
+            if req.recording {
+                // Retain insertion order even if the device clock moves backwards.
+                for i in 0..req.dates.len() {
+                    if req.apple && req.dates[i] < req.now - 86400000 { continue }
+                    if plan.indices.len() == plan.limit { break }
+                    plan.indices.push(i)
+                }
+                return move plan
+            }
             let order = Vec.new<u64>()
             for i in 0..req.dates.len() {
+                if i >= req.local && i - req.local < req.server.len() {
+                    let tag = req.server[i - req.local]
+                    if !relay.protocol.diagnostic_tag(tag.stage, tag.outcome) { continue }
+                }
                 let at = req.dates[i]
                 if at < req.now - 86400000 || at > req.now + 60000 { continue }
                 let j = order.len()

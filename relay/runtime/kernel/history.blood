@@ -11,7 +11,7 @@ priv enum HistoryPlan { Invalid, Unavailable, Timestamp(u64), Original(u64), Ran
 priv struct HistoryHit { row: u64, offset: i32 = 0 }
 
 // A direct id may name a reply. Range endpoints must both be visible roots.
-priv fn history_plan(headers: Vec<HistoryHeader>, turns: Vec<HistoryTurn>, name: str,
+priv fn history_plan(messages: Vec<HistoryMessage>, turns: Vec<HistoryTurn>, name: str,
     keys: Vec<str>, ids: Vec<str>, validDay: bool, validQuery: bool, cursor: Option<HistoryCursor>) -> HistoryPlan {
     let date = name == "history_date"
     let search = name == "history_search"
@@ -29,7 +29,7 @@ priv fn history_plan(headers: Vec<HistoryHeader>, turns: Vec<HistoryTurn>, name:
     if ids.len() == 1 {
         for turn in turns {
             for row in turn.rows {
-                if headers[row].id == ids[0] { return if date { .Timestamp(row) } else { .Original(row) } }
+                if messages[row].id == ids[0] { return if date { .Timestamp(row) } else { .Original(row) } }
             }
         }
         return .Unavailable
@@ -37,7 +37,7 @@ priv fn history_plan(headers: Vec<HistoryHeader>, turns: Vec<HistoryTurn>, name:
     let first: i32 = -1
     let last: i32 = -1
     for i in 0..turns.len() {
-        let root = headers[turns[i].rows[0]].id
+        let root = messages[turns[i].rows[0]].id
         if root == ids[0] { first = i.to_i32() }
         if root == ids[1] { last = i.to_i32() }
     }
@@ -70,9 +70,9 @@ priv fn hist_cursor(raw: str) -> Option<HistoryCursor> {
 }
 
 // A rejected row leaves the cursor unchanged. Only zoom can split an original.
-priv fn page(used: i32, zoom: bool, index: i32, end: i32, length: i32) -> Option<HistoryCursor> {
+priv fn page(used: i32, zoom: bool, index: i32, end: i32, more: bool) -> Option<HistoryCursor> {
     if used > 8100 { return .None }
-    if zoom && end < length { return .Some(HistoryCursor { index, offset: end }) }
+    if zoom && more { return .Some(HistoryCursor { index, offset: end }) }
     .Some(HistoryCursor { index: index + 1, offset: 0 })
 }
 

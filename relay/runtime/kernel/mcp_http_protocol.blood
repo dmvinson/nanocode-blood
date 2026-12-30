@@ -1,76 +1,89 @@
 namespace relay.kernel
 
-priv fn mcp_http_envelope(id: i32, method: str, params: i32) -> i32 needs { Values } {
-    let message = obj()
-    setstr(message, "jsonrpc", "2.0")
-    if id != 0 { put(message, "id", int(id)) }
-    setstr(message, "method", method)
-    put(message, "params", params)
-    message
+@derive(std.Json)
+priv struct McpEnvelope {
+    jsonrpc: str = "2.0", @std.Json(omit_empty: true) id: Option<i32>, method: str, params: std.json.Value,
 }
 
-priv fn mcp_initialize() -> i32 needs { Values } {
-    let client = obj()
-    setstr(client, "name", "Relay")
-    setstr(client, "version", "1.0.0")
-    let params = obj()
-    setstr(params, "protocolVersion", "2025-11-25")
-    put(params, "capabilities", obj())
-    put(params, "clientInfo", client)
-    mcp_http_envelope(1, "initialize", params)
+priv fn mcp_message(id: i32, method: str, params: std.json.Value) -> McpEnvelope {
+    McpEnvelope { id: if id == 0 { .None } else { .Some(id) }, method: method.clone(), params: params.clone() }
 }
 
-priv fn mcp_http_schema(schema: i32) -> bool needs { Values } {
-    if !is_object(schema) { return false }
-    let properties = get(schema, "properties")
-    if properties != 0 && !is_object(properties) { return false }
-    let required = get(schema, "required")
-    if required == 0 { return true }
-    if !is_array(required) { return false }
-    for i in 0..Values.length(required) {
-        if !is_string(Values.at(required, i)) { return false }
-    }
+priv fn mcp_list_message(id: i32, cursors: Vec<str>) -> McpEnvelope {
+    let params = std.json.object()
+    if !cursors.is_empty() { params.push("cursor", .Str(cursors[cursors.len() - 1].clone())) }
+    mcp_message(id, "tools/list", params.finish())
+}
+
+priv fn mcp_call_message(request: i32) -> McpEnvelope needs { Values } {
+    let params = std.json.object()
+    params.push("name", mcp_value(get(request, "tool")))
+    params.push("arguments", mcp_value(get(request, "args")))
+    mcp_message(2, "tools/call", params.finish())
+}
+
+priv fn mcp_init_message() -> McpEnvelope {
+    let client = std.json.object()
+    client.push("name", .Str("Relay"))
+    client.push("version", .Str("1.0.0"))
+    let params = std.json.object()
+    params.push("protocolVersion", .Str("2025-11-25"))
+    params.push("capabilities", std.json.object().finish())
+    params.push("clientInfo", client.finish())
+    mcp_message(1, "initialize", params.finish())
+}
+
+priv fn mcp_has(value: std.json.Value, key: str) -> bool {
+    let _ = value.get(key) ?? return false
     true
 }
 
-priv fn mcp_http_list(url: i32, headers: i32) -> i32 needs { Values, Clock, Network, Streams } {
-    let tools = arr()
-    let names = obj()
-    let cursors = Vec.new<str>()
-    let params = obj()
-    while true {
-        let id = 2 + cursors.len().to_i32()
-        let page = mcp_http_post(url, headers, mcp_http_envelope(id, "tools/list", params), id)
-        if page < 0 { return page }
-        let added = mcp_add_tools(tools, names, get(page, "tools"), true)
-        if added < 0 { return added }
-        let cursor = get(page, "nextCursor")
-        if cursor == 0 { return tools }
-        let key = text(cursor)
-        if key.is_empty() || cursors.contains(key) || cursors.len() >= 39 {
-            return host_error("Invalid or excessive MCP pagination")
-        }
-        cursors.push(move key)
-        put(params, "cursor", cursor)
-    }
-    tools
+priv fn mcp_http_schema(schema: std.json.Value) -> bool {
+    if mcp_has(schema, "properties") && !(member(schema, "properties") is .Object { .. }) { return false }
+    let required = schema.get("required") ?? return true
+    let .List { items } = required else { return false }
+    for i in 0..items.len() { if !(items.get(i) is .Str { .. }) { return false } }
+    true
 }
 
-priv fn mcp_http_result(result: i32) -> i32 needs { Values } {
-    if result < 0 { return result }
-    if yes(get(result, "isError")) { return host_error("MCP tool reported failure") }
-    let structured = get(result, "structuredContent")
-    if is_object(structured) { return Values.sync_stringify(structured) }
-    let content = get(result, "content")
-    if !is_array(content) { return host_error("Invalid MCP tool result") }
+priv fn mcp_more(mut tools: Vec<McpSpec>, mut cursors: Vec<str>, page: std.json.Value) -> bool needs { Values } fails { McpFailure } {
+    let error = mcp_collect(mut tools, member(page, "tools"), true)
+    if !error.is_empty() { fail McpFailure { error: host_error(error) } }
+    let cursor = page.get("nextCursor") ?? return false
+    let key = cursor.as_str() ?? ""
+    if key.is_empty() || cursors.contains(key) || cursors.len() >= 39 {
+        fail McpFailure { error: host_error("Invalid or excessive MCP pagination") }
+    }
+    cursors.push(move key)
+    true
+}
+
+priv fn mcp_http_list(url: i32, mut headers: McpHeaders) -> i32 needs { Values, Clock, Network, Streams } {
+    let tools = Vec.new<McpSpec>()
+    let cursors = Vec.new<str>()
+    while true {
+        let id = 2 + cursors.len().to_i32()
+        let more = try {
+            let page = mcp_http_post(url, mut headers, mcp_list_message(id, cursors))?
+            mcp_more(mut tools, mut cursors, page)?
+        } catch { McpFailure { error } => return error }
+        if !more { break }
+    }
+    host_json(tools)
+}
+
+priv fn mcp_http_result(value: std.json.Value) -> i32 needs { Values } {
+    if frame_present(member(value, "isError")) { return host_error("MCP tool reported failure") }
+    let structured = member(value, "structuredContent")
+    if structured is .Object { .. } { return js(std.json.encode(structured)) }
+    let .List { items } = member(value, "content") else { return host_error("Invalid MCP tool result") }
     let parts = Vec.new<str>()
-    for i in 0..Values.length(content) {
-        let item = Values.at(content, i)
-        if !is_object(item) || !is_string(get(item, "type")) { return host_error("Invalid MCP content") }
-        let kind = field(item, "type")
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(kind) = member(item, "type").as_str() else { return host_error("Invalid MCP content") }
         if kind == "text" {
-            if !is_string(get(item, "text")) { return host_error("Invalid MCP text") }
-            parts.push(field(item, "text"))
+            let .Some(value) = member(item, "text").as_str() else { return host_error("Invalid MCP text") }
+            parts.push(move value)
         } else { parts.push("[${kind}]") }
     }
     js(std.text.join(parts, "\n"))

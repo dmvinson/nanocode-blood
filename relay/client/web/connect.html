@@ -146,7 +146,7 @@
   // A failed status check or disconnect says nothing about sign-in, so neither uses the login plan.
   function failed(action, status) {
     if (action === 'remove') {
-      render({ ...clientStep('accounts', { event: 'changed', action, status }), showDisconnect: true })
+      render(clientStep('accounts', { event: 'changed', action, status }))
     } else if (action === 'check' && clientStep('accounts', { event: 'settings', status }).outcome === 'failed') {
       $('status').textContent = 'Couldn’t check workspace accounts.'
       $('retry').hidden = false

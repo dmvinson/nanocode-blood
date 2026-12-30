@@ -4,95 +4,76 @@ priv fn ws_current(a: i32) -> bool needs { Values, StorageRead } {
     field(kv(field(a, "id")), "attempt") == field(a, "attempt")
 }
 
-priv fn ws_advance(edit: Workspace, a: i32, event: relay.domain.WsAction) -> (i32, i32) needs { Values, StorageRead } {
-    let runs = get(edit.state, "runs")
-    let index = ws_index(runs, field(a, "id"))
+priv fn ws_advance(edit: Workspace, a: i32, event: relay.domain.WsAction) -> Option<u64> needs { Values, StorageRead } {
+    let index = run_index(edit, field(a, "id"))
     let dest = relay.domain.transition(ws_status(edit.actor, index), event, ws_current(a))
-    if dest is .None { return (-1, 0) }
-    (index, Values.at(runs, index))
+    if dest is .None { return .None }
+    .Some(index.to_u64())
 }
 
-priv fn ws_tools(bot: str) -> i32 needs { Values, StorageRead, Environment } {
-    let tools = arr()
-    let connections = get(mcp_snapshot(), "connections")
-    for i in 0..Values.length(connections).to_u64() {
-        let connection = Values.at(connections, i.to_i32())
-        let available = get(connection, "tools")
-        let grants = get(connection, "grants")
-        for j in 0..Values.length(available).to_u64() {
-            let tool = Values.at(available, j.to_i32())
-            for k in 0..Values.length(grants).to_u64() {
-                let grant = Values.at(grants, k.to_i32())
-                if field(grant, "botId") != bot || field(grant, "tool") != field(tool, "name") { continue }
-                let copy = Values.sync_assign(obj(), tool)
-                put(copy, "connectionId", get(connection, "id"))
-                put(copy, "connection", get(connection, "name"))
-                Values.push(tools, copy)
-                break
+@derive(std.Json)
+priv struct ClaimTool {
+    name: str, description: str, inputSchema: std.json.Value, readOnly: bool, connectionId: str, connection: str,
+}
+
+priv fn ws_tools(bot: str, connections: Vec<McpConnection>) -> Vec<ClaimTool> {
+    let tools = Vec.new<ClaimTool>()
+    for c in connections {
+        for tool in c.tools {
+            if (c.grants.any { g => g.botId == bot && g.tool == tool.name }) {
+                tools.push(ClaimTool { name: tool.name.clone(), description: tool.description.clone(),
+                    inputSchema: tool.inputSchema.clone(), readOnly: tool.readOnly, connectionId: c.id.clone(), connection: c.name.clone() })
             }
         }
     }
-    tools
+    move tools
 }
 
-priv fn ws_revoked(ids: i32, grants: i32) -> bool needs { Values } {
-    for i in 0..Values.length(ids).to_u64() {
-        let id = text(Values.at(ids, i.to_i32()))
-        let found = false
-        for j in 0..Values.length(grants).to_u64() {
-            if text(Values.at(grants, j.to_i32())) == id { found = true; break }
-        }
-        if !found { return true }
-    }
-    false
+@derive(std.Json)
+priv struct WsClaim {
+    bot: str,
+    @std.Json(omit_empty: true) instructions: str,
+    @std.Json(omit_empty: true) model: str,
+    memories: Vec<str>, history: Vec<HistoryRow>, tools: Vec<ClaimTool>,
 }
 
 priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let edit = workspace_state()
-    let state = edit.state
     let id = field(a, "id")
-    let (index, task) = ws_advance(edit, a, .Start)
-    let recovering = ws_status(edit.actor, index) == .Some(.Running)
-    record("claim", if task == 0 { "stale" } else if recovering { "recovered" } else { "started" }, a)
-    if task == 0 { return 1 }
+    let .Some(i) = ws_advance(edit, a, .Start) else { record("claim", "stale", a); return 1 }
+    let task = edit.runs[i].clone()
+    record("claim", if task.status == .Running { "recovered" } else { "started" }, a)
     checkpoint()
-    let messages = get(state, "messages")
-    let mid = field(task, "messageId")
+    let messages = ws_messages(edit)
+    let mid = task.messageId
     let origin = ws_index(messages, mid)
     let message = Values.at(messages, origin)
-    let thread = field(task, "threadId")
-    let bot_id = field(task, "botId")
-    let context = context_for(state, thread, bot_id)
-    if context < 0 { return context }
-    let member = yes(get(context, "member"))
-    let grants = get(context, "grants")
+    let thread = task.threadId
+    let bot_id = task.botId
+    let context = conversation(edit.records, thread, bot_id)
+    let member = context.member
     let saved = if member { kv("resume:$id") } else { 0 }
     // A continuation may quote a previously authorized tool result.
-    if saved > 1 && ws_revoked(get(task, "memoryIds"), grants) {
-        setstr(task, "text", "Memory access changed during approval. Start a new message.")
-        ws_run_commit(mut edit, index, .Revoked)
+    if saved > 1 && task.memoryIds is .Some(ids) && (ids.any { id => !context.grants.contains(id) }) {
+        edit.runs[i].text = .Some("Memory access changed during approval. Start a new message.")
+        ws_run_commit(mut edit, i.to_i32(), .Revoked)
         return 1
     }
-    put(task, "memoryIds", grants)
-    let history = if member { history_for(state, context, thread, origin) } else { arr() }
-    if history < 0 { return history }
-    setstr(task, "text", "")
-    ws_run_commit(mut edit, index, .Start)
-    let bot = ws_find(get(state, "bots"), bot_id)
+    edit.runs[i].memoryIds = .Some(context.grants.clone())
+    let source = history_source(move history_messages(messages), member, thread, origin, context.grants, .None)
+    let .Some(rows) = history_rows(source, history_names(edit.records)) else { return host_error("Cannot cover history") }
+    edit.runs[i].text = .Some("")
+    ws_run_commit(mut edit, i.to_i32(), .Start)
+    let .Some(b) = edit.records.bots.find_index { bot => bot.id == bot_id } else { return host_error("Missing bot") }
+    let bot = edit.records.bots[b]
     // Group membership does not confer private tool grants.
-    let tools = if thread == bot_id { ws_tools(bot_id) } else { arr() }
-    if member && Values.length(history) > 0 {
-        let extra = history_tools()
-        for i in 0..Values.length(extra).to_u64() { Values.push(tools, Values.at(extra, i.to_i32())) }
+    let tools = if thread == bot_id { ws_tools(bot_id, mcp_records<McpConnection>("mcp:connection:")) } else { Vec.new<ClaimTool>() }
+    if member && !rows.is_empty() {
+        for tool in history_catalog() { tools.push(tool.clone()) }
     }
-    let input = obj()
-    put(input, "bot", get(bot, "name"))
-    put(input, "instructions", get(bot, "instructions"))
-    put(input, "model", get(bot, "model"))
+    let input = host_json(WsClaim { bot: bot.name.clone(), instructions: bot.instructions.clone(), model: bot.model.clone(),
+        memories: context.memories.clone(), history: move rows, tools: move tools })
     put(input, "prompt", get(message, "text"))
-    put(input, "memories", get(context, "memories"))
-    put(input, "history", history)
-    put(input, "tools", tools)
     if member {
         let file = get(message, "attachment")
         if file > 1 { put(file, "data", kv("file:$mid")) }
@@ -104,22 +85,21 @@ priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, 
 
 priv fn workspace_progress(a: i32, body: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let edit = workspace_state()
-    let (index, task) = ws_advance(edit, a, .Progress)
-    if task == 0 { return flag(false) }
-    put(task, "text", body)
-    ws_run_commit(mut edit, index, .Progress)
+    let .Some(i) = ws_advance(edit, a, .Progress) else { return flag(false) }
+    edit.runs[i].text = .Some(text(body))
+    ws_run_commit(mut edit, i.to_i32(), .Progress)
     flag(true)
 }
 
 priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let edit = workspace_state()
-    let state = edit.state
-    let (_, task) = ws_advance(edit, a, .Progress)
-    if task == 0 { return host_error("Inactive assignment") }
-    let context = context_for(state, field(task, "threadId"), field(task, "botId"))
-    if context < 0 { return context }
-    if !yes(get(context, "member")) { return host_error("History unavailable") }
-    let result = recall_for(state, context, task, name, args)
+    let .Some(i) = ws_advance(edit, a, .Progress) else { return host_error("Inactive assignment") }
+    let task = edit.runs[i]
+    let context = conversation(edit.records, task.threadId, task.botId)
+    if !context.member { return host_error("History unavailable") }
+    let source = history_source(move history_messages(ws_messages(edit)), true, task.threadId, -1, context.grants,
+        .Some(task.memoryIds.clone() ?? []), task.messageId)
+    let result = hist_retrieve(source, text(name), args)
     if result < 0 { return result }
     let reply = obj()
     put(reply, "id", name)
@@ -130,21 +110,17 @@ priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, En
 
 priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let edit = workspace_state()
-    let state = edit.state
-    let (_, task) = ws_advance(edit, a, .Progress)
-    if task == 0 || field(task, "threadId") != field(task, "botId") { return host_error("Inactive assignment") }
+    let .Some(i) = ws_advance(edit, a, .Progress) else { return host_error("Inactive assignment") }
+    let task = edit.runs[i]
+    if task.threadId != task.botId { return host_error("Inactive assignment") }
     // Fence cancellation through the gap between pending invocation and publication.
-    let id = field(task, "id")
+    let id = task.id
     save("invoking:$id", flag(true))
     let started = now()
-    let cmd = obj()
-    setstr(cmd, "type", "call")
-    put(cmd, "connectionId", connection)
-    put(cmd, "botId", get(task, "botId"))
-    put(cmd, "tool", tool)
-    put(cmd, "args", args)
+    let op = McpOperation.Call { bot: task.botId.clone(), tool: text(tool), args: mcp_decode<std.json.Value>(args),
+        memories: task.memoryIds.clone() ?? [] }
     let ledger = if get(a, "ledger") > 1 { field(a, "ledger") } else { field(a, "attempt") }
-    let reply = mcp_execute(cmd, ws_bots(state), "", "$ledger:${num(step)}", task)
+    let reply = mcp_queue(text(connection), op, ws_bots(edit), "$ledger:${num(step)}")
     let request = if reply < 0 { 0 } else { get(reply, "request") }
     if request <= 1 {
         drop_key("invoking:$id")
@@ -164,14 +140,14 @@ priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i3
 
 priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
     let edit = workspace_state()
-    let state = edit.state
     let id = field(a, "id")
-    let runs = get(state, "runs")
-    let index = ws_index(runs, id)
-    let task = Values.at(runs, index)
+    let index = run_index(edit, id)
+    if index < 0 { record("publish", "stale", a); return 0 }
+    let i = index.to_u64()
+    let task = edit.runs[i].clone()
     let approval_data = get(output, "approval")
     let (action, status) = match relay.domain.publish(ws_status(edit.actor, index), ws_current(a), yes(approval_data),
-        yes(Values.sync_same(get(task, "requestId"), get(approval_data, "requestId"))), yes(get(output, "failed"))) {
+        task.requestId == field(approval_data, "requestId"), yes(get(output, "failed"))) {
         .Stale => { record("publish", "stale", a); return 0 },
         .Rearm => { record("publish", "stale", a); return Schedule.wait_alarm_set(Clock.sync_now()) },
         .Commit(event, dest) => (event, dest),
@@ -190,37 +166,35 @@ priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Val
     }
     drop_key("invoking:$id")
     let pack = ws_fixtures() && yes(get(output, "pack"))
-    let body = get(output, "text")
-    let code = get(output, "code")
+    let body = field(output, "text")
+    let code = field(output, "code")
     if status == .Completed && pack {
-        let cmd = obj()
-        setstr(cmd, "type", "pack.create")
-        put(cmd, "items", get(output, "items"))
-        if app_apply(state, cmd) < 0 {
+        let items = get(output, "items")
+        let labels: Option<Vec<str>> = if items == 0 { .None } else { .Some(text_list(items)) }
+        let cmd = relay.domain.Command { kind: "pack.create", uid: uuid(), items: labels, done: .None, approve: .None }
+        if (items != 0 && !is_array(items)) || !apply_command(mut edit.records, cmd).is_empty() {
             action = .Fail
             status = .Failed
-            body = js("Could not create the packing list. Try again.")
-            code = 0
+            body = "Could not create the packing list. Try again."
+            code = ""
         }
     }
-    put(task, "text", body)
+    edit.runs[i].text = .Some(body.clone())
     if status == .Waiting {
-        put(task, "requestId", get(approval_data, "requestId"))
+        edit.runs[i].requestId = field(approval_data, "requestId")
         save("pending:$id", approval_data)
-    } else { put(task, "code", code) }
+    } else { edit.runs[i].code = move code }
     if status == .Completed {
         drop_key("resume:$id")
-        let message = ws_message(state, uuid(), get(task, "threadId"), get(task, "botId"), body)
-        put(message, "replyTo", get(task, "messageId"))
-        let ids = get(task, "memoryIds")
-        if Values.length(ids) > 0 { put(message, "memoryIds", ids) }
-        if pack { setstr(message, "app", "pack") }
-        Values.remove(task, "memoryIds")
+        let message = WsMessage { id: uuid(), threadId: task.threadId.clone(), author: task.botId.clone(), text: body,
+            createdAt: now().to_u64(), replyTo: task.messageId.clone(), memoryIds: task.memoryIds.clone() ?? [], app: if pack { "pack" } else { "" } }
+        ws_append(mut edit, host_json(message))
+        edit.runs[i].memoryIds = .None
     }
     ws_run_commit(mut edit, index, action)
     record("publish", ws_status_name(status), a)
     checkpoint()
     if status == .Waiting { return Schedule.wait_alarm_set(Clock.sync_now()) }
-    if status == .Completed { let _ = Schedule.sync_background(js("notify"), get(task, "threadId"), a) }
+    if status == .Completed { let _ = Schedule.sync_background(js("notify"), js(task.threadId), a) }
     0
 }

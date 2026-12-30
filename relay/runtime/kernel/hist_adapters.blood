@@ -1,0 +1,34 @@
+namespace relay.kernel
+
+priv fn history_messages(input: i32) -> Vec<HistoryMessage> needs { Values } {
+    // Structured clone admits unpaired surrogates that Blood strings cannot
+    // represent. Preserve the original in storage; expose scalar text for search.
+    let decoded: Option<Vec<HistoryMessage>> = try { .Some(std.json.decode<Vec<HistoryMessage>>(json(input))?) } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(rows) { return move rows }
+    let messages = Vec.new<HistoryMessage>()
+    for i in 0..Values.length(input) {
+        let m = Values.at(input, i)
+        let at = get(m, "createdAt")
+        messages.push(HistoryMessage { id: field(m, "id"), threadId: field(m, "threadId"), author: field(m, "author"),
+            text: field(m, "text"), replyTo: field(m, "replyTo"), memoryIds: text_list(get(m, "memoryIds")),
+            createdAt: if at == 0 { .None } else { .Some(Values.numeric(at).to_i64()) } })
+    }
+    move messages
+}
+
+priv fn history_names(records: relay.domain.Records) -> Map<str, str> {
+    let names = Map.new<str, str>()
+    for bot in records.bots { names.insert(bot.id.clone(), bot.name.clone()) }
+    move names
+}
+
+priv fn hist_retrieve(source: HistorySource, name: str, args: i32) -> i32 needs { Values } {
+    let value = std.json.Value.parse(json(args)) ?? std.json.Value.Null
+    js(history_retrieve(source, name, value))
+}
+
+priv fn history_preview(state: i32, context: ConversationContext, thread: str) -> HistorySource needs { Values } {
+    let messages = history_messages(get(state, "messages"))
+    let end = messages.len().to_i32()
+    history_source(move messages, context.member, thread, end, context.grants, .None)
+}

@@ -2,7 +2,7 @@ namespace relay.kernel
 
 @export("relay_workspace_load")
 pub fn workspace_load_handle() -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
-    workspace_state().state
+    ws_projection(workspace_state())
 }
 
 // A warm migration and the following edit share the same live graph.
@@ -15,21 +15,31 @@ pub fn workspace_save_handle(commit: i32) -> i32 needs { Values, Entropy, Socket
     if yes(get(commit, "warm")) { ws_commit(mut edit) }
     let message = get(commit, "message")
     let run = get(commit, "run")
-    if message > 1 { Values.push(get(edit.state, "messages"), message) }
-    if run > 1 { Values.push(get(edit.state, "runs"), run) }
+    if message > 1 { ws_append(mut edit, message) }
+    if run > 1 {
+        let row = try { std.json.decode<WsRun>(json(run))? } catch { std.json.Bad { .. } => return host_error("Invalid run") }
+        edit.runs.push(move row)
+    }
     ws_commit(mut edit, event.updates)
-    edit.state
+    ws_projection(edit)
 }
 
+// Legacy inline storage fixture for the migration simulation.
 @export("relay_initial_state")
-pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values, Entropy } { initial_state(yes(fixtures)) }
+pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values } {
+    let state = host_json(relay.domain.initial_records(yes(fixtures)))
+    put(state, "revision", int(0))
+    put(state, "messages", arr())
+    put(state, "runs", arr())
+    state
+}
 
 @export("relay_history_context")
 pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Values } {
-    let context = context_for(state, text(thread), text(bot))
-    if context < 0 { return context }
-    let history = history_for(state, context, text(thread), Values.length(get(state, "messages")))
-    if history < 0 { return history }
-    put(context, "history", history)
-    context
+    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
+    let context = conversation(records, text(thread), text(bot))
+    let .Some(rows) = history_rows(history_preview(state, context, text(thread)), history_names(records)) else { return host_error("Cannot cover history") }
+    let out = host_json(context)
+    put(out, "history", host_json(rows))
+    out
 }

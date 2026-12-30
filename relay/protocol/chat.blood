@@ -3,6 +3,20 @@ namespace relay.protocol
 @derive(Copy, Eq)
 pub enum RunKind { Send, Retry, Cancel, Reassign }
 
+// Only closed protocol labels may be stored or displayed as server diagnostics.
+pub fn diagnostic_tag(stage: str, outcome: str) -> bool {
+    match stage {
+        "auth" | "send" | "retry" | "reassign" | "cancel" | "dispatch" | "claim" | "provider" | "firstDelta" |
+        "progress" | "tool" | "approval" | "resume" | "publish" | "notification" | "mcp" | "sync" | "socket" => {},
+        _ => { return false },
+    }
+    match outcome {
+        "ok" | "failed" | "partial" | "skipped" | "queued" | "started" | "recovered" | "replay" | "stale" |
+        "connect" | "pending" | "rejected" | "invalidated" | "running" | "completed" | "uncertain" | "waiting" | "cancelled" => true,
+        _ => false,
+    }
+}
+
 // The wire limit counts UTF-16 code units, including two per astral scalar.
 pub fn fits_message(value: str) -> bool {
     fits_wire(value, 16000)
@@ -18,13 +32,26 @@ pub fn fits_wire(value: str, limit: u64) -> bool {
 }
 
 // ECMAScript trim includes BOM and excludes NEXT LINE (U+0085).
+pub fn wire_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
 pub fn wire_blank(value: str) -> bool {
-    for c in value.chars() {
-        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
-            c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { continue }
-        return false
-    }
+    for c in value.chars() { if !wire_space(c) { return false } }
     true
+}
+
+pub fn wire_trim(value: str) -> str {
+    let trimmed: str = ""
+    let end = 0u64
+    for c in value.chars() {
+        let space = wire_space(c)
+        if space && end == 0 { continue }
+        std.text.push_char(mut trimmed, c)
+        if !space { end = trimmed.len() }
+    }
+    std.text.from_utf8_slice(trimmed[..end]) ?? ""
 }
 
 pub fn command_tag(tag: str) -> Option<RowCommand> {

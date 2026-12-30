@@ -11,9 +11,32 @@ priv fn provider_id(account: Provider) -> str {
     match account { .ChatGPT => "chatgpt", .Zen => "zen", .Claude => "anthropic" }
 }
 
+@derive(Copy, std.Json)
+priv struct ProviderTiming {
+    start: f64, end: f64 = 0.0,
+    @std.Json(omit_empty: true) first: Option<f64> = .None,
+    @std.Json(omit_empty: true) connect: Option<bool> = .None,
+    @std.Json(omit_empty: true) lostProgress: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct ProviderApproval {
+    requestId: str, continuation: str,
+    @std.Json(omit_empty: true) step: Option<i32> = .None,
+    @std.Json(omit_empty: true) r#type: str = "",
+}
+
+@derive(std.Json)
+priv struct ProviderOutput {
+    text: str = "", failed: bool = false, pack: bool = false, timing: ProviderTiming,
+    @std.Json(omit_empty: true) code: str = "",
+    @std.Json(omit_empty: true) approval: Option<ProviderApproval> = .None,
+}
+
 priv struct ProviderRun {
-    assignment: i32, signal: i32, output: i32, timing: i32, events: i32,
-    step: i32, fragments: i32, updated: f64 = 0.0, stale: bool = false,
+    assignment: i32, signal: i32, events: i32, output: ProviderOutput,
+    step: i32, content: str = "", updated: f64 = 0.0, stale: bool = false,
+    escaped: str = "", escaped_step: str = "",
     reconnect: Option<Provider> = .None,
 }
 
@@ -21,22 +44,6 @@ priv fn provider_reconnect(mut run: ProviderRun, account: Provider) -> i32 needs
     run.reconnect = .Some(account)
     let label = provider_label(account)
     host_error("Connect ${label} to continue")
-}
-
-priv fn provider_args(a: i32, b: i32 = 0, c: i32 = 0, d: i32 = 0, e: i32 = 0) -> i32 needs { Values } {
-    let args = arr()
-    Values.push(args, a)
-    if b != 0 { Values.push(args, b) }
-    if c != 0 { Values.push(args, c) }
-    if d != 0 { Values.push(args, d) }
-    if e != 0 { Values.push(args, e) }
-    args
-}
-
-priv fn provider_typed(kind: str) -> i32 needs { Values } {
-    let item = obj()
-    setstr(item, "type", kind)
-    item
 }
 
 priv fn run_enqueue(a: i32) -> i32 needs { Values, Clock, StorageRead, StorageWrite, Schedule } {
@@ -58,127 +65,195 @@ priv fn run_cancel() -> i32 needs { Values, StorageWrite, ActorState, Schedule, 
 
 @export("relay_stream")
 pub fn relay_stream(input: i32, signal: i32, events: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
-    provider_stream(input, signal, obj(), events)
+    match provider_stream(input, signal, obj(), events) {
+        .Halt { status } => status,
+        .Generated { wire } => parse(wire),
+    }
 }
 
-priv fn provider_stream(input: i32, signal: i32, a: i32, events: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
-    let output = obj()
-    setstr(output, "text", "")
-    put(output, "failed", flag(false))
-    put(output, "pack", flag(false))
-    let timing = obj()
-    put(timing, "start", Clock.sync_now())
-    let run = ProviderRun { assignment: a, signal, output, timing, events, fragments: arr(),
+priv enum ProviderGeneration { Halt { status: i32 }, Generated { wire: str } }
+
+priv fn provider_stream(raw: i32, signal: i32, a: i32, events: i32) -> ProviderGeneration needs { Values, Clock, Network, Environment, Dispatch, Streams } {
+    let run = ProviderRun { assignment: a, signal, events, output: ProviderOutput { timing: ProviderTiming { start: now() } },
         step: if yes(get(a, "step")) { num(get(a, "step")) } else { 0 } }
+    let decoded: Option<ProviderInput> = try { .Some(std.json.decode<ProviderInput>(json(raw))?) } catch { std.json.Bad { .. } => .None }
     let result = if yes(Streams.sync_aborted(signal)) { host_error("Aborted") }
-        else if env("RELAY_FIXTURES") == "1" { provider_fixture(mut run, input) }
-        else { provider_account(mut run, input) }
-    if run.stale { return 0 }
+        else if decoded is .Some(input) {
+            if env("RELAY_FIXTURES") == "1" { provider_fixture(mut run, input) }
+            else { provider_account(mut run, input) }
+        } else { host_error("Invalid resume") }
+    if run.stale { return .Halt { status: 0 } }
     if result < 0 {
-        if events > 1 { return result }
-        put(output, "failed", flag(true))
-        put(output, "pack", flag(false))
+        if events > 1 { return .Halt { status: result } }
+        run.output.failed = true
+        run.output.pack = false
+        run.output.timing.connect = .Some(run.reconnect.is_some())
         if run.reconnect is .Some(account) {
-            put(timing, "connect", flag(true))
-            setstr(output, "text", field(-result, "message"))
-            if account == Provider.ChatGPT { setstr(output, "code", "connect") }
+            run.output.text = "Connect ${provider_label(account)} to continue"
+            if account == Provider.ChatGPT { run.output.code = "connect" }
         } else {
-            put(timing, "connect", flag(false))
-            setstr(output, "text", "Could not finish the reply. Check provider sign-in and try again.")
+            run.output.text = "Could not finish the reply. Check provider sign-in and try again."
         }
-    } else { put(output, "text", Values.sync_join(run.fragments, js(""))) }
-    put(timing, "end", Clock.sync_now())
-    put(output, "timing", timing)
-    output
+    }
+    run.output.timing.end = now()
+    let wire = std.json.encode(run.output)
+    if !run.output.failed && !run.escaped.is_empty() {
+        let output = parse(wire)
+        put(output, "text", parse("\"${run.escaped}\""))
+        wire = json(output)
+    }
+    .Generated { wire: move wire }
 }
 
-priv fn provider_delta(mut run: ProviderRun, value: i32) -> i32 needs { Values, Clock, Dispatch } {
-    let pack = value == 0
-    if pack { put(run.output, "pack", flag(true)) } else {
-        if get(run.timing, "first") == 0 { put(run.timing, "first", Clock.sync_now()) }
-        Values.push(run.fragments, value)
+// A JS sink can receive an isolated UTF-16 code unit. Retain the JSON escapes
+// only on this slow path; adjacent escaped halves then decode as one scalar.
+priv fn provider_append(mut plain: str, mut escaped: str, value: str, raw: str) {
+    if escaped.is_empty() && raw.is_empty() { plain.push(value); return }
+    if escaped.is_empty() {
+        let prefix = std.json.encode(plain)
+        escaped.push(prefix[1..prefix.len() - 1])
+    }
+    let encoded = if raw.is_empty() { std.json.encode(value) } else { raw.clone() }
+    escaped.push(encoded[1..encoded.len() - 1])
+}
+
+priv fn provider_delta(mut run: ProviderRun, value: str, pack: bool = false, utf16: i32 = 0) -> i32 needs { Values, Clock, Dispatch } {
+    if pack { run.output.pack = true } else {
+        if !run.output.timing.first.is_some() { run.output.timing.first = .Some(now()) }
+        let raw = if utf16 > 1 { json(utf16) } else { "" }
+        provider_append(mut run.output.text, mut run.escaped, value, raw)
+        provider_append(mut run.content, mut run.escaped_step, value, raw)
     }
     if run.events > 1 {
-        let event = provider_typed(if pack { "pack.create" } else { "delta" })
-        if !pack { put(event, "text", value) }
+        let event = obj()
+        setstr(event, "type", if pack { "pack.create" } else { "delta" })
+        if !pack { put(event, "text", if utf16 == 0 { js(value) } else { utf16 }) }
         Values.push(run.events, event)
         return 0
     }
     if now() - run.updated >= 200.0 {
-        let snapshot = Values.sync_join(run.fragments, js(""))
-        let ok = rpc("WORKSPACES", "owner", "progress", provider_args(run.assignment, snapshot))
-        if ok < 0 { put(run.timing, "lostProgress", flag(true)) }
+        let snapshot = if run.escaped.is_empty() { js(run.output.text) } else { parse("\"${run.escaped}\"") }
+        let ok = rpc("WORKSPACES", "owner", "progress", [run.assignment, snapshot])
+        if ok < 0 { run.output.timing.lostProgress = .Some(true) }
         else if !yes(ok) { run.stale = true; return host_error("Stale attempt") }
         run.updated = now()
     }
     0
 }
 
-priv fn provider_invoke(mut run: ProviderRun, tool: i32, args: i32) -> i32 needs { Values, Dispatch } {
-    let name = get(tool, "name")
-    let connection = get(tool, "connectionId")
-    if text(connection) == "relay:history" {
-        return rpc("WORKSPACES", "owner", "recall", provider_args(run.assignment, name, args))
+priv enum ProviderInvocation { Pending { id: str }, Returned { output: str }, Failed { error: i32 } }
+
+priv fn provider_invoke(mut run: ProviderRun, tool: ProviderGrant, args: std.json.Value) -> ProviderInvocation needs { Values, Dispatch } {
+    let payload = host_json(args)
+    let request = if tool.connection_id == "relay:history" {
+        rpc("WORKSPACES", "owner", "recall", [run.assignment, js(tool.name), payload])
+    } else {
+        let step = run.step
+        run.step += 1
+        rpc("WORKSPACES", "owner", "invoke", [run.assignment, int(step), js(tool.connection_id), js(tool.name), payload])
     }
-    let step = run.step
-    run.step += 1
-    rpc("WORKSPACES", "owner", "invoke", provider_args(run.assignment, int(step), connection, name, args))
+    if request < 0 { return .Failed { error: request } }
+    if field(request, "status") == "pending" { return .Pending { id: field(request, "id") } }
+    .Returned { output: tool_output(tool.name, request) }
 }
 
-priv fn provider_approval(mut run: ProviderRun, tool: i32, request: i32, resume: i32, shown: bool) -> i32 needs { Values, Clock, Dispatch } {
-    if field(tool, "connectionId") == "relay:history" || !yes(get(request, "id")) { return host_error("Unexpected approval") }
+priv fn provider_approval(mut run: ProviderRun, tool: ProviderGrant, id: str, resume: str, shown: bool) -> i32 needs { Values, Clock, Dispatch } {
+    if tool.connection_id == "relay:history" || id.is_empty() { return host_error("Unexpected approval") }
     if !shown {
-        let name = field(tool, "name")
-        let result = provider_delta(mut run, js("Review ${name} in Approvals before it runs."))
+        let result = provider_delta(mut run, "Review ${tool.name} in Approvals before it runs.")
         if result < 0 { return result }
     }
-    let approval = obj()
-    put(approval, "requestId", get(request, "id"))
-    put(approval, "continuation", resume)
+    let approval = ProviderApproval { requestId: id.clone(), continuation: resume.clone() }
     if run.events > 1 {
-        setstr(approval, "type", "approval")
-        Values.push(run.events, approval)
+        approval.r#type = "approval"
+        Values.push(run.events, host_json(approval))
     } else {
-        put(approval, "step", int(run.step))
-        put(run.output, "approval", approval)
+        approval.step = .Some(run.step)
+        run.output.approval = .Some(move approval)
     }
     0
 }
 
-priv fn provider_fixture(mut run: ProviderRun, input: i32) -> i32 needs { Values, Clock, Dispatch, Streams } {
-    if get(input, "continuation") != 0 {
-        if field(input, "continuation") != "fixtures" || !is_string(get(input, "toolResult")) { return host_error("Invalid fixture resume") }
-        return provider_delta(mut run, get(input, "toolResult"))
+priv fn fixture_tool(prompt: str) -> Option<(bool, str)> {
+    let start: u64 = 0
+    let end = prompt.len()
+    while start < end {
+        let next = start + std.text.decode_char(prompt, start).len
+        if !relay.protocol.wire_blank(prompt[start..next]) { break }
+        start = next
     }
-    let prompt = get(input, "prompt")
-    let found = Values.sync_match(Values.sync_trim(prompt), js("^(weather|post note)[: ]+(.+)$"), js("i"))
-    if yes(found) {
-        let weather = text(Values.sync_lower(Values.at(found, 1))) == "weather"
-        let name = if weather { "weather" } else { "post_note" }
-        let tools = get(input, "tools")
-        for i in 0..Values.length(tools) {
-            let tool = Values.at(tools, i)
-            if field(tool, "name") != name { continue }
-            let args = obj()
-            put(args, if weather { "city" } else { "text" }, Values.at(found, 2))
-            let request = provider_invoke(mut run, tool, args)
-            if request < 0 { return request }
-            if field(request, "status") == "pending" { return provider_approval(mut run, tool, request, js("fixtures"), false) }
-            return provider_delta(mut run, js(tool_output(name, request)))
+    while end > start {
+        let last = prompt.floor_char_boundary(end - 1)
+        if !relay.protocol.wire_blank(prompt[last..end]) { break }
+        end = last
+    }
+    let lower = std.text.lower(prompt[start..end])
+    let weather = lower.starts_with("weather")
+    if !weather && !lower.starts_with("post note") { return .None }
+    let prefix = start + (if weather { 7u64 } else { 9u64 })
+    start = prefix
+    while start < end {
+        let c = std.text.decode_char(prompt, start).c
+        if c != 32 && c != 58 { break }
+        start += 1
+    }
+    if start == prefix || end <= prefix + 1 { return .None }
+    if start == end { start -= 1 }
+    for c in prompt[start..end].chars() {
+        if c == 10 || c == 13 || c == 0x2028 || c == 0x2029 { return .None }
+    }
+    .Some((weather, prompt[start..end].clone()))
+}
+
+// Match the fixture's ASCII word boundaries, with wire whitespace between words.
+priv fn fixture_pack(prompt: str) -> bool {
+    let word = ""
+    let pack = false
+    for c in prompt.chars() {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+            std.text.push_char(mut word, std.text.fold_char(c))
+            continue
         }
-        return provider_delta(mut run, js("This tool is not enabled in this chat."))
+        if pack && word == "list" { return true }
+        let space = (std.text.is_whitespace(c) && c != 0x85) || c == 0xfeff
+        pack = space && (word == "pack" || word == "packing" || (pack && word.is_empty()))
+        word = ""
     }
-    let pack = yes(Values.sync_match(prompt, js("\\bpack(?:ing)?\\s+list\\b"), js("i")))
+    pack && word == "list"
+}
+
+priv fn provider_fixture(mut run: ProviderRun, input: ProviderInput) -> i32 needs { Values, Clock, Dispatch, Streams } {
+    if input.continuation is .Some(saved) {
+        if saved != "fixtures" || !input.toolResult.is_some() { return host_error("Invalid fixture resume") }
+        return provider_delta(mut run, input.toolResult ?? "")
+    }
+    if fixture_tool(input.prompt) is .Some(found) {
+        let weather = found.0
+        let name = if weather { "weather" } else { "post_note" }
+        for i in 0..input.tools.len() {
+            let tool = provider_grant(input.tools[i])
+            if tool.name != name { continue }
+            let args = std.json.object()
+            args.push(if weather { "city" } else { "text" }, .Str(found.1.clone()))
+            return match provider_invoke(mut run, tool, args.finish()) {
+                .Failed { error } => error,
+                .Pending { id } => provider_approval(mut run, tool, id, "fixtures", false),
+                .Returned { output } => provider_delta(mut run, output),
+            }
+        }
+        return provider_delta(mut run, "This tool is not enabled in this chat.")
+    }
+    let pack = fixture_pack(input.prompt)
     for i in 0..2 {
         let slept = Clock.wait_sleep(int(80))
         if slept < 0 { return slept }
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
         let part = if pack { if i == 0 { "Your packing list " } else { "is ready." } }
             else { if i == 0 { "I can help " } else { "plan your trip." } }
-        let result = provider_delta(mut run, js(part))
+        let result = provider_delta(mut run, part)
         if result < 0 { return result }
     }
     if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
-    if pack { return provider_delta(mut run, 0) }
+    if pack { return provider_delta(mut run, "", true) }
     0
 }

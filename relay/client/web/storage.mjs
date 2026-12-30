@@ -25,9 +25,10 @@ export function restoreSnapshot(host, drafts, outbox) {
     // Decode v1 tuples individually so a bad field cannot hide unrelated drafts.
     const tuples = rows => Array.isArray(rows) ? rows.filter(Array.isArray) : []
     const entries = [], pending = [], composed = [], receipts = new Map()
-    const valid = file => file && typeof file.name === 'string' && file.name.trim() && file.name.length <= 255 &&
-      ['text/plain', 'image/jpeg'].includes(file.type) && typeof file.data === 'string' && file.data.length > 0 &&
-      file.data.length <= 174764 && /^[A-Za-z0-9+/]+={0,2}$/.test(file.data) && file.data.length % 4 === 0
+    const valid = file => file && typeof file.name === 'string' && typeof file.type === 'string' &&
+      typeof file.data === 'string' && clientStep('media', { event: 'restore', file: {
+        named: !!file.name.trim(), nameUnits: file.name.length, mime: file.type, encoded: file.data.length,
+      } }).effect === 'attach' && /^[A-Za-z0-9+/]+={0,2}$/.test(file.data) && file.data.length % 4 === 0
     const files = new Map(tuples(saved.files).filter(([room, file]) => typeof room === 'string' && room && valid(file)))
     for (const [key, text, id] of [...tuples(saved.compose), ...tuples(saved.recipients)]) {
       if (typeof key === 'string' && typeof text === 'string')
@@ -74,8 +75,7 @@ export function saveEnqueue(current, plan, host) {
   const saved = saveSnapshot({
     ...current, outbox: plan.outbox,
     files: [...files.keys()], media: { files, receipts },
-    entries: current.entries.filter(entry => !plan.clear.includes(entry.key)),
-    composed: plan.draftKey ? [...current.composed, plan.send] : current.composed,
+    staged: { send: plan.send, clear: plan.clear, draftKey: plan.draftKey },
   }, host)
   return saved || !plan.append
 }

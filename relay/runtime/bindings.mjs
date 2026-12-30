@@ -96,16 +96,13 @@ const mappings = {
   'container.start': call('a.start', 'b'),
   pipes: obj({ reader: obj({ stream: call('a.stdout.getReader') }), writer: call('a.stdin.getWriter') }),
   fatalDecoder: construct('TextDecoder', literal('utf-8'), obj({ fatal: true })),
-  indexOf: call('a.indexOf', 'b'),
   local: 'actor.local',
   env: at('actor.env', 'a'),
   bound: call('Boolean', at('actor.env', 'a')),
   isLocal: op('===', 'actor.standalone', true),
-  metadata: call('metadata.getOrInsertComputed', 'a', fn([], obj({}))),
   now: call('Date.now'),
   uuid: call('crypto.randomUUID'),
   date: construct('Date', 'a'),
-  iso: method(construct('Date', 'a'), 'toJSON'),
   typeof: unary('typeof', 'a'),
   prop: at('a', 'b'),
   same: op('===', 'a', 'b'),
@@ -113,25 +110,10 @@ const mappings = {
   keys: call('Object.keys', 'a'),
   fromEntries: call('Object.fromEntries', 'a'),
   isArray: call('Array.isArray', 'a'),
-  clone: call('structuredClone', 'a'),
   assign: call('Object.assign', 'a', 'b'),
-  ...Object.fromEntries(
-    Object.entries({ slice: 2, splice: 2, unshift: 1, sort: 0, join: 1, trim: 0, charCodeAt: 1, lower: 0, wellFormed: 0 }).map(
-      ([k, n]) => [
-        k,
-        method('a', { lower: 'toLowerCase', wellFormed: 'isWellFormed' }[k] ?? k, ...args.slice(1, 1 + n)),
-      ],
-    ),
-  ),
-  utf8Length: prop(call('encode', 'a'), 'length'),
-  decode64: method(
-    construct('TextDecoder', literal('utf-8'), obj({ fatal: true })),
-    'decode',
-    call('Uint8Array.fromBase64', 'a'),
-  ),
+  slice: method('a', 'slice', 'b', 'c'),
+  wellFormed: method('a', 'isWellFormed'),
   match: method(construct('RegExp', 'b', 'c'), 'exec', 'a'),
-  words: call('a.split', construct('RegExp', literal('\\s+'))),
-  literalIndex: call('a.search', construct('RegExp', call('RegExp.escape', 'b'), literal('iu'))),
   error: construct('Error', 'a'),
   stringify: call('JSON.stringify', 'a'),
   parse: call('JSON.parse', 'a'),
@@ -370,7 +352,6 @@ const invoke = fn(
   ['actor', 'entry', 'input'],
   block(
     bind('values', list('undefined', null)),
-    bind('metadata', construct('WeakMap')),
     bind(
       'store',
       fn(

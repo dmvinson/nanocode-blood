@@ -1,14 +1,6 @@
 import { clientStep, diagnosticHint } from './view.mjs'
 
-const stages = new Set([
-  'auth', 'send', 'retry', 'reassign', 'cancel', 'dispatch', 'claim', 'provider', 'firstDelta',
-  'progress', 'tool', 'approval', 'resume', 'publish', 'notification', 'mcp', 'sync', 'socket',
-])
-const outcomes = new Set([
-  'ok', 'failed', 'partial', 'skipped', 'queued', 'started', 'recovered', 'replay', 'stale',
-  'connect', 'pending', 'rejected', 'invalidated', 'running', 'completed', 'uncertain', 'waiting', 'cancelled',
-])
-const limit = 128
+let limit
 const local = []
 const dialog = document.querySelector('dialog[aria-labelledby="diagnosticTitle"]')
 const list = document.querySelector('#events')
@@ -24,6 +16,7 @@ export function uuid(value) {
 
 // A shared run reference lets a later state revision identify a lost send response.
 export function record(stage, start, outcome, trace) {
+  limit ??= clientStep?.('debug', { event: 'refresh' }).limit
   local.unshift({ at: Date.now(), stage, outcome, ms: Math.round(performance.now() - start), trace })
   if (local.length > limit) local.pop()
 }
@@ -33,13 +26,16 @@ function show(server, selected = '') {
   filter.replaceChildren(new Option('All events', ''))
   const now = Date.now()
   const events = local.map(({ trace, ...event }) => ({ ...event, run: trace?.run, source: 'Browser' }))
+  const tags = []
   for (const event of server.slice(0, limit)) {
-    if (!stages.has(event?.stage) || !outcomes.has(event.outcome)) continue
+    if (typeof event?.stage !== 'string' || typeof event.outcome !== 'string') continue
     const { at, stage, outcome, ms, run, attempt } = event
     if (!Number.isSafeInteger(at)) continue
+    tags.push({ stage, outcome })
     events.push({ at, stage, outcome, ms, run: uuid(run), attempt: uuid(attempt), source: 'Server' })
   }
-  const { indices } = clientStep('debug', { event: 'display', dates: events.map(e => e.at), now })
+  const { indices } = clientStep('debug', { event: 'display', dates: events.map(e => e.at), now,
+    local: local.length, server: tags })
   for (const index of indices) {
     const { at, stage, outcome, ms, run, attempt, source } = events[index]
     if (run && !filter.namedItem(run)) {
@@ -98,8 +94,9 @@ async function load() {
   const selected = filter.value
   show([], selected)
   try {
-    const response = await fetch(clientStep('debug', { event: 'refresh' }).path, {
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+    const { path, timeout } = clientStep('debug', { event: 'refresh' })
+    const response = await fetch(path, {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
     })
     const { effect } = clientStep('debug', { event: 'response', status: response.status, cancelled: controller.signal.aborted })
     if (effect === 'ignore') return

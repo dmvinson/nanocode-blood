@@ -7,9 +7,15 @@ priv fn ws_status_name(status: relay.domain.RunStatus) -> str {
     }
 }
 
-priv fn ws_thread(state: i32, id: str) -> relay.domain.Thread needs { Values } {
-    let room = ws_find(get(state, "threads"), id)
-    relay.domain.Thread { id: field(room, "id"), name: field(room, "name"), botIds: text_list(get(room, "botIds")) }
+priv fn ws_thread(records: relay.domain.Records, id: str) -> relay.domain.Thread {
+    for room in records.threads { if room.id == id { return room.clone() } }
+    relay.domain.Thread { id: "", name: "", botIds: [] }
+}
+
+priv fn ws_assignment(id: str) -> relay.domain.Assignment needs { Values, StorageRead } {
+    try { std.json.decode<relay.domain.Assignment>(json(kv(id)))? } catch {
+        std.json.Bad { .. } => { assert false; relay.domain.Assignment { id: "", messageId: "", attempt: "", step: .None } }
+    }
 }
 
 // Stored file bytes live outside the transcript. Bound copies at the ABI;
@@ -37,71 +43,67 @@ priv fn ws_prompt(row: i32, originalFor: i32 = 0) -> Option<relay.domain.Prompt>
     .Some(move prompt)
 }
 
-priv fn ws_message(state: i32, id: str, thread: i32, author: i32, body: i32) -> i32 needs { Values, Clock } {
-    let message = obj()
-    setstr(message, "id", id)
-    put(message, "threadId", thread)
-    put(message, "author", author)
-    put(message, "text", body)
-    put(message, "createdAt", Clock.sync_now())
-    Values.push(get(state, "messages"), message)
-    message
+@derive(std.Json)
+priv struct WsMessage {
+    id: str, threadId: str, author: str, text: str, createdAt: u64,
+    @std.Json(omit_empty: true) clientId: str = "",
+    @std.Json(omit_empty: true) replyTo: str = "",
+    @std.Json(omit_empty: true) memoryIds: Vec<str> = [],
+    @std.Json(omit_empty: true) app: str = "",
 }
 
-priv fn ws_plan(edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, index: i32, prior: i32) -> relay.domain.Decision needs { Values, Entropy, StorageRead } {
-    let state = edit.state
+priv fn ws_append(mut edit: Workspace, row: i32) needs { Values, StorageWrite } {
+    if edit.inline != 0 { Values.push(edit.inline, row) } else { save("message:${edit.messages}", row) }
+    edit.messages += 1
+}
+
+priv fn ws_plan(edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, index: i32) -> relay.domain.Decision needs { Values, Entropy, StorageRead } {
+    let records = edit.records
     let send = kind == .Send
-    let room = ws_thread(state, field(if send { cmd } else { Values.at(get(state, "runs"), index) }, "threadId"))
-    let bot = if send || kind == .Reassign { ws_find(get(state, "bots"), field(cmd, "botId")) } else { 0 }
+    let room = ws_thread(records, if send { field(cmd, "threadId") } else { edit.runs[index.to_u64()].threadId.clone() })
+    let target = field(cmd, "botId")
+    let bot = if relay.domain.known(records, target) { target } else { "" }
     let command: relay.domain.RunCommand = match kind {
-        .Send => .Send { clientId: field(cmd, "clientId"), botId: field(bot, "id"), prompt: ws_prompt(cmd) },
+        .Send => .Send { clientId: field(cmd, "clientId"), botId: bot, prompt: ws_prompt(cmd) },
         .Retry => .Retry { clientId: field(cmd, "clientId"), runId: field(cmd, "runId") },
-        .Cancel => .Cancel, .Reassign => .Reassign(field(bot, "id")),
+        .Cancel => .Cancel, .Reassign => .Reassign(bot),
     }
     let source: relay.domain.RunSource = if receipt > 1 {
         let original: Option<relay.domain.Prompt> = if send {
-            ws_prompt(ws_find(get(state, "messages"), field(cmd, "clientId"), "clientId"), cmd)
+            ws_prompt(ws_find(ws_messages(edit), field(cmd, "clientId"), "clientId"), cmd)
         } else { .None }
         .Recorded(relay.domain.Receipt { runId: field(receipt, "runId"), botId: field(receipt, "botId") }, move original)
     } else if send {
         .New(relay.domain.Assignment { id: uuid(), messageId: uuid(), attempt: uuid(), step: .None })
     } else {
-        let id = field(prior, "id")
-        let step = get(prior, "step")
-        let assignment = relay.domain.Assignment { id: id.clone(), messageId: field(prior, "messageId"),
-            attempt: field(prior, "attempt"), ledger: field(prior, "ledger"), step: if step > 1 { .Some(num(step).to_u64()) } else { .None } }
-        .Existing { prior: move assignment, invoking: prior > 1 && yes(kv("invoking:$id")), fresh: if kind == .Cancel { "" } else { uuid() } }
+        let id = edit.runs[index.to_u64()].id
+        .Existing { prior: ws_assignment(id), invoking: yes(kv("invoking:$id")), fresh: if kind == .Cancel { "" } else { uuid() } }
     }
     relay.domain.decide(relay.domain.RunState { room, status: ws_status(edit.actor, index), source }, command)
 }
 
 priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
-    let state = edit.state
     let send = kind == .Send
     let stage = match kind { .Send => "send", .Retry => "retry", .Cancel => "cancel", .Reassign => "reassign" }
     let id = if receipt > 1 { field(receipt, "runId") } else if send { "" } else { field(cmd, "runId") }
-    let runs = get(state, "runs")
-    let index = if id.is_empty() { -1 } else { ws_index(runs, id) }
-    let task = if index < 0 { 0 } else { Values.at(runs, index) }
-    if receipt != 0 && task <= 1 { return problem(409, "clientId already used") }
-    let prior = if task > 1 && receipt == 0 { kv(id) } else { 0 }
-    match ws_plan(edit, cmd, kind, receipt, index, prior) {
+    let index = if id.is_empty() { -1 } else { run_index(edit, id) }
+    if receipt != 0 && index < 0 { return problem(409, "clientId already used") }
+    if !send && index < 0 { return problem(404, "Unknown run") }
+    match ws_plan(edit, cmd, kind, receipt, index) {
         .Reject(reason) => problem(reason.status, reason.error),
         .Replay(replay) => {
-            let a = obj()
-            setstr(a, "id", replay.replay)
-            record(stage, "replay", a)
-            ws_reply(state, replay.wake, "")
+            record_sample(stage, "replay", replay.replay)
+            ws_reply(ws_projection(edit), replay.wake, "")
         },
         .Commit(change) => {
-            let a = parse(std.json.encode(change.assignment))
-            let patch = parse(std.json.encode(change.patch))
+            let patch = change.patch
             let client = field(cmd, "clientId")
             if send {
                 let mid = change.assignment.messageId
-                let thread = get(cmd, "threadId")
-                let message = ws_message(state, mid, thread, js("user"), get(cmd, "text"))
-                put(message, "clientId", get(cmd, "clientId"))
+                let message = host_json(WsMessage { id: mid.clone(), threadId: patch.threadId.clone(), author: "user",
+                    text: field(cmd, "text"), createdAt: now().to_u64(), clientId: client.clone() })
+                // Preserve exact UTF-16 code units on the structured-clone boundary.
+                put(message, "text", get(cmd, "text"))
                 let file = get(cmd, "attachment")
                 if yes(file) {
                     save("file:$mid", get(file, "data"))
@@ -111,26 +113,31 @@ priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, rece
                     setstr(meta, "data", "")
                     put(message, "attachment", meta)
                 } else { put(message, "attachment", 0) }
-                index = Values.length(runs)
-                Values.push(runs, patch)
+                ws_append(mut edit, message)
+                index = edit.runs.len().to_i32()
+                edit.runs.push(WsRun { id: patch.id.clone(), messageId: mid.clone(), threadId: patch.threadId.clone(),
+                    botId: patch.botId.clone(), status: patch.status, text: .Some("") })
             } else {
-                if task <= 1 || prior <= 1 { return host_error("Missing run assignment") }
-                Values.remove(task, "code")
-                Values.remove(task, "requestId")
-                let _ = Values.sync_assign(task, patch)
+                let i = index.to_u64()
+                edit.runs[i].code = ""
+                edit.runs[i].requestId = ""
+                edit.runs[i].text = .Some("")
+                if !patch.botId.is_empty() { edit.runs[i].botId = patch.botId.clone() }
+                if !patch.retryClientId.is_empty() { edit.runs[i].retryClientId = patch.retryClientId.clone() }
             }
             if change.clearResume { drop_key("resume:$id") }
             match change.receipt {
-                .Some(value) => save("client:$client", parse(std.json.encode(value))),
+                .Some(value) => save("client:$client", host_json(value)),
                 .None => {},
             }
-            if change.wake { save(change.assignment.id, a) }
+            let a = change.assignment
+            if change.wake { save(a.id, host_json(a)) }
             let auth = Values.sync_header(request, js("X-Relay-Auth-Ms"))
-            if auth > 1 { record("auth", "ok", a, Values.numeric(auth), started) }
-            record(stage, ws_status_name(change.patch.status), a)
+            if auth > 1 { record_sample("auth", "ok", a.id, a.attempt, Values.numeric(auth), started) }
+            record_sample(stage, ws_status_name(change.patch.status), a.id, a.attempt)
             if change.patch.status == .Cancelled { checkpoint() }
             ws_run_commit(mut edit, index, change.action, change.assignment.attempt)
-            ws_reply(state, change.wake, change.stop)
+            ws_reply(ws_projection(edit), change.wake, change.stop)
         },
     }
 }
@@ -141,18 +148,17 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
     let kind = field(cmd, "type")
     let .Some(tag) = allowed(kind, ws_fixtures()) else { return problem(400, "Invalid command") }
     let edit = workspace_state()
-    let state = edit.state
     let add = tag == .AddItem || tag == .AddExpense
     let client = get(cmd, "clientId")
     let receipt: i32 = 0
     if tag == .Retry || ((tag == .Send || add) && client != 0) {
-        if !is_string(client) || !yes(Values.sync_trim(client)) || Values.length(client) > 200 || !yes(Values.sync_wellFormed(client)) {
+        if !is_string(client) || Values.length(client) > 200 || relay.protocol.wire_blank(text(client)) || !yes(Values.sync_wellFormed(client)) {
             return problem(400, "Invalid clientId")
         }
         receipt = kv("client:${text(client)}")
         if receipt > 1 && (add || get(receipt, "type") != 0) {
             if add && field(receipt, "type") == kind && yes(Values.sync_same(get(receipt, "label"), get(cmd, "label"))) &&
-                (kind == "pack.add" || yes(Values.sync_same(get(receipt, "cost"), get(cmd, "cost")))) { return ws_owner(state) }
+                (kind == "pack.add" || yes(Values.sync_same(get(receipt, "cost"), get(cmd, "cost")))) { return ws_owner(ws_projection(edit)) }
             return problem(409, "clientId already used")
         }
     }
@@ -161,13 +167,13 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
     }
     let wake = false
     if tag == .Read {
-        let thread = ws_thread(state, field(cmd, "threadId"))
+        let thread = ws_thread(edit.records, field(cmd, "threadId"))
         if !relay.domain.private_thread(thread) { return problem(403, "Select a private conversation") }
-        let id = js(thread.id)
-        let _ = ws_message(state, uuid(), id, id, js("Things: 2 pending Big Sur tasks."))
+        ws_append(mut edit, host_json(WsMessage { id: uuid(), threadId: thread.id.clone(), author: thread.id.clone(),
+            text: "Things: 2 pending Big Sur tasks.", createdAt: now().to_u64() }))
     } else {
-        let result = app_apply(state, cmd)
-        if result < 0 { return ws_error(result, "Invalid operation") }
+        let error = app_apply(mut edit.records, cmd)
+        if !error.is_empty() { return problem(400, error) }
         if add && yes(client) {
             let item = obj()
             setstr(item, "type", kind)
@@ -176,19 +182,22 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
             save("client:${text(client)}", item)
         }
         if kind == "memory.share" || kind == "memory.revoke" {
-            let bot = get(cmd, "botId")
+            let bot = field(cmd, "botId")
             let memory = field(cmd, "memoryId")
             if kind == "memory.revoke" {
-                mcp_invalidate(text(bot), memory)
+                mcp_invalidate(bot, memory)
                 wake = edit.actor.statuses.contains(.Waiting)
             }
-            let fact = ws_find(get(state, "memories"), memory)
-            let name = field(ws_find(get(state, "bots"), field(fact, "botId")), "name")
+            let records = edit.records
+            let .Some(fact) = records.memories.find_index { m => m.id == memory } else { return host_error("Missing memory") }
+            let .Some(owner) = records.bots.find_index { b => b.id == records.memories[fact].botId } else { return host_error("Missing bot") }
+            let name = records.bots[owner].name
             let body = if kind == "memory.share" { "I can now use a memory from $name in this conversation." }
                 else { "You revoked access to a memory from $name." }
-            let _ = ws_message(state, uuid(), bot, bot, js(body))
+            ws_append(mut edit, host_json(WsMessage { id: uuid(), threadId: bot.clone(), author: bot,
+                text: body, createdAt: now().to_u64() }))
         }
     }
     ws_commit(mut edit)
-    ws_reply(state, wake, "")
+    ws_reply(ws_projection(edit), wake, "")
 }

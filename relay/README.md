@@ -16,6 +16,20 @@ Each workspace edit keeps its graph in Blood. `advance_workspace` produces the c
 
 `runtime/kernel/host.blood` groups imports by capability. `Values` manipulates invocation-local handles. Time, randomness, storage reads, storage writes, network and other effects require separate services in the caller’s `needs` list. `runtime/effects-check.mjs` checks compiler declarations against the generated bindings and simulation witnesses. The Bun build generator `runtime/bindings.mjs` emits the JavaScript bridge and Worker entrypoints in `runtime/dist/`. Asynchronous calls use WebAssembly JSPI. Edit the Blood handlers for application behavior and the generator for new platform bindings. The simulator supplies controlled I/O through the same bridge.
 
+### Measuring host objects
+
+Keep workspace records, runs, history selection, provider frames and MCP operations as Blood values. Use `host_json` when a typed value must cross into storage, RPC or a platform API. Preserve opaque handles when identity matters, when a cache must survive a Wasm invocation, or when structured clone must preserve the original UTF-16 code units. The owner response can reuse stored messages without decoding and re-encoding every body.
+
+The migration reduced direct object and array construction sites from 187 to 30. Parse, clone and conversion sites rose from 39 to 74. Count both: moving a call behind `host_json` still creates a host value. To repeat the source audit from `relay/`:
+
+```sh
+for calls in 'obj|arr|Values\.(object|array)' 'parse|host_json|Values\.sync_(parse|clone|fromEntries)'; do
+  rg --no-filename -oP "(?<![.\w])($calls)\(" runtime/kernel -g '*.blood' -g '!{host,checks,integrations,*spec,*tests}.blood' | wc -l
+done
+```
+
+These are call sites, not allocation counts. Run `bun runtime/equivalence.mjs` to compare actual synchronous calls and bytes copied. At 32 queued runs, sending a message went from 18 direct constructors and 6 conversions to 5 and 13. Total synchronous calls fell from 688 to 381, but copying typed rows across Wasm increased traffic from 11,260 to 21,833 bytes. Avoid converting an opaque payload just to lower the constructor count.
+
 ## Try the local build
 
 Use Bun 1.4.4, Make, Clang and LLD (including `wasm-ld`), and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). Keep the compiler's `std-store` next to its executable and add that directory to `PATH`. From `relay/`:

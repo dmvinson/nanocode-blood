@@ -66,6 +66,7 @@ priv struct AccountInput {
     popup: bool = false, offline: bool = false, get: bool = false, json: bool = false,
     now: i64 = 0, expires: Option<i64>, transport: str = "", auth: str = "",
     object: bool = false, textValues: bool = false, listed: bool = false, finishing: bool = false,
+    previous: Option<bool>, current: Option<bool>, cancelled: bool = false, signedOut: bool = false,
 }
 
 @derive(std.Json)
@@ -75,6 +76,7 @@ priv struct AccountPlan {
     edit: bool = false, save: bool = false, retention: str = "", outcome: str = "",
     delay: i32 = 0, local: bool = false, required: bool = false, field: str = "",
     target: str = "", connected: bool = false,
+    render: bool = false, native: bool = false,
 }
 
 priv fn accounts(req: AccountInput) -> AccountPlan {
@@ -95,7 +97,7 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             match req.action {
                 .Some(.Start) => { plan.effect = AccountsCapability.Browser },
                 .Some(.Cancel) => { plan.effect = AccountsCapability.Idle },
-                .Some(.Logout) => { plan.effect = AccountsCapability.Discard },
+                .Some(.Logout) => { plan.effect = AccountsCapability.Discard; plan.path = "/cdn-cgi/access/logout" },
                 .Some(.Expire) => { plan.effect = AccountsCapability.Idle; plan.message = "Your session ended. Sign in again." },
                 .Some(.Finish) => {
                     plan.effect = if !req.active { AccountsCapability.Ignore } else if req.present { AccountsCapability.Persist } else { AccountsCapability.Idle }
@@ -109,8 +111,15 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             return move plan
         },
         .Settings => {
-            if !ok { return AccountPlan { effect: AccountsCapability.Hide, outcome: if req.status == 404 { "skipped" } else { "failed" } } }
+            // A failed native check clears the cached credentials unless cancelled.
+            // A tab only replaces a known connection on an explicit status update.
+            if !ok || (req.apple && !req.present) {
+                if req.apple && req.cancelled { return AccountPlan { effect: AccountsCapability.Ignore, render: req.previous != req.current } }
+                return AccountPlan { effect: AccountsCapability.Hide, render: req.apple && req.previous != .None,
+                    outcome: if req.status == 404 { "skipped" } else { "failed" } }
+            }
             return AccountPlan { effect: AccountsCapability.Show, outcome: if req.connected || req.zen || req.anthropic { "ok" } else { "connect" },
+                connected: req.connected, render: (req.apple || (!req.signedOut && req.present)) && req.previous != .Some(req.connected),
                 retention: if req.local { "Your local host saves the sign-in on disk across restarts." }
                     else { "Session only. Sign in again after the workspace restarts." } }
         },
@@ -151,7 +160,7 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             return move plan
         },
         .Changed => {
-            if !ok { return AccountPlan { effect: AccountsCapability.Failed, message: "Couldn’t confirm the change. Reload to check and try again." } }
+            if !ok { return AccountPlan { effect: AccountsCapability.Failed, showDisconnect: req.action == .Some(.Remove), message: "Couldn’t confirm the change. Reload to check and try again." } }
             if chatGPT && req.action == .Some(.Remove) && !(req.revoked ?? false) { return AccountPlan { effect: AccountsCapability.Warn } }
             return AccountPlan { effect: AccountsCapability.Refresh, connected: req.action == .Some(.Save) }
         },
@@ -196,7 +205,7 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             plan.effect = AccountsCapability.Connect
             match req.auth {
                 "none" => {},
-                "oauth" => { plan.label = "OAuth client ID (optional)"; if req.present { plan.field = "clientId" } },
+                "oauth" => { plan.native = req.apple; plan.label = "OAuth client ID (optional)"; if req.present { plan.field = "clientId" } },
                 "bearer" => { plan.label = "Bearer token"; plan.required = true; plan.field = "token" },
                 "headers" => {
                     plan.label = "Headers as a JSON object"

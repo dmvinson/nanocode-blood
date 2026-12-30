@@ -150,11 +150,13 @@ private struct Diagnostic: Decodable {
                       run: UUID? = nil) {
     let elapsed = start.duration(to: .now).components
     let now = Int(Date.now.timeIntervalSince1970 * 1000)
-    localEvents.removeAll { $0.at < now - 86_400_000 }
-    localEvents.insert(Diagnostic(at: now, stage: stage, outcome: success ? .ok : .failed,
+    let event = Diagnostic(at: now, stage: stage, outcome: success ? .ok : .failed,
       ms: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000),
-      run: run, attempt: nil), at: 0)
-    if localEvents.count > 128 { localEvents.removeLast() }
+      run: run, attempt: nil)
+    let feed = [event] + localEvents
+    guard let indices = try? clientStep("debug", ["event": "display", "recording": true,
+      "apple": true, "now": now, "dates": feed.map(\.at)])["indices"] as? [Int] else { return }
+    localEvents = indices.map { feed[$0] }
   }
 
   func request(_ path: String, method: String? = nil, command: [String: Any]? = nil) async throws -> (Data, Int?) {
@@ -187,8 +189,8 @@ private struct Diagnostic: Decodable {
       localEvents.removeAll()
       throw URLError(.userAuthenticationRequired)
     }
-    guard plan["effect"] as? String == "show" else { throw URLError(.badServerResponse) }
-    return try JSONDecoder().decode(Feed.self, from: data).events.prefix(128).filter { event in
+    guard plan["effect"] as? String == "show", let limit = plan["limit"] as? Int else { throw URLError(.badServerResponse) }
+    return try JSONDecoder().decode(Feed.self, from: data).events.prefix(limit).filter { event in
       (event.ms ?? 0) >= 0
         && [event.run, event.attempt].compactMap { $0 }.allSatisfy { Diagnostic.id($0.uuidString) != nil }
     }
@@ -221,19 +223,27 @@ private struct Diagnostic: Decodable {
   #endif
   func refreshCredential() async {
     let start = ContinuousClock.now
-    let connected = credentials?.connected
+    var input: [String: Any] = ["event": "settings", "apple": true]
+    input["previous"] = credentials?.connected
+    var status: Credentials?
     if let check = try? clientStep("accounts", ["event": "credential", "action": "check"]),
-      let path = check["path"] as? String, let (data, code) = try? await request(path),
-      let plan = try? clientStep("accounts", ["event": "settings", "status": code ?? 0]),
-      plan["effect"] as? String == "show",
-      let status = try? JSONDecoder().decode(Credentials.self, from: data) {
+      let path = check["path"] as? String, let (data, code) = try? await request(path) {
+      input["status"] = code
+      status = try? JSONDecoder().decode(Credentials.self, from: data)
+    }
+    input["current"] = credentials?.connected
+    input["cancelled"] = Task.isCancelled
+    input["present"] = status != nil
+    input["connected"] = status?.connected
+    guard let plan = try? clientStep("accounts", input) else { return }
+    if plan["effect"] as? String == "show" {
       credentials = status
       record(.auth, start, true)
-    } else if !Task.isCancelled {
+    } else if plan["effect"] as? String == "hide" {
       credentials = nil
       record(.auth, start, false)
     }
-    if credentials?.connected != connected { try? render() }
+    if plan["render"] as? Bool == true { try? render() }
   }
   private var state: [String: Any] = [:]
   private(set) var busy = false
@@ -257,10 +267,10 @@ private struct Diagnostic: Decodable {
     private func persist(_ source: SavedDrafts, requiring receipt: String? = nil) -> Bool {
       var input = source.input(event: "save")
       input["signedOut"] = access.expired || signedOut
+      input["requiring"] = receipt
       guard let plan = try? clientStep("drafts", input) else { return false }
-      if receipt == nil && plan["storage"] as? String == "remove" { SavedDrafts.clear() }
+      if plan["storage"] as? String == "remove" { SavedDrafts.clear() }
       guard plan["storage"] as? String == "write", let saved = source.projected(plan) else { return false }
-      if let receipt, !saved.outbox.contains(where: { $0.id == receipt }) { return false }
       return SavedDrafts.save(saved)
     }
   #endif
@@ -290,7 +300,7 @@ private struct Diagnostic: Decodable {
       for key in clear { nextDrafts[key] = nil }
       #if RELAY_ACCESS
         let next = SavedDrafts(text: nextDrafts, attachments: nextAttachments, outbox: nextOutbox)
-        let failure = "Not sent. Unlock your device or free up storage, then try again."
+        guard let failure = plan["storageFailure"] as? String else { return }
         guard persist(next, requiring: id) else {
           pollFailed = false
           notice = failure
@@ -502,9 +512,12 @@ private struct Diagnostic: Decodable {
     do {
       let (data, code) = try await request(path, command: command)
       var decision = try decide(status: code ?? 0, command: command != nil, client: client)
+      struct Authorization: Decodable { let authorizeUrl: URL }
+      let url = authorize == nil ? nil : (try? JSONDecoder().decode(Authorization.self, from: data).authorizeUrl)
       func response(body: Bool = false, message: String = "") throws -> [String: Any] {
         try clientStep("transport", ["event": "response", "apple": true, "signedOut": signedOut,
           "command": command != nil, "op": type, "mcp": mcp, "chat": chat, "current": current,
+          "redirect": authorize != nil, "protocol": (url?.scheme ?? "") + ":", "hasHost": url?.host?.isEmpty == false,
           "status": code ?? 0, "plan": decision.transport, "body": body,
           "pollFailed": pollFailed, "hasNotice": !notice.isEmpty, "cancelled": Task.isCancelled,
           "message": message])
@@ -519,20 +532,16 @@ private struct Diagnostic: Decodable {
       case "decode":
         let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
         plan = try response(body: true, message: message ?? "")
+      case "redirect":
+        feedback(plan)
+        guard let url, let authorize else { return false }
+        authorize(url)
+        success = true
+        return true
       case "refresh":
         feedback(plan)
-        if let authorize {
-          struct Authorization: Decodable { let authorizeUrl: URL }
-          guard let url = try? JSONDecoder().decode(Authorization.self, from: data).authorizeUrl,
-            url.scheme == "https", url.host?.isEmpty == false else {
-            notice = "Expected a secure OAuth URL."
-            return false
-          }
-          authorize(url)
-        } else {
-          navigate(["event": "completed", "target": type])
-          await sync()
-        }
+        navigate(["event": "completed", "target": type])
+        await sync()
         success = true
         return true
       default: break
@@ -1064,7 +1073,7 @@ private struct MCPSetup: View {
   private var address: String { endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   private func setup(headers: [String: Any]? = nil) -> [String: Any] {
-    (try? clientStep("accounts", ["event": "setup", "transport": transport, "auth": auth,
+    (try? clientStep("accounts", ["event": "setup", "apple": true, "transport": transport, "auth": auth,
       "present": !credential.isEmpty, "object": headers != nil,
       "textValues": headers?.values.allSatisfy { $0 is String } == true])) ?? [:]
   }
@@ -1155,7 +1164,7 @@ private struct MCPSetup: View {
     defer { connecting = false }
     var command: [String: Any] = ["type": "connect", "target": target,
       "name": name.trimmingCharacters(in: .whitespacesAndNewlines)]
-    if !local && auth == "oauth" {
+    if plan["native"] as? Bool == true {
       command["native"] = true
       var authorization: URL?
       guard await model.sync(command, mcp: true, authorize: { authorization = $0 }),

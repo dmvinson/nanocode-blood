@@ -51,7 +51,7 @@ priv struct TransportInput {
     current: i64 = -1, signedOut: bool = false, busy: bool = false,
     command: bool = false, op: str = "", client: bool = false, chat: bool = false,
     mcp: bool = false, status: i32 = 0, body: bool = false, redirect: bool = false,
-    protocol: str = "", message: str = "", errorName: str = "",
+    protocol: str = "", hasHost: bool = false, message: str = "", errorName: str = "",
     cancelled: bool = false, pollFailed: bool = false, hasNotice: bool = false,
     refreshing: bool = false, ok: bool = false, revision: i64 = -1, available: bool = true,
     hostname: str = "", checking: bool = false, hidden: bool = false,
@@ -121,8 +121,10 @@ priv fn transport(req: TransportInput) -> TransportEffect {
                 else if (req.status != 204 && (req.command || req.current < 0)) || req.pollFailed { "clear" }
                 else if !req.command { "recover" } else { "" }
             if response && ok && req.status != 204 && req.mcp {
-                if req.redirect && !req.apple {
-                    if req.protocol != "https:" { return TransportEffect { effect: TransportCapability.Fail, feedback: "notice", notice: "Expected a secure OAuth URL." } }
+                if req.redirect {
+                    if req.protocol != "https:" || (req.apple && !req.hasHost) {
+                        return TransportEffect { effect: TransportCapability.Fail, feedback: "notice", notice: "Expected a secure OAuth URL." }
+                    }
                     return TransportEffect { effect: TransportCapability.Redirect, feedback: feedback }
                 }
                 return TransportEffect { effect: TransportCapability.Refresh, feedback: feedback }

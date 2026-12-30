@@ -88,9 +88,9 @@ priv const WS_CHUNK: i32 = 98304
 priv fn ws_load_image() -> i32 needs { Values, StorageRead } {
     let root = kv("ws:actor:1")
     if text(Values.sync_typeof(root)) != "number" { return root }
-    let parts = arr()
-    for i in 0..num(root).to_u64() { Values.push(parts, kv("ws:actor:1:$i")) }
-    Values.sync_join(parts, js(""))
+    let encoded: str = ""
+    for i in 0..num(root).to_u64() { encoded.push(text(kv("ws:actor:1:$i"))) }
+    js(encoded)
 }
 
 priv fn ws_save_image(previous: i32, encoded: i32) -> i32 needs { Values, StorageWrite } {
@@ -123,18 +123,12 @@ priv fn decode_checkpoint<T: bind.Pack>(encoded: str) -> Option<T> {
     }
 }
 
-priv fn ws_open(state: i32, stored: i32) -> WsActor needs { Values, StorageRead } {
-    let initial = WsControl { revision: Values.numeric(get(state, "revision")).to_u64(), slots: Vec.new<WsSlot>() }
+priv fn ws_open(revision: u64, runs: Vec<WsRun>, stored: i32) -> WsActor needs { Values, StorageRead } {
+    let initial = WsControl { revision, slots: [] }
     if stored == 0 {
-        let runs = get(state, "runs")
-        for i in 0..Values.length(runs).to_u64() {
-            let task = Values.at(runs, i.to_i32())
-            let source = read_status<relay.domain.RunStatus>(task)
-            assert source is .Some(_)
-            if source is .Some(status) {
-                let queued = if status == .Queued { field(kv(field(task, "id")), "attempt") } else { "" }
-                initial.slots.push(WsSlot { status: slot_code(status), queued })
-            }
+        for task in runs {
+            let queued = if task.status == .Queued { field(kv(task.id), "attempt") } else { "" }
+            initial.slots.push(WsSlot { status: slot_code(task.status), queued })
         }
     }
     restore_workspace(initial, if stored == 0 { .None } else { .Some(text(stored)) })
@@ -206,20 +200,19 @@ priv fn ws_run_commit(mut edit: Workspace, index: i32, action: relay.domain.WsAc
     ws_commit(mut edit, [WsMove { index: index.to_u64(), action, attempt: attempt.clone() }])
 }
 
-priv fn ws_pending(edit: Workspace) -> i32 needs { Values, StorageRead } {
+priv fn ws_pending(edit: Workspace) -> Vec<relay.domain.Assignment> needs { Values, StorageRead } {
     let pending = edit.actor.graph.pending_effects()
-    let queued = arr()
-    let runs = get(edit.state, "runs")
+    let queued = Vec.new<relay.domain.Assignment>()
     for i in 0..pending.len() {
         let command: Option<WsEnqueue> = try { Option.Some(atoms.unpack<WsEnqueue>(pending[i].payload.view_of())?) } catch {
             atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,
         }
         assert command is .Some(_)
         if command is .Some(call) {
-            let a = kv(field(Values.at(runs, call.index.to_i32()), "id"))
-            assert field(a, "attempt") == pending[i].pos.port
-            Values.push(queued, a)
+            let a = ws_assignment(edit.runs[call.index].id)
+            assert a.attempt == pending[i].pos.port
+            queued.push(move a)
         }
     }
-    queued
+    move queued
 }

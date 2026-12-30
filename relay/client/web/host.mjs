@@ -584,7 +584,7 @@ async function send(action, input, retryId) {
   const { send: key, clear } = queued
   if (!key) return
   if (!saveEnqueue(current, queued, window)) {
-    $('#notice').textContent = 'Not sent. Enable browser storage or free up space, then try again.'
+    $('#notice').textContent = queued.storageFailure
     return
   }
   const entry = outbox.get(key) ?? { command: queued.command, attachment: current.media.files.get(queued.transfer) }
@@ -708,12 +708,11 @@ async function request(command, mcp = false, trace = {}) {
       state = next
       try { render(trace) } catch (error) { state = previous; throw error }
       if (previous && alerts.checked && !alerts.disabled) {
-        const unavailable = () => setAlerts(false, 'This browser couldn’t show an alert.')
+        const unavailable = () => alertStep('registrationError')
         try {
-          const alert = clientStep('media', { event: 'snapshot', enabled: alerts.checked, focused: document.hasFocus(),
+          const alert = alertStep('snapshot', { allowed: Notification.permission === 'granted', focused: document.hasFocus(),
             before: previous.runs, after: next.runs })
-          if (Notification.permission !== 'granted') setAlerts(false, alertDenied)
-          else if (alert.effect === 'notify') {
+          if (alert.effect === 'notify') {
             const notification = new Notification('Relay', { body: alert.message, tag: 'relay-completion' })
             notification.onerror = unavailable
             notification.onclick = () => { window.focus(); notification.close() }
@@ -820,31 +819,38 @@ onhashchange = () => render()
 const preferences = $('#preferences')
 const alerts = $('#completionAlerts')
 const alertHint = 'While this tab is open in the background. No task or reply text.'
-const alertDenied = 'Allow notifications in your browser settings.'
+function alertStep(event, facts) {
+  const plan = clientStep('media', { event, tab: true, enabled: alerts.checked, expired: signedOut, ...facts })
+  if (plan.effect === 'enable' || plan.effect === 'disconnect') setAlerts(plan.effect === 'enable', plan.message || alertHint)
+  return plan
+}
 function setAlerts(enabled, hint = alertHint) {
   alerts.checked = enabled
   $('#alertStatus').textContent = hint
   try { sessionStorage.setItem('relay.completionAlerts', String(enabled)) } catch { /* This page only. */ }
 }
-if (window.isSecureContext && typeof window.Notification?.requestPermission === 'function') {
+function restoreAlerts() {
+  if (!window.isSecureContext || typeof window.Notification?.requestPermission !== 'function') return
   $('#alertSetting').hidden = false
   $('#alertStatus').textContent = alertHint
   try {
-    alerts.checked = Notification.permission === 'granted' && sessionStorage.getItem('relay.completionAlerts') === 'true'
+    const plan = clientStep('media', { event: 'restore', tab: true, allowed: Notification.permission === 'granted',
+      enabled: sessionStorage.getItem('relay.completionAlerts') === 'true' })
+    alerts.checked = plan.effect === 'enable'
   } catch { alerts.checked = false }
   alerts.onchange = async () => {
-    if (!alerts.checked) return setAlerts(false)
+    if (alertStep(alerts.checked ? 'enable' : 'disable').effect !== 'authorize') return
     alerts.disabled = true
     try {
       const allowed = await Notification.requestPermission() === 'granted'
-      setAlerts(allowed && !signedOut, allowed ? alertHint : alertDenied)
+      alertStep('authorization', { allowed })
     } catch {
-      setAlerts(false, 'This browser couldn’t enable alerts.')
+      alertStep('authorization', { failed: true })
     } finally { alerts.disabled = false }
   }
 }
 $('#settings').onclick = () => {
-  if (alerts.checked && Notification.permission !== 'granted') setAlerts(false, alertDenied)
+  if (alerts.checked) alertStep('settings', { allowed: Notification.permission === 'granted' })
   preferences.showModal()
 }
 $('#closeSettings').onclick = () => preferences.close()
@@ -859,7 +865,8 @@ preferences.addEventListener('toggle', () => {
 $('#signOut').hidden = location.protocol !== 'https:'
 $('#signOut').onclick = () => {
   if (!confirm('Sign out of all apps in this Cloudflare Access session? Unsent Relay drafts in this tab will be lost.')) return
-  if (clientStep('accounts', { event: 'workspace', action: 'logout' }).effect !== 'discard') return
+  const plan = clientStep('accounts', { event: 'workspace', action: 'logout' })
+  if (plan.effect !== 'discard') return
   $('.compose')?.cancelMedia()
   setAlerts(false)
   drafts.clear()
@@ -868,7 +875,7 @@ $('#signOut').onclick = () => {
   signedOut = true
   socket?.close()
   clearDiagnostics()
-  location.replace('/cdn-cgi/access/logout')
+  location.replace(plan.path)
 }
 async function checkAccounts() {
   const authStart = performance.now()
@@ -876,11 +883,12 @@ async function checkAccounts() {
     const { path, method } = clientStep('accounts', { event: 'credential', action: 'check' })
     const response = await fetch(path, { method, redirect: 'error', cache: 'no-store' })
     const { connected, zen, anthropic } = response.ok ? await response.json() : {}
-    const plan = clientStep('accounts', { event: 'settings', status: response.status, connected, zen, anthropic })
+    const plan = clientStep('accounts', { event: 'settings', status: response.status, connected, zen, anthropic,
+      present: typeof connected === 'boolean', previous: chatGPTConnected, signedOut })
     record('Provider account', authStart, plan.outcome)
     $('#connection').hidden = plan.effect !== 'show'
-    if (!signedOut && typeof connected === 'boolean' && connected !== chatGPTConnected) {
-      chatGPTConnected = connected
+    if (plan.render) {
+      chatGPTConnected = plan.connected
       render()
     }
   } catch {
@@ -890,6 +898,7 @@ async function checkAccounts() {
 const loadStart = performance.now()
 try {
   view = await load(wasm)
+  restoreAlerts()
   restoreSnapshot(window, drafts, outbox)
   checkAccounts()
   record('Blood load', loadStart, 'ok')

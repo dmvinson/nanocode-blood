@@ -1,17 +1,27 @@
 namespace relay.kernel
 
+priv fn mcp_public_host(host: str) -> bool {
+    if !host.contains(".") { return false }
+    let labels = host.split(".")
+    let last = if host.ends_with(".") { labels.len() - 2 } else { labels.len() - 1 }
+    let label = labels[last]
+    if label == "localhost" || label == "local" || label == "internal" { return false }
+    if label.is_empty() { return true }
+    for i in 0..label.len() { if label.byte(i) < 48 || label.byte(i) > 57 { return true } }
+    false
+}
+
 priv fn mcp_endpoint(value: i32) -> i32 needs { Values } {
     let url = if is_string(value) { Values.sync_url(value) } else { 0 }
     if url <= 1 || field(url, "protocol") != "https:" || yes(get(url, "username")) || yes(get(url, "password")) ||
-        field(url, "href").contains("#") || !field(url, "hostname").contains(".") ||
-        mcp_http_matches(get(url, "hostname"), "(?:^|[.])(?:localhost|local|internal|[0-9]+)[.]?$") ||
+        field(url, "href").contains("#") || !mcp_public_host(field(url, "hostname")) ||
         get(get(url, "params"), "access_token") != 0 { return host_error("Invalid MCP endpoint") }
     url
 }
 
-priv fn mcp_send(url: i32, init: i32) -> i32 needs { Values, Clock, Network } {
+priv fn mcp_send(url: i32, init: McpHttpRequest) -> i32 needs { Values, Clock, Network } {
     if url < 0 { return url }
-    let options = Values.sync_assign(obj(), init)
+    let options = host_json(init)
     setstr(options, "redirect", "manual")
     put(options, "signal", Clock.sync_timeout(int(15000)))
     let reply = Network.wait_fetch(get(url, "href"), options)
@@ -19,9 +29,14 @@ priv fn mcp_send(url: i32, init: i32) -> i32 needs { Values, Clock, Network } {
     reply
 }
 
+priv fn mcp_frame(data: [u8]) -> Option<std.json.Value> {
+    let raw = std.text.from_utf8_slice(data) ?? return .None
+    try { Option.Some(std.json.decode<std.json.Value>(raw)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
 // Charge whole wire chunks before decoding. A CR dispatches immediately, even
 // if the optional LF arrives in a later chunk. EOF never dispatches an event.
-priv fn mcp_http_stream(reader: i32, id: i32) -> i32 needs { Values, Streams } {
+priv fn mcp_http_stream(reader: i32, id: i32) -> Option<std.json.Value> needs { Values, Streams } {
     let decoder = Values.sync_decoder()
     let remaining: i32 = 2097152
     let line = Vec.new<u8>()
@@ -29,19 +44,18 @@ priv fn mcp_http_stream(reader: i32, id: i32) -> i32 needs { Values, Streams } {
     let after_cr = false
     while true {
         let chunk = Streams.wait_read(reader)
-        if chunk < 0 { return 0 }
-        if chunk == 0 && id != 0 { return 0 }
+        if chunk < 0 || (chunk == 0 && id != 0) { return .None }
         if chunk != 0 {
             remaining -= Values.length(chunk)
-            if remaining < 0 { return 0 }
+            if remaining < 0 { return .None }
         }
         let decoded = Values.sync_decode(decoder, chunk, flag(chunk != 0))
-        if decoded < 0 { return 0 }
+        if decoded < 0 { return .None }
         let bytes = Vec.filled<u8>(Values.size(decoded).to_u64(), 0)
         Values.read(decoded, mut bytes)
         if id == 0 {
             data.push_bytes(bytes)
-            if chunk == 0 { return Values.sync_parse(Values.string(data)) }
+            if chunk == 0 { return mcp_frame(data) }
             continue
         }
         for i in 0..bytes.len() {
@@ -54,10 +68,9 @@ priv fn mcp_http_stream(reader: i32, id: i32) -> i32 needs { Values, Streams } {
             after_cr = byte == 13
             if line.len() == 0 {
                 if data.len() > 1 {
-                    let message = Values.sync_parse(Values.string(data[..data.len() - 1]))
-                    if message < 0 { return 0 }
-                    if is_object(message) && yes(Values.sync_equal(get(message, "id"), int(id))) && get(message, "method") == 0 {
-                        return message
+                    let .Some(message) = mcp_frame(data[..data.len() - 1]) else { return .None }
+                    if (member(message, "id").as_f64() ?? 0.0) == id.to_f64() && !mcp_has(message, "method") {
+                        return .Some(move message)
                     }
                 }
                 data.clear()
@@ -72,21 +85,24 @@ priv fn mcp_http_stream(reader: i32, id: i32) -> i32 needs { Values, Streams } {
             line.clear()
         }
     }
-    0
+    .None
 }
 
-priv fn mcp_read(response: i32, id: i32) -> i32 needs { Values, Streams } {
+@derive(Copy)
+priv struct McpFailure { error: i32 }
+
+priv fn mcp_read(response: i32, id: i32) -> std.json.Value needs { Values, Streams } fails { McpFailure } {
     let header = text(Values.sync_header(response, js("content-type")))
-    let mime = text(Values.sync_lower(js(header.split(";")[0].trim())))
+    let mime = std.text.lower(header.split(";")[0].trim())
     let sse = id != 0 && mime == "text/event-stream"
     if !yes(Values.sync_prop(response, js("body"))) || (!sse && mime != "application/json") {
-        return host_error("Invalid MCP content type")
+        fail McpFailure { error: host_error("Invalid MCP content type") }
     }
     let reader = Streams.sync_reader(response, 0)
     if reader > 1 {
         let message = mcp_http_stream(reader, if sse { id } else { 0 })
         let _ = Streams.sync_cancel(reader)
-        if message > 1 && is_object(message) { return message }
+        if message is .Some(value) && value is .Object { .. } { return move value }
     }
-    host_error("Invalid or incomplete MCP response")
+    fail McpFailure { error: host_error("Invalid or incomplete MCP response") }
 }

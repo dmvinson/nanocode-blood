@@ -42,6 +42,9 @@ priv fn chat_wire(item: Pending) -> ChatWire {
         text: .Some(item.text.clone()), clientId: item.clientId.clone() }
 }
 
+@derive(std.Json)
+priv struct StagedSend { send: str, draftKey: str = "", clear: Vec<str> }
+
 // Only attachment presence crosses the boundary. Hosts retain the file by room
 // until transfer, then by receipt until confirmation or explicit discard.
 @derive(std.Json)
@@ -52,7 +55,7 @@ priv struct DraftInput {
     confirmed: Vec<str> = Vec.new<str>(), missing: Vec<str> = Vec.new<str>(),
     entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
     composed: Vec<str> = Vec.new<str>(), accepted: bool = false,
-    visible: bool = false, error: str = "",
+    visible: bool = false, error: str = "", staged: Option<StagedSend>, requiring: Option<str>,
 }
 
 @derive(std.Json)
@@ -61,6 +64,7 @@ priv struct DraftPlan {
     @std.Json(omit_empty: true) command: Option<ChatWire> = Option.None,
     @std.Json(omit_empty: true) pending: Vec<TabEntry> = Vec.new<TabEntry>(),
     @std.Json(omit_empty: true) draftKey: str = "",
+    @std.Json(omit_empty: true) storageFailure: str = "",
     clear: Vec<str> = Vec.new<str>(), transfer: str = "", remove: Vec<str> = Vec.new<str>(),
     entries: Vec<DraftText> = Vec.new<DraftText>(), files: Vec<str> = Vec.new<str>(),
     storage: DraftsCapability = DraftsCapability.None, refresh: bool = false, hideNotice: bool = false, error: str = "",
@@ -80,8 +84,14 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
     let seen = Set.new<str>()
     let occupied = Set.new<str>()
     let snapshot = req.event == DraftsEvent.Save || req.event == DraftsEvent.Restore
+    let cleared = Set.new<str>()
+    if req.event == DraftsEvent.Save && req.staged is .Some(stage) {
+        for key in stage.clear { cleared.insert(key.clone()) }
+        if stage.draftKey != "" { composed.insert(stage.send.clone()) }
+    }
     for room in req.files { occupied.insert("compose:${room}") }
     for entry in req.entries {
+        if cleared.contains(entry.key) { continue }
         if snapshot && (!entry.key.starts_with("compose:") && !entry.key.starts_with("recipient:") || entry.text == "") { continue }
         occupied.insert(entry.key.clone())
         if snapshot { plan.entries.push(entry.clone()) }
@@ -137,6 +147,7 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
     }
     if snapshot { plan.files = req.files.clone() }
     if req.event == DraftsEvent.Save && !req.signedOut {
+        if req.requiring is .Some(id) && !seen.contains(id) { return move plan }
         plan.storage = if plan.entries.len() + plan.files.len() + seen.len() == 0 { DraftsCapability.Remove } else { DraftsCapability.Write }
     }
     if req.event == DraftsEvent.Complete { plan.refresh = req.apple && !req.accepted && !req.signedOut }
@@ -148,7 +159,12 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
         plan.send = dispatch(req.outbox, intent, fresh, req.retry)
         if plan.send == "" { return move plan }
         plan.append = !seen.contains(plan.send)
-        if plan.append { plan.outbox.push(intent.clone()) }
+        if plan.append {
+            plan.outbox.push(intent.clone())
+            // Only a new receipt must commit before dispatch. Retries are already durable.
+            plan.storageFailure = if req.apple { "Not sent. Unlock your device or free up storage, then try again." }
+                else { "Not sent. Enable browser storage or free up space, then try again." }
+        }
         // Never reconstruct a retry from the current composer or a stale button.
         for item in plan.outbox {
             if item.clientId == plan.send { plan.command = .Some(chat_wire(item)); break }

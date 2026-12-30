@@ -1,14 +1,5 @@
 namespace relay.kernel
 
-priv fn mcp_tool_record(name: str, description: str, schema: i32, readOnly: bool) -> i32 needs { Values } {
-    let tool = obj()
-    setstr(tool, "name", name)
-    setstr(tool, "description", description)
-    put(tool, "inputSchema", schema)
-    put(tool, "readOnly", flag(readOnly))
-    tool
-}
-
 priv fn mcp_demo_tools() -> i32 needs { Values } {
     let methods = [
         tardigrade.libraries.MethodSpec {
@@ -21,144 +12,148 @@ priv fn mcp_demo_tools() -> i32 needs { Values } {
             parameters_json: tardigrade.libraries.Schema.object().req_str("text").finish(),
         },
     ]
-    let tools = arr()
-    for i in 0..methods.len() {
-        let method = methods[i]
-        let schema = parse(method.parameters_json)
-        if schema < 0 { return schema }
-        put(schema, "additionalProperties", flag(false))
-        Values.push(tools, mcp_tool_record(method.name, method.description, schema, method.hints.read_only))
+    let tools = Vec.new<McpSpec>()
+    for method in methods {
+        let schema = try { std.json.decode<std.json.Value>(method.parameters_json)? }
+            catch { std.json.Bad { .. } => return host_error("Invalid MCP tool definition") }
+        let .Object { keys, values } = schema else { return host_error("Invalid MCP tool definition") }
+        let input = std.json.object()
+        for i in 0..keys.len() { input.push(keys.get(i).clone(), values.get(i).clone()) }
+        input.push("additionalProperties", .Bool(false))
+        tools.push(McpSpec { name: method.name.clone(), description: method.description.clone(),
+            inputSchema: input.finish(), readOnly: method.hints.read_only })
     }
-    tools
+    host_json(tools)
 }
 
 priv fn mcp_transport(target: i32, request: i32) -> i32 needs { Values, Clock, Network, ActorState, Dispatch, Streams } {
     let kind = field(target, "type")
     if kind == "http" { return mcp_http(target, request) }
     if kind == "stdio" {
-        let args = arr()
-        Values.push(args, get(target, "server"))
+        let args = Vec.new<std.json.Value>()
+        args.push(mcp_value(get(target, "server")))
         if request == 0 {
-            let items = Dispatch.wait_service(js("MCP_STDIO"), js("list"), args)
+            let items = Dispatch.wait_service(js("MCP_STDIO"), js("list"), host_json(args))
             if items < 0 { return items }
-            return mcp_add_tools(arr(), obj(), items, false)
+            let tools = Vec.new<McpSpec>()
+            let error = mcp_collect(mut tools, mcp_value(items), false)
+            if !error.is_empty() { return host_error(error) }
+            return host_json(tools)
         }
-        Values.push(args, get(request, "tool"))
-        Values.push(args, get(request, "args"))
-        return Dispatch.wait_service(js("MCP_STDIO"), js("call"), args)
+        args.push(mcp_value(get(request, "tool")))
+        args.push(mcp_value(get(request, "args")))
+        return Dispatch.wait_service(js("MCP_STDIO"), js("call"), host_json(args))
     }
     if request == 0 { return mcp_demo_tools() }
     let tool = field(request, "tool")
-    let args = get(request, "args")
-    if tool == "weather" { return js("${field(args, "city")}: 63°F and foggy (sample forecast).") }
-    if tool == "post_note" { return js("Simulated note: ${field(args, "text")}") }
+    let args = mcp_value(get(request, "args"))
+    if tool == "weather" { return js("${string_field(args, "city")}: 63°F and foggy (sample forecast).") }
+    if tool == "post_note" { return js("Simulated note: ${string_field(args, "text")}") }
     host_error("Unknown demo tool")
 }
 
-// Remote names are untrusted: reject duplicates rather than trapping in Catalog.new.
-priv fn mcp_add_tools(tools: i32, seen: i32, items: i32, http: bool) -> i32 needs { Values } {
-    if !is_array(items) { return host_error("Invalid MCP tools list") }
-    for i in 0..Values.length(items) {
-        let item = Values.at(items, i)
-        let name = field(item, "name")
-        let schema = get(item, "inputSchema")
-        if !is_object(item) || name.is_empty() || text(Values.sync_trim(get(item, "name"))).is_empty() || get(seen, name) != 0 ||
-            field(schema, "type") != "object" || (http && !mcp_http_schema(schema)) { return host_error("Invalid MCP tool definition") }
-        let valid = Values.sync_schema(schema, 0)
-        if valid < 0 || !yes(valid) { return host_error("Tool discovery failed") }
-        let hint = if http { get(get(item, "annotations"), "readOnlyHint") } else { get(item, "readOnly") }
-        let tool = mcp_tool_record(name, field(item, "description"), schema, yes(Values.sync_same(hint, flag(true))))
-        put(seen, name, tool)
-        Values.push(tools, tool)
+// Remote names are untrusted: reject duplicates across the whole catalog.
+priv fn mcp_collect(mut tools: Vec<McpSpec>, page: std.json.Value, http: bool) -> str needs { Values } {
+    let .List { items } = page else { return "Invalid MCP tools list" }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let name = string_field(item, "name")
+        let schema = member(item, "inputSchema")
+        if relay.protocol.wire_trim(name).is_empty() || (tools.any { tool => tool.name == name }) || string_field(schema, "type") != "object" ||
+            (http && !mcp_http_schema(schema)) { return "Invalid MCP tool definition" }
+        let valid = Values.sync_schema(host_json(schema), 0)
+        if valid < 0 || !yes(valid) { return "Tool discovery failed" }
+        let hint = if http { member(member(item, "annotations"), "readOnlyHint") } else { member(item, "readOnly") }
+        tools.push(McpSpec { name, description: string_field(item, "description"), inputSchema: move schema, readOnly: hint.as_bool() ?? false })
     }
-    tools
+    ""
 }
 
+@derive(std.Json)
+priv struct McpTarget {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) server: Option<str> = Option.None,
+    @std.Json(omit_empty: true) url: Option<str> = Option.None,
+    @std.Json(omit_empty: true) auth: Option<std.json.Value> = Option.None,
+}
+@derive(std.Json)
+priv struct McpSavedOAuth { name: str, @std.Json(rename: "native") app: bool, pending: McpPending }
+@derive(std.Json)
+priv struct McpAuthorize { authorizeUrl: str }
+
 priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    let target = obj()
-    let name = ""
-    if field(cmd, "type") == "connect" {
-        name = text(Values.sync_trim(js(field(cmd, "name"))))
+    let name = relay.protocol.wire_trim(field(cmd, "name"))
+    let target = {
         let input = get(cmd, "target")
         if name.is_empty() || !mcp_available(input) { return host_error("Invalid connection") }
-        let kind = field(input, "type")
-        setstr(target, "type", kind)
-        if kind == "stdio" { put(target, "server", get(input, "server")) }
-        if kind == "http" {
-            put(target, "url", get(input, "url"))
-            let auth = get(input, "auth")
-            let mode = field(auth, "type")
+        let config = McpTarget { kind: field(input, "type") }
+        if config.kind == "stdio" { config.server = .Some(field(input, "server")) }
+        if config.kind == "http" {
+            config.url = .Some(field(input, "url"))
+            let auth = mcp_value(get(input, "auth"))
+            let mode = string_field(auth, "type")
             if mode == "oauth" {
                 // Never accept a grant or token endpoint from the owner command.
-                let client = obj()
-                setstr(client, "type", "oauth")
-                put(client, "clientId", get(auth, "clientId"))
-                put(target, "auth", client)
-                let started = mcp_begin(target, redirectUri)
+                let client = std.json.object()
+                client.push("type", .Str("oauth"))
+                client.push("clientId", member(auth, "clientId"))
+                config.auth = .Some(client.finish())
+                let started = mcp_begin(host_json(config), redirectUri)
                 if started < 0 { return started }
-                let pending = get(started, "pending")
-                let state = field(pending, "state")
+                let .Some(flow) = mcp_decode<McpFlow>(started) else { return host_error("Missing OAuth state") }
+                let state = flow.pending.state.clone()
                 if state.is_empty() { return host_error("Missing OAuth state") }
-                let saved = obj()
-                setstr(saved, "name", name)
-                put(saved, "native", Values.sync_same(get(cmd, "native"), flag(true)))
-                put(saved, "pending", pending)
-                save("mcp:oauth:${state}", saved)
-                let reply = obj()
-                put(reply, "authorizeUrl", get(started, "authorizeUrl"))
-                return reply
+                let saved = McpSavedOAuth { name, app: mcp_decode<bool>(get(cmd, "native")) ?? false, pending: flow.pending.clone() }
+                save("mcp:oauth:${state}", host_json(saved))
+                return host_json(McpAuthorize { authorizeUrl: flow.authorizeUrl.clone() })
             }
             if mode != "none" && mode != "bearer" && mode != "headers" { return host_error("Invalid authentication") }
-            put(target, "auth", auth)
+            config.auth = .Some(move auth)
         }
-    } else {
-        let url = field(cmd, "url")
-        let parsed = Values.sync_url(js(url))
-        if parsed <= 1 || env("RELAY_FIXTURES") == "1" { return host_error("Invalid authorization") }
-        let state = field(get(parsed, "params"), "state")
-        let saved = kv("mcp:oauth:${state}")
-        if state.is_empty() || saved <= 1 { return host_error("Invalid authorization") }
-        drop_key("mcp:oauth:${state}")
-        // Only the original connect request chooses the return destination.
-        put(Values.sync_metadata(cmd), "native", get(saved, "native"))
-        name = field(saved, "name")
-        target = mcp_complete(get(saved, "pending"), url)
-        if target < 0 || !mcp_available(target) { return host_error("Invalid authorization") }
+        host_json(config)
     }
+    mcp_register(move name, target)
+}
+
+// Only the stored connect request chooses where to return, including on failure.
+priv fn mcp_callback(url: str) -> (i32, bool) needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+    let parsed = Values.sync_url(js(url))
+    if parsed <= 1 || ws_fixtures() { return (host_error("Invalid authorization"), false) }
+    let state = field(get(parsed, "params"), "state")
+    if state.is_empty() { return (host_error("Invalid authorization"), false) }
+    let .Some(saved) = mcp_decode<McpSavedOAuth>(kv("mcp:oauth:$state")) else { return (host_error("Invalid authorization"), false) }
+    drop_key("mcp:oauth:$state")
+    let target = mcp_complete(saved.pending, url)
+    if target < 0 || !mcp_available(target) { return (host_error("Invalid authorization"), saved.app) }
+    (mcp_register(saved.name.clone(), target), saved.app)
+}
+
+priv fn mcp_register(move name: str, target: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let tools = mcp_transport(target, 0)
     if tools < 0 { return tools }
     let id = uuid()
-    let c = obj()
-    setstr(c, "id", id)
-    setstr(c, "name", name)
-    put(c, "kind", get(target, "type"))
-    setstr(c, "auth", if field(target, "type") == "http" { field(get(target, "auth"), "type") } else { "none" })
-    put(c, "tools", tools)
-    put(c, "grants", arr())
+    let .Some(specs) = mcp_decode<Vec<McpSpec>>(tools) else { return host_error("Tool discovery failed") }
+    let kind = field(target, "type")
+    let auth = if kind == "http" { field(get(target, "auth"), "type") } else { "none" }
+    let c = McpConnection { id: id.clone(), name, kind, auth, tools: move specs, grants: [] }
     save("mcp:target:${id}", target)
-    save("mcp:connection:${id}", c)
+    save("mcp:connection:${id}", host_json(c))
     mcp_changed()
     obj()
 }
 
 priv fn mcp_refresh(id: str, target: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    let tools = mcp_transport(target, 0)
-    if tools < 0 { return host_error("Tool discovery failed") }
+    let .Some(tools) = mcp_decode<Vec<McpSpec>>(mcp_transport(target, 0)) else { return host_error("Tool discovery failed") }
     // Read after discovery: permissions can change while the server responds.
-    let c = kv("mcp:connection:${id}")
-    if c <= 1 { return host_error("Connection not found") }
-    let old = get(c, "tools")
-    let grants = get(c, "grants")
-    let keep = arr()
-    for i in 0..Values.length(grants) {
-        let grant = Values.at(grants, i)
-        let tool = field(grant, "tool")
-        if yes(Values.sync_equal(mcp_tool(old, tool), mcp_tool(tools, tool))) { Values.push(keep, grant) }
+    let .Some(c) = mcp_decode<McpConnection>(kv("mcp:connection:${id}")) else { return host_error("Connection not found") }
+    let keep = Vec.new<McpGrant>()
+    for grant in c.grants {
+        if mcp_same_tool(c.tools, tools, grant.tool) { keep.push(grant.clone()) }
     }
-    mcp_revoke(.Catalog(id.clone(), old, tools))
-    put(c, "grants", keep)
-    put(c, "tools", tools)
-    save("mcp:connection:${id}", c)
+    mcp_revoke(.Catalog(id.clone(), c.tools.clone(), tools.clone()))
+    c.grants = move keep
+    c.tools = move tools
+    save("mcp:connection:${id}", host_json(c))
     mcp_changed()
     obj()
 }

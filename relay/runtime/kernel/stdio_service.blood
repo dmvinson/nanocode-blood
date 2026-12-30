@@ -2,14 +2,16 @@ namespace relay.kernel
 
 // Only an own property of the deployment's server table can supply argv.
 priv fn stdio_launch(server: i32, request: i32) -> i32 needs { Values, Environment, Sandbox } {
-    if !is_string(server) { return host_error("Unknown stdio server") }
-    let argv = get(Environment.sync_env(js("SERVERS")), text(server))
-    if argv == 0 { return host_error("Unknown stdio server") }
-    if !is_array(argv) || Values.length(argv) == 0 { return host_error("Invalid stdio configuration") }
-    for i in 0..Values.length(argv) {
-        if !is_string(Values.at(argv, i)) { return host_error("Invalid stdio configuration") }
+    let argv = if is_string(server) { get(Environment.sync_env(js("SERVERS")), text(server)) } else { 0 }
+    let string_args = Vec.new<bool>()
+    if is_array(argv) {
+        for i in 0..Values.length(argv) { string_args.push(is_string(Values.at(argv, i))) }
     }
-    Sandbox.wait_sandbox_run(argv, request)
+    match stdio_config(argv != 0, string_args) {
+        .Unknown => host_error("Unknown stdio server"),
+        .Invalid => host_error("Invalid stdio configuration"),
+        .Allowed => Sandbox.wait_sandbox_run(argv, request),
+    }
 }
 
 @export("relay_stdio_list")
@@ -29,6 +31,69 @@ pub fn handle_stdio_call(server: i32, tool: i32, args: i32) -> i32 needs { Value
     host_error("Expected tool result")
 }
 
+priv struct StdioSession { reader: i32, writer: i32, decoder: i32, input: StdioInput }
+
+priv fn stdio_write(writer: i32, message: str) -> i32 needs { Values, Sandbox } {
+    Sandbox.wait_writer_write(writer, js("$message\n"))
+}
+
+priv fn stdio_exchange(mut session: StdioSession, message: McpEnvelope) -> std.json.Value needs { Values, Streams, Sandbox } fails { McpFailure } {
+    let .Some(id) = message.id else { fail McpFailure { error: host_error("Missing MCP request id") } }
+    let sent = stdio_write(session.writer, std.json.encode(message))
+    if sent < 0 { fail McpFailure { error: sent } }
+    while true {
+        let .Some(line) = stdio_line(mut session.input) else {
+            let chunk = Streams.wait_read(session.reader)
+            if chunk < 0 { fail McpFailure { error: chunk } }
+            if chunk == 0 { fail McpFailure { error: host_error("MCP server closed stdout") } }
+            if !stdio_charge(mut session.input, Values.length(chunk)) { fail McpFailure { error: host_error("MCP output too large") } }
+            // The fatal streaming decoder retains partial UTF-8 sequences across reads.
+            let decoded = Values.sync_decode(session.decoder, chunk, flag(true))
+            if decoded < 0 { fail McpFailure { error: decoded } }
+            session.input.chunk = Vec.filled<u8>(Values.size(decoded).to_u64(), 0)
+            Values.read(decoded, mut session.input.chunk)
+            session.input.offset = 0
+            continue
+        }
+        match stdio_frame(line, id) {
+            .Ignore => continue,
+            .Reject { message: reason } => fail McpFailure { error: host_error(reason) },
+            .Reply { message: reply } => {
+                let written = stdio_write(session.writer, reply)
+                if written < 0 { fail McpFailure { error: written } }
+            },
+            .Malformed => {
+                // Preserve the platform's JSON syntax error for invalid wire data.
+                let raw = parse(line)
+                fail McpFailure { error: if raw < 0 { raw } else { host_error("Invalid MCP response") } }
+            },
+            .Result(result) => return move result,
+        }
+    }
+    fail McpFailure { error: host_error("MCP request failed") }
+}
+
+priv fn stdio_tools(mut session: StdioSession) -> i32 needs { Values, Streams, Sandbox } fails { McpFailure } {
+    let tools = Vec.new<McpSpec>()
+    let cursors = Vec.new<str>()
+    while true {
+        let id = 2 + cursors.len().to_i32()
+        let page = stdio_exchange(mut session, mcp_list_message(id, cursors))?
+        if !mcp_more(mut tools, mut cursors, page)? { break }
+    }
+    host_json(tools)
+}
+
+priv fn stdio_session(mut session: StdioSession, request: i32) -> i32 needs { Values, Streams, Sandbox } fails { McpFailure } {
+    let info = stdio_exchange(mut session, mcp_init_message())?
+    let action = stdio_request(string_field(info, "protocolVersion"), yes(request))
+    if action is .Reject { return host_error("Unsupported MCP protocol version") }
+    let sent = stdio_write(session.writer, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    if sent < 0 { return sent }
+    if action is .List { return stdio_tools(mut session)? }
+    mcp_http_result(stdio_exchange(mut session, mcp_call_message(request))?)
+}
+
 priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Values, Clock, Streams, Sandbox } {
     let options = parse("{\"stdin\":\"pipe\",\"stdout\":\"pipe\",\"stderr\":\"ignore\"}")
     let signal = Clock.sync_timeout(int(30000))
@@ -42,9 +107,9 @@ priv fn stdio_exec(container: i32, argv: i32, request: i32) -> i32 needs { Value
     if decoder < 0 { return decoder }
     let session = StdioSession {
         reader: get(pipes, "reader"), writer: get(pipes, "writer"), decoder: decoder,
-        buffer: js(""), remaining: 2097152,
+        input: StdioInput {},
     }
-    let result = stdio_session(mut session, request)
+    let result = try { stdio_session(mut session, request)? } catch { McpFailure { error } => return error }
     if result < 0 { return result }
     let closed = Sandbox.wait_writer_close(session.writer)
     if closed < 0 { return closed }

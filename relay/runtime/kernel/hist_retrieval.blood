@@ -1,130 +1,144 @@
 namespace relay.kernel
 
-priv fn hist_cursor_pattern() -> str { "^(0|[1-9][0-9]{0,8}):(0|[1-9][0-9]{0,8})$" }
-priv fn hist_date_pattern() -> str { "^\\d{4}-\\d{2}-\\d{2}$" }
-priv fn hist_zoom_pattern() -> str { "^[^:\\s]{1,128}(:[^:\\s]{1,128})?$" }
-
-priv fn hist_property(pattern: str, min: i32 = 0, max: i32 = 0) -> i32 needs { Values } {
-    let prop = obj()
-    setstr(prop, "type", "string")
-    if min > 0 { put(prop, "minLength", int(min)) }
-    if max > 0 { put(prop, "maxLength", int(max)) }
-    setstr(prop, "pattern", pattern)
-    prop
+// ECMAScript whitespace includes BOM but excludes NEXT LINE.
+priv fn hist_space(c: std.text.Char) -> bool {
+    c == 65279 || (c != 133 && std.text.is_whitespace(c))
 }
 
-priv fn history_tools() -> i32 needs { Values } {
-    let tools = arr()
-    for name in ["history_search", "history_date", "history_zoom"] {
-        let tool = obj()
-        setstr(tool, "connectionId", "relay:history")
-        setstr(tool, "connection", "History")
-        setstr(tool, "name", name)
-        put(tool, "readOnly", flag(true))
-        let schema = obj()
-        setstr(schema, "type", "object")
-        put(schema, "additionalProperties", flag(false))
-        let props = obj()
-        put(schema, "properties", props)
-        let description = if name == "history_search" {
-            put(props, "query", hist_property("\\S", 1, 256))
-            put(schema, "required", parse("[\"query\"]"))
-            "Find case-insensitive literal text in originals. Zoom a result id for full text."
-        } else if name == "history_date" {
-            put(props, "date", hist_property(hist_date_pattern()))
-            put(props, "id", hist_property("^[^:\\s]+$", 1, 128))
-            put(schema, "minProperties", int(1))
-            "List originals on a UTC day (YYYY-MM-DD), or give only a message id for its exact UTC timestamp."
-        } else {
-            put(props, "id", hist_property(hist_zoom_pattern(), 0, 257))
-            put(schema, "required", parse("[\"id\"]"))
-            "Read an original message by id or expand an inclusive summary range firstRootId:lastRootId with replies."
-        }
-        put(props, "cursor", hist_property(hist_cursor_pattern()))
-        setstr(tool, "description", "${description} Repeat with the returned cursor to continue.")
-        put(tool, "inputSchema", schema)
-        Values.push(tools, tool)
+priv fn hist_ids(id: str) -> Vec<str> {
+    if id.is_empty() || id.len() > 1025 { return Vec.new<str>() }
+    let parts = id.split(":")
+    if parts.len() > 2 { return Vec.new<str>() }
+    for part in parts {
+        if part.is_empty() || part.char_count() > 128 { return Vec.new<str>() }
+        for c in part.chars() { if hist_space(c) { return Vec.new<str>() } }
     }
-    tools
+    move parts
 }
 
-priv fn hist_high(value: i32, index: i32) -> bool needs { Values } {
-    let unit = num(Values.sync_charCodeAt(value, int(index)))
-    unit >= 55296 && unit <= 56319
+priv fn hist_query(query: str) -> bool {
+    if query.len() > 1024 || query.char_count() > 256 { return false }
+    for c in query.chars() { if !hist_space(c) { return true } }
+    false
 }
 
-// Offsets are UTF-16 units; the budget counts escaped JSON bytes.
-priv fn hist_rows(source: HistorySource, hits: Vec<HistoryHit>, zoom: bool, cursor: Option<HistoryCursor>) -> i32 needs { Values } {
+priv fn hist_units(value: str) -> i32 {
+    let units: i32 = 0
+    for c in value.chars() { units += if c > 65535 { 2 } else { 1 } }
+    units
+}
+
+// Literal /iu matching uses simple (one-to-one) Unicode case folding. The
+// folded byte length can change, but these mappings preserve UTF-16 width.
+priv fn hist_fold(value: str) -> str {
+    let folded: str = ""
+    for c in value.chars() { std.text.push_char(mut folded, std.text.fold_char(c)) }
+    move folded
+}
+
+// Split at UTC midnight before converting to civil time: nanosecond timestamps
+// cannot represent the full Date range, including years outside 0000..9999.
+priv fn hist_stamp(message: HistoryMessage) -> Option<str> {
+    let ms = match message.createdAt { .Some(value) => value, .None => return .None }
+    utc_stamp(ms)
+}
+
+priv fn utc_stamp(ms: i64) -> Option<str> {
+    if ms < -8640000000000000 || ms > 8640000000000000 { return .None }
+    let time = (ms % 86400000 + 86400000) % 86400000
+    let date = std.time.civil_from_days((ms - time) / 86400000)
+    let out: str = ""
+    let zero = std.text.Char(48)
+    if date.year < 0 || date.year > 9999 {
+        out.push(if date.year < 0 { "-" } else { "+" })
+        let year = if date.year < 0 { -date.year } else { date.year }
+        std.text.push_u64_pad_start(mut out, year.to_u64(), 6, zero)
+        out.push("-")
+        std.text.push_u64_pad_start(mut out, date.month.to_u64(), 2, zero)
+        out.push("-")
+        std.text.push_u64_pad_start(mut out, date.day.to_u64(), 2, zero)
+    } else { std.time.push_date(mut out, date) }
+    out.push("T")
+    std.text.push_u64_pad_start(mut out, (time / 3600000).to_u64(), 2, zero)
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (time / 60000 % 60).to_u64(), 2, zero)
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (time / 1000 % 60).to_u64(), 2, zero)
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, (time % 1000).to_u64(), 3, zero)
+    out.push("Z")
+    .Some(out)
+}
+
+@derive(std.Json)
+priv struct HistoryResult { id: str, role: str, date: Option<str>, offset: i32, text: str }
+
+@derive(std.Json)
+priv struct HistoryPage { messages: Vec<HistoryResult>, @std.Json(omit_empty: true) cursor: str = "" }
+
+// Convert a UTF-16 offset to the preceding scalar boundary, returning the
+// actual unit offset too. Search may round down; zoom must land exactly.
+priv fn hist_boundary(value: str, target: i32) -> (u64, i32) {
+    let units: i32 = 0
+    for (at, c) in value.char_indices() {
+        let next = units + if c > 65535 { 2 } else { 1 }
+        if next > target { return (at, units) }
+        units = next
+    }
+    (value.len(), units)
+}
+
+priv fn hist_rows(source: HistorySource, hits: Vec<HistoryHit>, zoom: bool, cursor: Option<HistoryCursor>) -> str {
     let invalid = "Invalid history arguments."
     let i: i32 = 0
     let position: i32 = 0
     if cursor is .Some(start) {
         i = start.index
         position = start.offset
-        if i >= hits.len().to_i32() { return js(invalid) }
+        if i >= hits.len().to_i32() { return invalid }
     }
-    let rows = arr()
+    let rows = Vec.new<HistoryResult>()
     let used: i32 = 0
-    while i < hits.len().to_i32() && Values.length(rows) < 12 {
+    while i < hits.len().to_i32() && rows.len() < 12 {
         let hit = hits[i.to_u64()]
-        let m = hist_message(source, hit.row)
-        let value = get(m, "text")
-        let length = Values.length(value)
-        if position != 0 && (!zoom || position >= length) { return js(invalid) }
-        let offset = if hit.offset > 120 { hit.offset - 120 } else { position }
-        if offset > 0 && hist_high(value, offset - 1) {
-            let unit = num(Values.sync_charCodeAt(value, int(offset)))
-            if unit >= 56320 && unit <= 57343 {
-                if zoom { return js(invalid) }
-                offset -= 1
-            }
-        }
+        let m = source.messages[hit.row]
+        let target = if hit.offset > 120 { hit.offset - 120 } else { position }
+        let (begin, offset) = hist_boundary(m.text, target)
+        if position != 0 && (!zoom || offset != position || begin == m.text.len()) { return invalid }
         let limit: i32 = if zoom { 1000 } else { 640 }
-        let end = if length - offset > limit { offset + limit } else { length }
-        if end < length && hist_high(value, end - 1) { end -= 1 }
-        let row = obj()
-        put(row, "id", get(m, "id"))
-        setstr(row, "role", if field(m, "author") == "user" { "user" } else { "assistant" })
-        put(row, "date", hist_stamp(m))
-        put(row, "offset", int(offset))
-        put(row, "text", Values.sync_slice(value, int(offset), int(end)))
-        used += num(Values.sync_utf8Length(Values.sync_stringify(row))) + 1
-        if page(used, zoom, i, end, length) is .Some(next) {
-            Values.push(rows, row)
+        let (size, width) = hist_boundary(m.text[begin..], limit)
+        let end = offset + width
+        let row = HistoryResult { id: m.id.clone(), role: if m.author == "user" { "user" } else { "assistant" },
+            date: hist_stamp(m), offset, text: m.text[begin..begin + size].clone() }
+        used += std.json.encode(row).len().to_i32() + 1
+        let more = begin + size < m.text.len()
+        if page(used, zoom, i, end, more) is .Some(next) {
+            rows.push(move row)
             i = next.index
             position = next.offset
         } else { break }
     }
-    let result = obj()
-    put(result, "messages", rows)
-    if i < hits.len().to_i32() { setstr(result, "cursor", "${i}:${position}") }
-    Values.sync_stringify(result)
+    let next = if i < hits.len().to_i32() { "${i}:${position}" } else { "" }
+    std.json.encode(HistoryPage { messages: rows, cursor: next })
 }
 
-priv fn hist_retrieve(source: HistorySource, name: str, args: i32) -> i32 needs { Values } {
+priv fn history_retrieve(source: HistorySource, name: str, args: std.json.Value) -> str {
     let invalid = "Invalid history arguments."
     let unavailable = "History unavailable."
-    if !is_object(args) { return js(invalid) }
-    let keys = text_list(Values.sync_keys(args))
-    let raw = get(args, "cursor")
-    let cursor: Option<HistoryCursor> = if is_string(raw) { hist_cursor(text(raw)) } else { .None }
-    let id = get(args, "id")
-    let ids = if is_string(id) && yes(Values.sync_match(id, js(hist_zoom_pattern()), js("u"))) {
-        text(id).split(":")
-    } else { Vec.new<str>() }
-    let query = get(args, "query")
-    let day = get(args, "date")
-    let validDay = is_string(day) && yes(Values.sync_match(day, js(hist_date_pattern()), 0)) && text(Values.sync_iso(day)).starts_with(text(day))
-    let validQuery = is_string(query) && Values.length(query) <= 512 && yes(Values.sync_trim(query)) &&
-        yes(Values.sync_match(query, js("^.{1,256}$"), js("su")))
+    let fields = Vec.new<str>()
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() { fields.push(keys.get(i).clone()) }
+    } else { return invalid }
+    let cursor = hist_cursor(string_field(args, "cursor"))
+    let ids = hist_ids(string_field(args, "id"))
+    let query = string_field(args, "query")
+    let day = string_field(args, "date")
+    let validDay = try { let _ = std.time.parse_date(day)?; true } catch { std.Malformed { .. } => false }
     let hits = Vec.new<HistoryHit>()
-    match history_plan(source.headers, source.turns, name, keys, ids, validDay, validQuery, cursor) {
-        .Invalid => return js(invalid),
-        .Unavailable => return js(unavailable),
-        .Timestamp(row) => {
-            let stamp = hist_stamp(hist_message(source, row))
-            return if stamp <= 1 { js(unavailable) } else { stamp }
-        },
+    match history_plan(source.messages, source.turns, name, fields, ids, validDay, hist_query(query), cursor) {
+        .Invalid => return invalid,
+        .Unavailable => return unavailable,
+        .Timestamp(row) => return hist_stamp(source.messages[row]) ?? unavailable,
         .Original(row) => hits.push(HistoryHit { row }),
         .Range(range) => {
             if range.width > 1 {
@@ -135,35 +149,29 @@ priv fn hist_retrieve(source: HistorySource, name: str, args: i32) -> i32 needs 
                     children.push(hist_summary(source, begin, end))
                     begin = end
                 }
-                return js(std.text.join(children, "\n"))
+                return std.text.join(children, "\n")
             }
             for i in range.begin..range.stop {
                 for row in source.turns[i.to_u64()].rows { hits.push(HistoryHit { row }) }
             }
         },
         .Day => {
-            let prefix = text(day)
             for turn in source.turns {
                 for row in turn.rows {
-                    if text(hist_stamp(hist_message(source, row))).starts_with(prefix) { hits.push(HistoryHit { row }) }
+                    if (hist_stamp(source.messages[row]) ?? "").starts_with(day) { hits.push(HistoryHit { row }) }
                 }
             }
         },
         .Search => {
+            let needle = hist_fold(query)
             for turn in source.turns {
                 for row in turn.rows {
-                    let value = get(hist_message(source, row), "text")
-                    let offset = num(Values.sync_literalIndex(value, query))
-                    if offset >= 0 { hits.push(HistoryHit { row, offset }) }
+                    let value = hist_fold(source.messages[row].text)
+                    let at = value.find(needle) ?? value.len()
+                    if at < value.len() { hits.push(HistoryHit { row, offset: hist_units(value[..at]) }) }
                 }
             }
         },
     }
     hist_rows(source, hits, name == "history_zoom", cursor)
-}
-
-priv fn recall_for(state: i32, context: i32, task: i32, name: i32, args: i32) -> i32 needs { Values } {
-    if !yes(get(context, "member")) { return host_error("History unavailable") }
-    let turns = hist_turns(state, context, field(task, "threadId"), -1, task)
-    hist_retrieve(turns, text(name), args)
 }

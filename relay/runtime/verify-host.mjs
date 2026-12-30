@@ -55,7 +55,7 @@ for (const length of [0, 2, 11, 12]) for (const { n, mask } of edits) {
     const actor = { ctx: { storage: { kv }, getWebSockets: () => [] }, env: {}, local: { checkedLauncher: true } }
     const loadState = () => invoke(actor, 'relay_workspace_load', [])
     const saveState = (edit = {}) => invoke(actor, 'relay_workspace_save', [{ updates: [], ...edit }])
-    const original = { revision: 1, messages: Array.from({ length }, (_, i) => ({ id: `m${i}` })),
+    const original = { ...state, revision: 1, messages: Array.from({ length }, (_, i) => ({ id: `m${i}` })),
       runs: Array.from({ length: n }, (_, i) => ({ id: `r${i}`, messageId: `m${i}`, status: 'queued' })) }
     for (const { id, messageId } of original.runs) kv.put(id, { id, messageId, attempt: `attempt-${id}` })
     const expected = structuredClone(original)

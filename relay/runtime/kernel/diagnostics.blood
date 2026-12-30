@@ -22,24 +22,6 @@ priv fn evict(size: i32, ambient: i32, oldest: i32, turn: i32) -> i32
     -1
 }
 
-// Stored diagnostics carry only these names, never free text.
-priv fn diag_stage(stage: str) -> bool {
-    match stage {
-        "auth" | "send" | "retry" | "reassign" | "cancel" | "dispatch" | "claim" | "provider" | "firstDelta" |
-        "progress" | "tool" | "approval" | "resume" | "publish" | "notification" | "mcp" | "sync" | "socket" => true,
-        _ => false,
-    }
-}
-
-priv fn diag_outcome(outcome: str) -> bool {
-    match outcome {
-        "ok" | "failed" | "partial" | "skipped" | "queued" | "started" | "recovered" | "replay" | "stale" |
-        "connect" | "pending" | "rejected" | "invalidated" | "running" | "completed" | "uncertain" | "waiting" |
-        "cancelled" => true,
-        _ => false,
-    }
-}
-
 priv fn diag_integer(n: f64) -> bool {
     n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n
 }
@@ -73,5 +55,69 @@ priv fn apns_token_shape(token: str) -> bool {
     true
 }
 
-@derive(Copy)
-priv struct DiagEntry { at: i64, event: i32 }
+@derive(std.Json)
+priv struct DiagEntry {
+    at: i64, stage: str, outcome: str,
+    @std.Json(omit_empty: true) run: str = "",
+    @std.Json(omit_empty: true) attempt: str = "",
+    @std.Json(omit_empty: true) ms: Option<i64>,
+}
+
+priv fn diag_valid(event: DiagEntry) -> bool {
+    if !relay.protocol.diagnostic_tag(event.stage, event.outcome) || !diag_integer(event.at.to_f64()) { return false }
+    if event.ms is .Some(ms) && (ms < 0 || ms > 86400000) { return false }
+    if event.run.is_empty() { return event.attempt.is_empty() }
+    uuid_shape(event.run, true) && (event.attempt.is_empty() || uuid_shape(event.attempt, true))
+}
+
+priv fn diag_decode(raw: str) -> Vec<DiagEntry> {
+    let events = try { std.json.decode<Vec<DiagEntry>>(raw)? }
+        catch { std.json.Bad { .. } => return Vec.new<DiagEntry>() }
+    for event in events {
+        if !diag_valid(event) { return Vec.new<DiagEntry>() }
+    }
+    move events
+}
+
+// Fold a batch in arrival order. The persisted snapshot is newest first,
+// so keep the working vector oldest first to append without cloning the tail.
+priv fn diag_append(mut events: Vec<DiagEntry>, sample: DiagEntry) {
+    let turn = !sample.run.is_empty()
+    let ambient: i32 = 0
+    let oldest: i32 = -1
+    if !turn {
+        for i in 0..events.len() {
+            if events[i].run.is_empty() {
+                if ambient == 0 { oldest = (events.len() - 1 - i).to_i32() }
+                ambient += 1
+            }
+        }
+    }
+    let index = evict(events.len().to_i32(), ambient, oldest, if turn { 1 } else { 0 })
+    if index == -2 { return }
+    let entry = sample.clone()
+    if sample.stage == "claim" && sample.outcome == "started" {
+        for i in 0..events.len() {
+            let event = events[events.len() - 1 - i]
+            if event.outcome == "queued" && event.attempt == sample.attempt {
+                let elapsed = sample.at - event.at
+                if elapsed >= 0 && elapsed <= 86400000 { entry.ms = .Some(elapsed) }
+                break
+            }
+        }
+    }
+    if index >= 0 {
+        let remove = events.len() - 1 - index.to_u64()
+        let _ = events.remove(remove) ?? return
+    }
+    events.push(move entry)
+}
+
+priv fn diag_window(events: Vec<DiagEntry>, time: f64) -> Vec<DiagEntry> {
+    let kept = Vec.new<DiagEntry>()
+    for event in events {
+        let age = time - event.at.to_f64()
+        if age >= 0.0 && age < 86400000.0 { kept.push(event.clone()) }
+    }
+    move kept
+}

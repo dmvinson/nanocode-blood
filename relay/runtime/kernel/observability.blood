@@ -1,107 +1,113 @@
 namespace relay.kernel
 
-// Only turn boundaries persist the in-memory tail. Diagnostic storage is optional.
-priv fn diag_events() -> i32 needs { Values, StorageRead, ActorState } {
+// Actor storage outlives each Wasm instance. Buffer only validated samples
+// between reads so a send never copies the whole diagnostic tail per event.
+priv fn diag_events() -> Vec<DiagEntry> needs { Values, StorageRead, ActorState } {
     let local = ActorState.sync_local()
-    let events = get(local, "diagnostics:v1")
-    if events == 0 {
-        events = kv("diagnostics:v1")
-        if events <= 1 || !is_array(events) { events = arr() }
-        put(local, "diagnostics:v1", events)
-    }
-    events
+    let cached = get(local, "diagnostics:v1")
+    let snapshot = if cached != 0 { cached } else { kv("diagnostics:v1") }
+    let prior = if snapshot > 1 { diag_decode(json(snapshot)) } else { Vec.new<DiagEntry>() }
+    let pending = get(local, "diagnosticBatch")
+    if pending == 0 { return move prior }
+    let events = Vec.new<DiagEntry>()
+    for i in 0..prior.len() { events.push(prior[prior.len() - 1 - i].clone()) }
+    for sample in diag_decode(json(pending)) { diag_append(mut events, sample) }
+    Values.remove(local, "diagnosticBatch")
+    prior.clear()
+    for i in 0..events.len() { prior.push(events[events.len() - 1 - i].clone()) }
+    move prior
 }
 
 priv fn record(stage: str, outcome: str, assignment: i32 = 0, ms: f64 = -1.0, at: f64 = 0.0) needs { Values, Clock, StorageRead, ActorState } {
-    if !diag_stage(stage) || !diag_outcome(outcome) { return }
-    let time = if at == 0.0 { now() } else { at }
-    if !diag_integer(time) { return }
-    let sample = obj()
-    put(sample, "at", Values.number(time))
-    setstr(sample, "stage", stage)
-    setstr(sample, "outcome", outcome)
-    let turn = yes(assignment)
-    if turn {
-        let id = get(assignment, "id")
-        let attempt = get(assignment, "attempt")
-        if !is_string(id) || !uuid_shape(text(id), true) ||
-            (attempt != 0 && (!is_string(attempt) || !uuid_shape(text(attempt), true))) { return }
-        put(sample, "run", id)
-        if attempt != 0 { put(sample, "attempt", attempt) }
-    }
-    let events = diag_events()
-    let size = Values.length(events)
-    let ambient: i32 = 0
-    let oldest: i32 = -1
-    // Turns always evict from the tail, regardless of the ambient mix.
-    if !turn {
-        for i in 0..size {
-            if !yes(get(Values.at(events, i), "run")) { ambient += 1; oldest = i }
-        }
-    }
-    let index = evict(size, ambient, oldest, if turn { 1 } else { 0 })
-    if index == -2 { return }
-    let elapsed = ms
-    if stage == "claim" && outcome == "started" {
-        let claimed = field(sample, "attempt")
-        for i in 0..size {
-            let event = Values.at(events, i)
-            if field(event, "outcome") == "queued" && field(event, "attempt") == claimed {
-                elapsed = time - Values.numeric(get(event, "at"))
-                break
-            }
-        }
-    }
-    if elapsed >= 0.0 && elapsed <= 86400000.0 && diag_integer(elapsed) {
-        put(sample, "ms", Values.number(elapsed))
-    }
-    // Keep the checkpoint snapshot untouched until the next persistence boundary.
-    let end = if index >= 0 && index == size - 1 { index } else { size }
-    let next = Values.sync_slice(events, int(0), int(end))
-    if index >= 0 && index < end { let _ = Values.sync_splice(next, int(index), int(1)) }
-    let _ = Values.sync_unshift(next, sample)
-    put(ActorState.sync_local(), "diagnostics:v1", next)
+    if !yes(assignment) { record_sample(stage, outcome, "", "", ms, at); return }
+    let run = field(assignment, "id")
+    let raw = get(assignment, "attempt")
+    let attempt = text(raw)
+    if run.is_empty() || (raw != 0 && attempt.is_empty()) { return }
+    record_sample(stage, outcome, run, attempt, ms, at)
 }
 
-priv fn diag_recent() -> i32 needs { Values, Clock, StorageRead, ActorState } {
+priv fn record_sample(stage: str, outcome: str, run: str, attempt: str = "", ms: f64 = -1.0, at: f64 = 0.0) needs { Values, Clock, StorageRead, ActorState } {
+    let time = if at == 0.0 { now() } else { at }
+    if !diag_integer(time) { return }
+    let sample = DiagEntry { at: time.to_i64(), stage: stage.clone(), outcome: outcome.clone(), run: run.clone(), attempt: attempt.clone(), ms: .None }
+    if ms >= 0.0 && ms <= 86400000.0 && diag_integer(ms) { sample.ms = .Some(ms.to_i64()) }
+    if !diag_valid(sample) { return }
+    let local = ActorState.sync_local()
+    let pending = get(local, "diagnosticBatch")
+    if pending == 0 { pending = arr(); put(local, "diagnosticBatch", pending) }
+    Values.push(pending, host_json(sample))
+    if Values.length(pending) >= 128 { put(local, "diagnostics:v1", host_json(diag_events())) }
+}
+
+priv fn diag_recent() -> Vec<DiagEntry> needs { Values, Clock, StorageRead, ActorState } {
     let time = now()
-    let events = diag_events()
-    let kept = arr()
-    for i in 0..Values.length(events) {
-        let event = Values.at(events, i)
-        let age = time - Values.numeric(get(event, "at"))
-        if age >= 0.0 && age < 86400000.0 { Values.push(kept, event) }
-    }
-    put(ActorState.sync_local(), "diagnostics:v1", kept)
-    kept
+    diag_window(diag_events(), time)
 }
 
 priv fn checkpoint() needs { Values, Clock, StorageRead, StorageWrite, ActorState } {
-    save("diagnostics:v1", diag_recent())
+    let snapshot = host_json(diag_recent())
+    put(ActorState.sync_local(), "diagnostics:v1", snapshot)
+    save("diagnostics:v1", snapshot)
 }
 
 priv fn diagnostics_response() -> i32 needs { Values, Clock, StorageRead, ActorState } {
-    // Sort a copy; eviction and claim latency depend on insertion order.
+    // Sort only after saving the arrival-ordered snapshot.
     let events = diag_recent()
-    let entries = Vec.new<DiagEntry>()
-    for i in 0..Values.length(events) {
-        let event = Values.at(events, i)
-        entries.push(DiagEntry { at: Values.numeric(get(event, "at")).to_i64(), event })
-    }
-    entries.sort_by { a, b => b.at.cmp(a.at) }
-    let sorted = arr()
-    for entry in entries { Values.push(sorted, entry.event) }
+    put(ActorState.sync_local(), "diagnostics:v1", host_json(events))
+    events.sort_by { a, b => b.at.cmp(a.at) }
     let body = obj()
-    put(body, "events", sorted)
+    put(body, "events", host_json(events))
     let headers = obj()
     setstr(headers, "cache-control", "private, no-store")
     Values.sync_response_json(body, int(200), headers)
 }
 
-priv fn apns_devices() -> i32 needs { Values, StorageRead } {
-    let devices = kv("apns")
-    if devices == 0 || devices == 1 { return arr() }
-    devices
+@derive(std.Json)
+priv struct ApnsDevice {
+    @std.Json(omit_empty: true) installation: str = "",
+    token: str,
+    @std.Json(omit_empty: true) registration: str = "",
+}
+
+priv fn apns_devices(stored: i32) -> Vec<ApnsDevice> needs { Values } {
+    if stored <= 1 { return Vec.new<ApnsDevice>() }
+    try { std.json.decode<Vec<ApnsDevice>>(json(stored))? }
+        catch { std.json.Bad { .. } => Vec.new<ApnsDevice>() }
+}
+
+priv enum ApnsChange {
+    Register { installation: str, token: str }, Unregister { installation: str }, Expired { registration: str },
+}
+
+priv fn apns_registration(move installation: str, move token: str, unregister: bool) -> Option<ApnsChange> {
+    if !uuid_shape(installation, false) { return .None }
+    if unregister { return .Some(.Unregister { installation }) }
+    if !apns_token_shape(token) { return .None }
+    .Some(.Register { installation, token })
+}
+
+// Reserve the new slot before drawing its registration UUID.
+priv fn apns_retained(devices: Vec<ApnsDevice>, change: ApnsChange) -> Option<Vec<ApnsDevice>> {
+    let next = Vec.new<ApnsDevice>()
+    for device in devices {
+        let keep = match change {
+            .Register { installation, token } => device.installation != installation && device.token != token,
+            .Unregister { installation } => device.installation != installation,
+            .Expired { registration } => device.registration != registration,
+        }
+        if keep { next.push(device.clone()) }
+    }
+    if change is .Register { .. } && next.len() >= 32 { return .None }
+    .Some(move next)
+}
+
+@derive(std.Json)
+priv struct ApnsProvider { team: str, kid: str, key: str, expires: f64 }
+
+priv fn apns_reusable(raw: str, provider: ApnsProvider, time: f64) -> bool {
+    let cached = try { std.json.decode<ApnsProvider>(raw)? } catch { std.json.Bad { .. } => return false }
+    cached.team == provider.team && cached.kid == provider.kid && cached.key == provider.key && cached.expires > time
 }
 
 priv fn apns_token() -> i32 needs { Values, Clock, Identity, ActorState, Environment, Schedule } {
@@ -110,29 +116,28 @@ priv fn apns_token() -> i32 needs { Values, Clock, Identity, ActorState, Environ
     let key = env("APNS_PRIVATE_KEY")
     if team.is_empty() || kid.is_empty() || key.is_empty() || env("APNS_TOPIC").is_empty() { return 0 }
     let local = ActorState.sync_local()
-    let cached = get(local, "apnsProvider")
     let time = now()
-    if cached != 0 && field(cached, "team") == team && field(cached, "kid") == kid &&
-        field(cached, "key") == key && Values.numeric(get(cached, "expires")) > time {
-        return Schedule.wait_settle(get(cached, "jwt"))
+    let provider = ApnsProvider { team, kid, key, expires: time + 3000000.0 }
+    let cached = get(local, "apnsJWT")
+    if cached != 0 && apns_reusable(field(local, "apnsProvider"), provider, time) {
+        return Schedule.wait_settle(cached)
     }
     let header = obj()
     setstr(header, "alg", "ES256")
-    setstr(header, "kid", kid)
+    setstr(header, "kid", provider.kid)
     let payload = obj()
-    setstr(payload, "iss", team)
+    setstr(payload, "iss", provider.team)
     put(payload, "iat", Values.number((time / 1000.0).to_u64().to_f64()))
-    // Publish before yielding so concurrent deliveries share one signature.
+    // Publish before yielding. Promise identity guards against late signing failures.
     let pending = Schedule.sync_deferred()
-    let entry = obj()
-    setstr(entry, "team", team)
-    setstr(entry, "kid", kid)
-    setstr(entry, "key", key)
-    put(entry, "expires", Values.number(time + 3000000.0))
-    put(entry, "jwt", get(pending, "promise"))
-    put(local, "apnsProvider", entry)
-    let jwt = Identity.wait_signJWT(js(key.replace("\\n", "\n")), header, payload)
-    if jwt <= 1 && yes(Values.sync_same(entry, get(local, "apnsProvider"))) { Values.remove(local, "apnsProvider") }
+    let promise = get(pending, "promise")
+    setstr(local, "apnsProvider", std.json.encode(provider))
+    put(local, "apnsJWT", promise)
+    let jwt = Identity.wait_signJWT(js(provider.key.replace("\\n", "\n")), header, payload)
+    if jwt <= 1 && yes(Values.sync_same(promise, get(local, "apnsJWT"))) {
+        Values.remove(local, "apnsProvider")
+        Values.remove(local, "apnsJWT")
+    }
     let _ = Schedule.sync_resolve(pending, if jwt <= 1 { 1 } else { jwt })
     jwt
 }
@@ -141,54 +146,45 @@ priv fn notifications_fetch(request: i32) -> i32 needs { Values, Clock, Entropy,
     if text(Values.sync_prop(request, js("method"))) != "POST" { return Values.sync_response(1, int(405), 0) }
     let body = Streams.wait_json(request)
     if body < 0 { return problem(400, "Invalid notification registration") }
-    let installation = get(body, "installation")
     let token = get(body, "token")
-    // Parsed JSON: only a string reads back as non-empty text. A null token unregisters.
-    let installation_id = text(installation)
-    let device_token = text(token)
-    if !uuid_shape(installation_id, false) || (token != 1 && !apns_token_shape(device_token)) {
-        return problem(400, "Invalid notification registration")
+    // Only JSON null unregisters; a missing or non-string token is invalid.
+    let change = apns_registration(field(body, "installation"), text(token), token == 1)
+        ?? return problem(400, "Invalid notification registration")
+    if change is .Register { .. } && apns_token() <= 1 { return problem(503, "Notifications unavailable") }
+    let stored = kv("apns")
+    if stored < 0 { return stored }
+    let next = apns_retained(apns_devices(stored), change) ?? return problem(409, "Too many devices")
+    if change is .Register { installation, token: value } {
+        next.push(ApnsDevice { installation, token: value, registration: uuid() })
     }
-    if token != 1 && apns_token() <= 1 { return problem(503, "Notifications unavailable") }
-    let devices = apns_devices()
-    if devices < 0 { return devices }
-    let next = arr()
-    for i in 0..Values.length(devices) {
-        let device = Values.at(devices, i)
-        if field(device, "installation") != installation_id && field(device, "token") != device_token {
-            Values.push(next, device)
-        }
-    }
-    if token != 1 {
-        if Values.length(next) >= 32 { return problem(409, "Too many devices") }
-        let device = obj()
-        put(device, "installation", installation)
-        put(device, "token", token)
-        put(device, "registration", Entropy.sync_uuid())
-        Values.push(next, device)
-    }
-    let saved = StorageWrite.sync_kv_put(js("apns"), next)
+    let saved = StorageWrite.sync_kv_put(js("apns"), host_json(next))
     if saved < 0 { return saved }
     Values.sync_response(1, int(204), 0)
 }
 
 // Read again after delivery: a replacement registration must survive an old rejection.
 priv fn apns_remove(registration: str) needs { Values, StorageRead, StorageWrite } {
-    let devices = apns_devices()
-    if devices < 0 { return }
-    let next = arr()
-    for i in 0..Values.length(devices) {
-        let device = Values.at(devices, i)
-        if field(device, "registration") != registration { Values.push(next, device) }
-    }
-    save("apns", next)
+    let stored = kv("apns")
+    if stored < 0 { return }
+    let next = apns_retained(apns_devices(stored), .Expired { registration: registration.clone() }) ?? return
+    save("apns", host_json(next))
+}
+
+priv fn apns_invalid(status: i32, reason: str) -> bool {
+    status == 410 || (status == 400 && reason == "BadDeviceToken")
+}
+
+priv fn apns_outcome(accepted: u64, count: u64) -> str {
+    if accepted == 0 { return "failed" }
+    if accepted == count { return "ok" }
+    "partial"
 }
 
 priv fn apns_deliver(threadId: str) -> str needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Environment, Schedule, Streams } {
-    let initial = apns_devices()
+    let initial = kv("apns")
     if initial < 0 { return "failed" }
     let topic = env("APNS_TOPIC")
-    if Values.length(initial) == 0 || topic.is_empty() { return "skipped" }
+    if apns_devices(initial).is_empty() || topic.is_empty() { return "skipped" }
     let jwt = apns_token()
     if jwt < 0 { return "failed" }
     if !yes(jwt) { return "skipped" }
@@ -208,36 +204,34 @@ priv fn apns_deliver(threadId: str) -> str needs { Values, Clock, Identity, Netw
     put(init, "headers", headers)
     setstr(init, "body", "{\"aps\":{\"alert\":{\"title\":\"Relay\",\"body\":\"A task is complete.\"},\"sound\":\"default\"}}")
     setstr(init, "redirect", "error")
-    let devices = apns_devices()
-    if devices < 0 { return "failed" }
-    let count = Values.length(devices)
-    if count == 0 { return "skipped" }
+    let stored = kv("apns")
+    if stored < 0 { return "failed" }
+    let devices = apns_devices(stored)
+    if devices.is_empty() { return "skipped" }
     let requests = arr()
-    for i in 0..count {
+    for device in devices {
         put(init, "signal", Clock.sync_timeout(int(10000)))
-        let token = field(Values.at(devices, i), "token")
+        let token = device.token
         let request = Values.sync_request(js("${base}${token}"), init)
         if request < 0 { return "failed" }
         Values.push(requests, request)
     }
     let results = Network.wait_fetchAllSettled(requests)
     if results < 0 { return "failed" }
-    let accepted: i32 = 0
-    for i in 0..count {
-        let reply = Values.at(results, i)
+    let accepted: u64 = 0
+    for i in 0..devices.len() {
+        let reply = Values.at(results, i.to_i32())
         if reply <= 1 { continue }
         if yes(Values.sync_prop(reply, js("ok"))) { accepted += 1; continue }
         let status = num(Values.sync_prop(reply, js("status")))
-        let invalid = status == 410
+        let reason: str = ""
         if status == 400 {
             let error = Streams.wait_json(reply)
-            invalid = error > 1 && field(error, "reason") == "BadDeviceToken"
+            if error > 1 { reason = field(error, "reason") }
         }
-        if invalid { apns_remove(field(Values.at(devices, i), "registration")) }
+        if apns_invalid(status, reason) { apns_remove(devices[i].registration) }
     }
-    if accepted == 0 { return "failed" }
-    if accepted == count { return "ok" }
-    "partial"
+    apns_outcome(accepted, devices.len())
 }
 
 priv fn notify_completion(threadId: str, assignment: i32 = 0) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Environment, Schedule, Streams } {

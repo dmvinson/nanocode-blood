@@ -8,17 +8,13 @@ priv fn ws_resume(request: i32) -> relay.domain.ResumeDecision needs { Values, A
 
 priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
     let edit = workspace_state()
-    let runs = get(edit.state, "runs")
-    let requests: i32 = 0
     let resumed = Vec.new<WsMove>()
     let deciding = false
     for i in 0..edit.actor.statuses.len() {
         if edit.actor.statuses[i] == .Waiting {
-            let task = Values.at(runs, i.to_i32())
-            let id = field(task, "id")
-            if requests == 0 { requests = get(mcp_snapshot(), "requests") }
-            let request = ws_find(requests, field(task, "requestId"))
-            if request == 0 { continue }
+            let id = edit.runs[i].id.clone()
+            let request = kv("mcp:request:${edit.runs[i].requestId}")
+            if request <= 1 { continue }
             // An uncertain marker is final only once no live decision owns it.
             match ws_resume(request) {
                 .Rearm => { deciding = true; continue },
@@ -31,37 +27,34 @@ priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, Storag
             setstr(saved, "toolResult", tool_output(field(request, "tool"), request))
             save("resume:$id", saved)
             drop_key("pending:$id")
-            let a = kv(id)
-            record("approval", field(request, "status"), a)
-            if get(a, "ledger") <= 1 { put(a, "ledger", get(a, "attempt")) }
-            put(a, "attempt", Entropy.sync_uuid())
-            put(a, "step", get(pending, "step"))
-            save(id, a)
-            record("resume", "queued", a)
-            Values.remove(task, "requestId")
-            resumed.push(WsMove { index: i, action: .Resume, attempt: field(a, "attempt") })
+            let a = ws_assignment(id)
+            record_sample("approval", field(request, "status"), a.id, a.attempt)
+            if a.ledger.is_empty() { a.ledger = a.attempt.clone() }
+            a.attempt = uuid()
+            a.step = .Some(num(get(pending, "step")).to_u64())
+            save(id, host_json(a))
+            record_sample("resume", "queued", a.id, a.attempt)
+            edit.runs[i].requestId = ""
+            resumed.push(WsMove { index: i, action: .Resume, attempt: a.attempt.clone() })
         }
     }
     if resumed.len() > 0 { ws_commit(mut edit, resumed) }
     let queued = ws_pending(edit)
-    let count = Values.length(queued).to_u64()
+    let count = queued.len()
     if count == 0 && !deciding { return 0 }
     // Arm redelivery before launching the batch. One failed RPC cannot stop the others.
     let alarm = Schedule.wait_alarm_set(Values.number(now() + 5000.0))
     if alarm < 0 { return alarm }
-    let calls = Vec.new<i32>()
-    let starts = Vec.new<f64>()
-    for i in 0..count {
-        let a = Values.at(queued, i.to_i32())
-        let args = arr()
-        Values.push(args, js("enqueue"))
-        Values.push(args, a)
-        starts.push(now())
-        calls.push(Dispatch.sync_rpc_start(js("RUNS"), get(a, "attempt"), args))
+    let calls = Vec.new<(i32, i32, f64)>()
+    for assignment in queued {
+        let a = host_json(assignment)
+        let args = rpc_args("enqueue", [a])
+        let start = now()
+        calls.push((Dispatch.sync_rpc_start(js("RUNS"), js(assignment.attempt), args), a, start))
     }
-    for i in 0..count {
-        let failed = calls[i] < 0 || Schedule.wait_settle(calls[i]) < 0
-        record("dispatch", if failed { "uncertain" } else { "ok" }, Values.at(queued, i.to_i32()), now() - starts[i])
+    for call in calls {
+        let failed = call.0 < 0 || Schedule.wait_settle(call.0) < 0
+        record("dispatch", if failed { "uncertain" } else { "ok" }, call.1, now() - call.2)
     }
     0
 }

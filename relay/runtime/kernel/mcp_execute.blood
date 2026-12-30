@@ -1,105 +1,121 @@
 namespace relay.kernel
 
-priv fn mcp_reply(request: i32) -> i32 needs { Values } {
-    let reply = obj()
-    Values.remove(request, "sequence")
-    put(reply, "request", request)
-    reply
+@derive(std.Json)
+priv struct McpReply { request: McpRequest }
+
+priv fn mcp_reply(move request: McpRequest) -> i32 needs { Values } {
+    request.sequence = .None
+    host_json(McpReply { request: move request })
 }
 
-priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    let memories = get(task, "memoryIds")
-    if memories <= 1 { memories = arr() }
-    if Values.length(memories) > 0 {
-        let context = context_for(workspace_state().state, field(task, "threadId"), field(task, "botId"))
-        if context < 0 || !mcp_subset(memories, get(context, "grants")) { return host_error("Memory access changed") }
+priv fn mcp_recover(saved: McpRequest, request: McpRequest, memories: Vec<str>) -> bool {
+    if saved.connectionId != request.connectionId || saved.botId != request.botId || saved.tool != request.tool { return false }
+    if saved.memoryIds is .Some(ids) {
+        for id in ids { if !memories.contains(id) { return false } }
     }
-    let deciding = field(cmd, "type") == "decide"
-    let request = obj()
-    if deciding {
-        request = kv("mcp:request:${field(cmd, "requestId")}")
-        if request <= 1 || text(Values.sync_typeof(get(cmd, "approve"))) != "boolean" {
-            return host_error("Not a pending request")
-        }
-    } else {
-        setstr(request, "id", uuid())
-        put(request, "connectionId", get(cmd, "connectionId"))
-        put(request, "botId", get(cmd, "botId"))
-        put(request, "tool", get(cmd, "tool"))
-        put(request, "args", get(cmd, "args"))
-        put(request, "memoryIds", memories)
-        setstr(request, "status", "pending")
+    mcp_equal(saved.args, request.args)
+}
+
+priv enum McpOperation {
+    Refresh,
+    Decide { request: str, approve: Option<bool> },
+    Call { bot: str, tool: str, args: Option<std.json.Value>, memories: Vec<str> },
+}
+
+priv fn mcp_invoke(op: McpOperation, bots: Vec<str>, target: i32, invocationKey: str, connection: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+    let approve: Option<bool> = .None
+    let missing = false
+    let request = match op {
+        .Refresh => return mcp_refresh(connection, target),
+        .Decide { request: key, approve: choice } => {
+            if choice is .None { return host_error("Not a pending request") }
+            approve = choice
+            mcp_decode<McpRequest>(kv("mcp:request:$key")) ?? return host_error("Not a pending request")
+        },
+        .Call { bot, tool, args, memories } => {
+            // Only direct bot threads can invoke MCP. Recheck after waiting for the queue.
+            if !memories.is_empty() {
+                let context = conversation(workspace_state().records, bot, bot)
+                if (memories.any { id => !context.grants.contains(id) }) { return host_error("Memory access changed") }
+            }
+            missing = args is .None
+            McpRequest { id: uuid(), connectionId: connection.clone(), botId: bot.clone(), tool: tool.clone(),
+                args: args.clone() ?? .Null, memoryIds: .Some(memories.clone()), status: .Pending }
+        },
     }
-    let id = field(request, "connectionId")
-    let bot = field(request, "botId")
-    let tool = field(request, "tool")
-    let args = get(request, "args")
-    let c = kv("mcp:connection:${id}")
-    if c <= 1 { return host_error("Connection not found") }
-    let grants = get(c, "grants")
-    let index = mcp_grant(grants, bot, tool)
-    let spec = mcp_tool(get(c, "tools"), tool)
-    let access = mcp_access(bots, bot, spec, grants, index)
-    let approve: Option<bool> = if deciding { .Some(yes(get(cmd, "approve"))) } else { .None }
-    let status = match mcp_admit(access, read_status<relay.domain.ApprovalStatus>(request), approve) {
+    let deciding = approve.is_some()
+    let id = request.connectionId.clone()
+    let .Some(c) = mcp_decode<McpConnection>(kv("mcp:connection:${id}")) else { return host_error("Connection not found") }
+    let access = mcp_access(bots, request.botId, request.tool, c)
+    request.status = match mcp_admit(access, .Some(request.status), approve) {
         .NotPending => { return host_error("Not a pending request") },
         .Denied => { return host_error("Tool access denied") },
         .Accept(next) => next,
     }
-    put(request, "status", parse(std.json.encode(status)))
     let ledger = "mcp:invocation:${invocationKey}"
     if !invocationKey.is_empty() {
         let prior = text(kv(ledger))
         if !prior.is_empty() {
-            let saved = kv("mcp:request:${prior}")
-            if field(saved, "connectionId") != id || field(saved, "botId") != bot || field(saved, "tool") != tool ||
-                !mcp_subset(get(saved, "memoryIds"), memories) || !yes(Values.sync_equal(get(saved, "args"), args)) {
-                return host_error("Invocation changed during recovery")
+            if mcp_decode<McpRequest>(kv("mcp:request:${prior}")) is .Some(saved) {
+                if mcp_recover(saved, request, request.memoryIds.clone() ?? []) { return mcp_reply(move saved) }
             }
-            return mcp_reply(saved)
+            return host_error("Invocation changed during recovery")
         }
     }
-    if args == 0 { return host_error("Invalid tool arguments") }
-    let valid = Values.sync_schema(get(spec, "inputSchema"), args)
+    let .Some(spec) = mcp_spec(c.tools, request.tool) else { return host_error("Tool access denied") }
+    if missing { return host_error("Invalid tool arguments") }
+    let valid = Values.sync_schema(host_json(spec.inputSchema), host_json(request.args))
     if valid < 0 || !yes(valid) { return host_error("Invalid tool arguments") }
     // Allocate once in the same synchronous storage batch as the first request write.
     if !deciding {
         let previous = kv("mcp:sequence")
-        let sequence = int(if previous > 1 { num(previous) + 1 } else { 1 })
-        save("mcp:sequence", sequence)
-        put(request, "sequence", sequence)
+        let sequence = if previous > 1 { num(previous) + 1 } else { 1 }
+        save("mcp:sequence", int(sequence))
+        request.sequence = .Some(sequence)
     }
-    if !invocationKey.is_empty() { save(ledger, get(request, "id")) }
-    let key = "mcp:request:${field(request, "id")}"
-    if status == .Uncertain {
+    if !invocationKey.is_empty() { save(ledger, js(request.id)) }
+    let key = "mcp:request:${request.id}"
+    if request.status == .Uncertain {
         // Commit the no-replay marker before dispatch. Only live HTTP setup is revocable.
-        save(key, request)
+        let wire = host_json(request)
+        save(key, wire)
         mcp_changed()
         let preparing = mcp_local("mcpPreparing")
-        if field(target, "type") == "http" { put(preparing, id, request) }
-        let result = mcp_transport(target, request)
+        if field(target, "type") == "http" { put(preparing, id, wire) }
+        let result = mcp_transport(target, wire)
+        if read_status<relay.domain.ApprovalStatus>(get(preparing, id)) == .Some(.Invalidated) {
+            let _ = mcp_step(mut request, .RevokePreparation)
+        }
         Values.remove(preparing, id)
         if result >= 0 {
-            put(request, "result", result)
-            let _ = mcp_step(request, .Received)
-        } else if access.tool == .ReadOnly { let _ = mcp_step(request, .ReadFailed) }
+            request.result = mcp_decode<std.json.Value>(result)
+            let _ = mcp_step(mut request, .Received)
+        } else if access.tool == .ReadOnly { let _ = mcp_step(mut request, .ReadFailed) }
     }
-    save(key, request)
+    save(key, host_json(request))
     mcp_changed()
-    mcp_reply(request)
+    mcp_reply(move request)
 }
 
-priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, task: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_execute(cmd: i32, bots: Vec<str>, redirectUri: str, invocationKey: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let kind = field(cmd, "type")
     if kind == "connect" || kind == "oauth.callback" {
-        let result = mcp_connect(cmd, redirectUri)
+        let result = if kind == "connect" { mcp_connect(cmd, redirectUri) } else { mcp_callback(field(cmd, "url")).0 }
         if result < 0 { return host_error("Could not connect to MCP server") }
         return result
     }
     if kind == "disconnect" || kind == "grant" { return mcp_permission(cmd, bots) }
-    if kind != "refresh" && kind != "call" && kind != "decide" { return host_error("Invalid MCP command") }
-    let id = if kind == "decide" { field(kv("mcp:request:${field(cmd, "requestId")}"), "connectionId") }
-        else { field(cmd, "connectionId") }
+    let op: McpOperation = match kind {
+        "refresh" => .Refresh,
+        "call" => .Call { bot: field(cmd, "botId"), tool: field(cmd, "tool"), args: mcp_decode<std.json.Value>(get(cmd, "args")), memories: [] },
+        "decide" => .Decide { request: field(cmd, "requestId"), approve: mcp_decode<bool>(get(cmd, "approve")) },
+        _ => return host_error("Invalid MCP command"),
+    }
+    let id = if op is .Decide { request, .. } { field(kv("mcp:request:$request"), "connectionId") } else { field(cmd, "connectionId") }
+    mcp_queue(id, op, bots, invocationKey)
+}
+
+priv fn mcp_queue(id: str, op: McpOperation, bots: Vec<str>, invocationKey: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     if id.is_empty() { return host_error("Unknown connection or request") }
 
     // Serialize token rotation per connection. Revocation never joins this queue.
@@ -110,8 +126,7 @@ priv fn mcp_execute(cmd: i32, bots: i32, redirectUri: str, invocationKey: str, t
     if previous > 1 { let _ = Schedule.wait_settle(get(previous, "promise")) }
     let target = kv("mcp:target:${id}")
     let reply = if !mcp_available(target) { host_error("Server unavailable in this workspace") } else {
-        let result = if kind == "refresh" { mcp_refresh(id, target) }
-            else { mcp_invoke(cmd, bots, target, invocationKey, task) }
+        let result = mcp_invoke(op, bots, target, invocationKey, id)
         // A refresh may succeed before an RPC fails. Never restore a disconnected target.
         if kv("mcp:connection:${id}") > 1 { save("mcp:target:${id}", target) }
         result

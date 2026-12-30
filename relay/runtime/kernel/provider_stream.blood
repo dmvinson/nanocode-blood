@@ -1,31 +1,33 @@
 namespace relay.kernel
 
-priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, body: i32) -> i32 needs { Values, Clock, Network, Dispatch, Streams } {
-    let label = provider_label(account)
-    let timeout = Clock.sync_timeout(int(120000))
-    let signal = Streams.sync_any(run.signal, timeout)
-    if yes(Streams.sync_aborted(signal)) { return host_error("Aborted") }
+priv fn provider_endpoint(account: Provider, token: str) -> (str, std.json.Value) {
     let url = match account {
         .Claude => "https://api.anthropic.com/v1/messages",
         .Zen => "https://opencode.ai/inference/openai/v1/chat/completions",
         .ChatGPT => "https://api.openai.com/v1/responses",
     }
-    let headers = obj()
+    let headers = std.json.object()
     if account == Provider.Claude {
-        put(headers, "x-api-key", token)
-        setstr(headers, "anthropic-version", "2023-06-01")
-    } else {
-        let bearer = text(token)
-        setstr(headers, "authorization", "Bearer ${bearer}")
-    }
-    setstr(headers, "content-type", "application/json")
-    setstr(headers, "accept", "text/event-stream")
+        headers.push("x-api-key", .Str(token.clone()))
+        headers.push("anthropic-version", .Str("2023-06-01"))
+    } else { headers.push("authorization", .Str("Bearer ${token}")) }
+    headers.push("content-type", .Str("application/json"))
+    headers.push("accept", .Str("text/event-stream"))
+    (move url, headers.finish())
+}
+
+priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, body: str) -> i32 needs { Values, Clock, Network, Dispatch, Streams } {
+    let label = provider_label(account)
+    let timeout = Clock.sync_timeout(int(120000))
+    let signal = Streams.sync_any(run.signal, timeout)
+    if yes(Streams.sync_aborted(signal)) { return host_error("Aborted") }
+    let (url, headers) = provider_endpoint(account, text(token))
     let init = obj()
     setstr(init, "method", "POST")
     setstr(init, "redirect", "manual")
     put(init, "signal", signal)
-    put(init, "headers", headers)
-    put(init, "body", Values.sync_stringify(body))
+    put(init, "headers", host_json(headers))
+    setstr(init, "body", body)
     let res = Network.wait_fetch(js(url), init)
     if res < 0 {
         if yes(Streams.sync_aborted(timeout)) && !yes(Streams.sync_aborted(run.signal)) { return host_error("${label} request timed out") }
@@ -36,7 +38,7 @@ priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: P
         let status = num(Values.sync_prop(res, js("status")))
         if status == 401 {
             if account != Provider.ChatGPT {
-                let rejected = rpc("CREDENTIALS", "chatgpt", "rejectKey", provider_args(js(provider_id(account)), token))
+                let rejected = rpc("CREDENTIALS", "chatgpt", "rejectKey", [js(provider_id(account)), token])
                 if rejected < 0 { return rejected }
             }
             return provider_reconnect(mut run, account)
@@ -90,7 +92,7 @@ priv fn provider_sse(mut run: ProviderRun, mut reply: ProviderReply, account: Pr
             first = false
             if line.len() == 0 { size = 0 }
             line.push(10)
-            let frames = tardigrade.model.sse_push(mut parser, text(Values.string(line)))
+            let frames = tardigrade.model.sse_push(mut parser, std.text.from_utf8_lossy(line))
             line = Vec.new<u8>()
             for j in 0..frames.len() {
                 if frames[j].data.is_empty() { continue }
@@ -100,7 +102,7 @@ priv fn provider_sse(mut run: ProviderRun, mut reply: ProviderReply, account: Pr
                 let raw: i32 = 0
                 for k in 0..deltas.len() {
                     let delta = deltas[k]
-                    let value = if !delta.text.contains("�") { js(delta.text) } else {
+                    let value = if !delta.text.contains("�") { 0 } else {
                         if raw == 0 { raw = parse(frames[j].data) }
                         match delta.source {
                             .Chat => get(raw, "delta"),
@@ -112,7 +114,7 @@ priv fn provider_sse(mut run: ProviderRun, mut reply: ProviderReply, account: Pr
                             .Zen { refusal } => get(get(Values.at(get(raw, "choices"), 0), "delta"), if refusal { "refusal" } else { "content" }),
                         }
                     }
-                    let sent = provider_delta(mut run, value)
+                    let sent = provider_delta(mut run, delta.text, false, value)
                     if sent < 0 { return sent }
                     if account == Provider.Zen && yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
                 }

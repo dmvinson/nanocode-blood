@@ -1,7 +1,52 @@
 namespace relay.kernel
 
+@derive(std.Json)
+priv struct ProviderMessage { role: str, text: str, bot: str = "" }
+
+@derive(std.Json)
+priv struct ProviderAttachment { name: str = "", @std.Json(rename: "type") mime: str, data: str = "" }
+
+@derive(std.Json)
+priv struct ProviderTool {
+    name: str, connectionId: str, connection: str = "", description: str = "",
+    inputSchema: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct ProviderInput {
+    @std.Json(default: true) bot: str,
+    @std.Json(default: true) prompt: str,
+    @std.Json(default: true) instructions: str,
+    @std.Json(default: true) model: str,
+    @std.Json(default: true) history: Vec<ProviderMessage>,
+    @std.Json(default: true) memories: Vec<std.json.Value>,
+    @std.Json(default: true) tools: Vec<ProviderTool>,
+    @std.Json(default: true) attachment: Option<ProviderAttachment>,
+    @std.Json(default: true) continuation: Option<str>,
+    @std.Json(default: true) toolResult: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ProviderTurn {
+    @std.Json(omit_empty: true) model: Option<str> = .None,
+    aliases: Vec<str>, history: Vec<std.json.Value>, seen: Vec<str>,
+    @std.Json(omit_empty: true) reads: Vec<str> = [],
+    @std.Json(omit_empty: true) pending: Option<str> = .None,
+}
+
+priv fn provider_json(source: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(source)? } catch { std.json.Bad { .. } => .Null }
+}
+
 priv struct ProviderGrant {
-    key: str, history: bool, name: str, connection: str, description: str, schema: str,
+    key: str, connection_id: str, name: str, connection: str, description: str, schema: str,
+}
+
+priv fn provider_grant(tool: ProviderTool) -> ProviderGrant {
+    let key = std.json.encode<Vec<str>>([tool.connectionId.clone(), tool.name.clone()])
+    let schema = if tool.inputSchema is .Some(value) { std.json.encode(value) } else { "" }
+    ProviderGrant { key: move key, connection_id: tool.connectionId.clone(), name: tool.name.clone(),
+        connection: tool.connection.clone(), description: tool.description.clone(), schema: move schema }
 }
 
 // A resume keeps the original slot numbers but can only bind current grants.
@@ -10,7 +55,7 @@ priv fn provider_tools(aliases: Vec<str>, grants: Vec<ProviderGrant>) -> Map<str
     for i in 0..aliases.len() {
         for j in 0..grants.len() {
             if grants[j].key != aliases[i] { continue }
-            let alias = if grants[j].history { grants[j].name.clone() } else { "mcp_${i}" }
+            let alias = if grants[j].connection_id == "relay:history" { grants[j].name.clone() } else { "mcp_${i}" }
             tools.insert(move alias, j)
             break
         }
@@ -19,25 +64,45 @@ priv fn provider_tools(aliases: Vec<str>, grants: Vec<ProviderGrant>) -> Map<str
 }
 
 // Only object keys are sorted. Arrays retain their order, including nested arrays.
-priv fn provider_sorted(value: i32) -> i32 needs { Values } {
-    if is_array(value) {
-        let items = arr()
-        for i in 0..Values.length(value) { Values.push(items, provider_sorted(Values.at(value, i))) }
-        return items
+priv fn provider_sorted(value: std.json.Value) -> std.json.Value {
+    // Dispatch uses IEEE-754 numbers, so 1, 1.0 and 1e0 identify the same call.
+    if value is .Number { .. } {
+        let .Some(n) = value.as_f64() else { return .Null }
+        return .Number(std.json.Number { text: if n == 0.0 { "0" } else { std.json.encode(n) } })
     }
-    if !is_object(value) { return value }
-    let keys = Values.sync_sort(Values.sync_keys(value))
-    let result = obj()
-    for i in 0..Values.length(keys) {
-        let key = text(Values.at(keys, i))
-        put(result, key, provider_sorted(get(value, key)))
+    if value is .List { items } {
+        let list = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { list.push(provider_sorted(items.get(i))) }
+        return .List(move list)
     }
-    result
+    let .Object { keys, .. } = value else { return value.clone() }
+    let ordered = Vec.new<str>()
+    for i in 0..keys.len() { ordered.push(keys.get(i).clone()) }
+    ordered.sort_by { a, b => a.cmp(b) }
+    let result = std.json.object()
+    for i in 0..ordered.len() {
+        if i > 0 && ordered[i - 1] == ordered[i] { continue }
+        result.push(ordered[i], provider_sorted(member(value, ordered[i])))
+    }
+    result.finish()
 }
 
-priv fn provider_result(history: i32, id: i32, value: i32) needs { Values } {
-    let result = tardigrade.agent.Message.Tool { call_id: text(id), output: text(value) }
-    Values.push(history, parse(tardigrade.model.openai_responses_encode_message(result)))
+priv fn provider_result(mut history: Vec<std.json.Value>, id: str, value: str) {
+    let result = tardigrade.agent.Message.Tool { call_id: id.clone(), output: value.clone() }
+    history.push(provider_json(tardigrade.model.openai_responses_encode_message(result)))
+}
+
+priv fn provider_record(mut seen: Vec<str>, tool: ProviderGrant, args: std.json.Value) -> relay.domain.ToolDecision {
+    let key = std.json.encode<Vec<std.json.Value>>([std.json.Value.Str(tool.key.clone()), provider_sorted(args)])
+    let duplicate = seen.contains(key)
+    // Older continuations may use a different object order or number spelling.
+    for i in 0..seen.len() {
+        if duplicate { break }
+        duplicate = std.json.encode(provider_sorted(provider_json(seen[i]))) == key
+    }
+    let decision = relay.domain.tool_call(tool.connection_id == "relay:history", seen.len().to_i32(), duplicate)
+    if decision is .Allow { seen.push(move key) }
+    decision
 }
 
 priv enum Proposal { Answer, Invoke { call: tardigrade.agent.ToolCall }, Reject { message: str } }
@@ -80,75 +145,70 @@ priv fn provider_proposal(reply: ProviderReply, label: str, prior: Vec<str>) -> 
     .Invoke { call: move call }
 }
 
-priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
-    let granted = get(input, "tools")
-    let grants = Vec.new<ProviderGrant>()
-    for i in 0..Values.length(granted) {
-        let tool = Values.at(granted, i)
-        grants.push(ProviderGrant {
-            key: json(provider_args(get(tool, "connectionId"), get(tool, "name"))),
-            history: field(tool, "connectionId") == "relay:history", name: field(tool, "name"),
-            connection: field(tool, "connection"), description: field(tool, "description"), schema: json(get(tool, "inputSchema")),
-        })
-    }
-    let model = if yes(get(input, "model")) { field(input, "model") } else { "gpt-6.3-astra" }
-    let turn = obj()
-    if get(input, "continuation") == 0 {
-        let aliases = arr()
-        for i in 0..grants.len() { Values.push(aliases, js(grants[i].key)) }
-        setstr(turn, "model", model)
-        put(turn, "aliases", aliases)
-        put(turn, "history", arr())
-        put(turn, "seen", arr())
-    } else {
-        turn = parse(field(input, "continuation"))
-        if !is_array(get(turn, "history")) || !is_array(get(turn, "aliases")) || !is_array(get(turn, "seen")) { return host_error("Invalid resume") }
-        let pinned = get(turn, "model") > 1
-        match relay.domain.continuation(pinned, model.contains(":"), yes(get(turn, "pending")),
-            is_string(get(input, "toolResult")), Values.length(get(turn, "seen"))) {
-            .Invalid => { return host_error("Invalid resume") }
-            .InvalidProvider => { return host_error("Invalid provider or model") }
+priv enum ProviderRoute { InvalidResume, InvalidModel, Ready { account: Provider, model: str } }
+
+priv fn provider_route(mut turn: ProviderTurn, input: ProviderInput, grants: Vec<ProviderGrant>) -> ProviderRoute {
+    let model = if input.model.is_empty() { "gpt-6.3-astra" } else { input.model.clone() }
+    if input.continuation is .Some(saved) {
+        turn = try { std.json.decode<ProviderTurn>(saved)? } catch { std.json.Bad { .. } => return .InvalidResume }
+        let id = turn.pending ?? ""
+        match relay.domain.continuation(turn.model.is_some(), model.contains(":"), !id.is_empty(), input.toolResult.is_some(), turn.seen.len().to_i32()) {
+            .Invalid => { return .InvalidResume }
+            .InvalidProvider => { return .InvalidModel }
             .Resume => {}
         }
-        if pinned { model = field(turn, "model") }
-        provider_result(get(turn, "history"), get(turn, "pending"), get(input, "toolResult"))
-        Values.remove(turn, "pending")
+        if turn.model is .Some(pinned) { model = pinned.clone() }
+        provider_result(mut turn.history, id, input.toolResult ?? "")
+        turn.pending = .None
+    } else {
+        turn.model = .Some(model.clone())
+        for i in 0..grants.len() { turn.aliases.push(grants[i].key.clone()) }
     }
-    let .Some(route) = relay.protocol.dispatch_model(model) else { return host_error("Invalid provider or model") }
+    let .Some(route) = relay.protocol.dispatch_model(model) else { return .InvalidModel }
     let account = match route.provider {
         "zen" => Provider.Zen, "anthropic" => Provider.Claude, "chatgpt" => Provider.ChatGPT,
-        _ => { return host_error("Invalid provider or model") }
+        _ => return .InvalidModel,
+    }
+    .Ready { account, model: route.model.clone() }
+}
+
+priv fn provider_account(mut run: ProviderRun, input: ProviderInput) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
+    let grants = Vec.new<ProviderGrant>()
+    for i in 0..input.tools.len() { grants.push(provider_grant(input.tools[i])) }
+    let turn = ProviderTurn { aliases: [], history: [], seen: [] }
+    let (account, model) = match provider_route(mut turn, input, grants) {
+        .InvalidResume => return host_error("Invalid resume"),
+        .InvalidModel => return host_error("Invalid provider or model"),
+        .Ready { account: selected, model: name } => (selected, name.clone()),
     }
     let label = provider_label(account)
-    let tools = provider_tools(text_list(get(turn, "aliases")), grants)
-    let history = get(turn, "history")
+    let tools = provider_tools(turn.aliases, grants)
     let prior = Vec.new<str>()
-    for i in 0..Values.length(history) { prior.push(field(Values.at(history, i), "call_id")) }
-    let messages = provider_messages(input)
-    if messages < 0 { return messages }
+    for i in 0..turn.history.len() { prior.push(string_field(turn.history[i], "call_id")) }
+    let .Some(messages) = provider_messages(input) else { return host_error("Unsupported attachment") }
     if !yes(Environment.sync_bound(js("CREDENTIALS"))) { return provider_reconnect(mut run, account) }
     let graph = tardigrade.Graph.new()
-    let program = provider_program(field(input, "bot"), field(input, "instructions"), tools, grants)
+    let program = provider_program(input.bot, input.instructions, tools, grants)
     let agent = tardigrade.agent.build_agent(mut graph, program)
-    let _ = graph.send(agent.messages, tardigrade.agent.Event.MessageReceived { text: field(input, "prompt") })
+    let _ = graph.send(agent.messages, tardigrade.agent.Event.MessageReceived { text: input.prompt.clone() })
     while true {
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
         let pending = graph.pending_effects()
         if pending.len() != 1 || pending[0].name != "model" { return host_error("Unexpected agent effect") }
         let inference = try { atoms.unpack<tardigrade.agent.ModelRequest>(pending[0].payload.view_of())? }
             catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid model request") }
-        let token = if account == Provider.ChatGPT { rpc("CREDENTIALS", "chatgpt", "accessToken", arr()) }
-            else { rpc("CREDENTIALS", "chatgpt", "apiKey", provider_args(js(provider_id(account)))) }
+        let token = if account == Provider.ChatGPT { rpc("CREDENTIALS", "chatgpt", "accessToken", []) }
+            else { rpc("CREDENTIALS", "chatgpt", "apiKey", [js(provider_id(account))]) }
         if token < 0 { return token }
         if !yes(token) { return provider_reconnect(mut run, account) }
-        let body = provider_body(account, js(route.model), inference, messages, history)
-        if body < 0 { return body }
+        let .Some(body) = provider_body(account, model, inference, messages, turn.history) else { return host_error("Claude request failed") }
         let reply = ProviderReply {}
-        let start = Values.length(run.fragments)
+        run.content = ""
+        run.escaped_step = ""
         let result = provider_step(mut run, mut reply, account, token, body)
         if result < 0 { return result }
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
-        let content = text(Values.sync_join(Values.sync_slice(run.fragments, int(start), 0), js("")))
+        let content = if run.escaped_step.is_empty() { run.content.clone() } else { provider_json("\"${run.escaped_step}\"").as_str() ?? "" }
         let proposed = match provider_proposal(reply, label, prior) {
             .Reject { message } => return host_error(message),
             .Answer => {
@@ -157,7 +217,6 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
             }
             .Invoke { call } => call.clone(),
         }
-        let id = js(proposed.id)
         let _ = graph.settle(pending[0].pos, agent.messages, tardigrade.agent.Event.ModelReturned {
             text: move content, tool_calls: [move proposed],
         })
@@ -165,32 +224,29 @@ priv fn provider_account(mut run: ProviderRun, input: i32) -> i32 needs { Values
         if effects.len() != 1 || effects[0].name != "tool" { return host_error("Unexpected tool effect") }
         let dispatch = try { atoms.unpack<tardigrade.agent.ToolRequest>(effects[0].payload.view_of())? }
             catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid tool request") }
-        let args = parse(dispatch.call.arg)
-        if !is_object(args) { return host_error("Invalid tool arguments") }
+        let args = provider_json(dispatch.call.arg)
+        if !args.is_object() { return host_error("Invalid tool arguments") }
         let .Some(slot) = tools.lookup(dispatch.call.name) else { return host_error("Invalid ${label} tool call") }
-        let tool = Values.at(granted, slot.to_i32())
-        let read = grants[slot].history
-        if read && get(turn, "reads") <= 1 { put(turn, "reads", arr()) }
-        let seen = get(turn, if read { "reads" } else { "seen" })
-        let key = json(provider_args(js(grants[slot].key), provider_sorted(args)))
-        match relay.domain.tool_call(read, Values.length(seen), text_list(seen).contains(key)) {
+        let tool = grants[slot]
+        let decision = if tool.connection_id == "relay:history" { provider_record(mut turn.reads, tool, args) }
+            else { provider_record(mut turn.seen, tool, args) }
+        match decision {
             .Limit => { return host_error("Tool call limit reached") }
             .Duplicate => { return host_error("Duplicate tool call") }
             .Allow => {}
         }
-        Values.push(seen, js(key))
-        provider_history(history, reply, account, dispatch.call, args, mut prior)
-        let request = provider_invoke(mut run, tool, args)
-        if request < 0 { return request }
-        if field(request, "status") == "pending" {
-            // The approval transfers ownership to Workspace. It resumes in a
-            // new assignment, never by dispatching the same command again.
-            let _ = graph.settle_only(effects[0].pos)
-            put(turn, "pending", id)
-            return provider_approval(mut run, tool, request, Values.sync_stringify(turn), reply.shown)
+        provider_history(mut turn.history, reply, account, dispatch.call, args, mut prior)
+        let value = match provider_invoke(mut run, tool, args) {
+            .Failed { error } => return error,
+            .Pending { id } => {
+                // Workspace resumes in a new assignment, never by dispatching again.
+                let _ = graph.settle_only(effects[0].pos)
+                turn.pending = .Some(dispatch.call.id.clone())
+                return provider_approval(mut run, tool, id, std.json.encode(turn), reply.shown)
+            }
+            .Returned { output } => output.clone(),
         }
-        let value = tool_output(field(tool, "name"), request)
-        provider_result(history, id, js(value))
+        provider_result(mut turn.history, dispatch.call.id, value)
         let _ = graph.settle(effects[0].pos, agent.messages, tardigrade.agent.Event.ToolReturned {
             call_id: dispatch.call.id.clone(), output: move value,
         })
