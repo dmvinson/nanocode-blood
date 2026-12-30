@@ -1,6 +1,46 @@
 import SwiftUI
-import UIKit
 import UserNotifications
+
+#if os(macOS)
+@MainActor @Observable final class CompletionAlerts {
+  private(set) var enabled = UserDefaults.standard.bool(forKey: "completionAlerts") {
+    didSet { UserDefaults.standard.set(enabled, forKey: "completionAlerts") }
+  }
+
+  func disable() {
+    enabled = false
+    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+  }
+
+  func toggle(model: Model) async {
+    if enabled { disable(); return }
+    let center = UNUserNotificationCenter.current()
+    do {
+      enabled = try await center.requestAuthorization(options: [.alert, .sound])
+      if !enabled { model.notice = "Allow notifications for Relay in System Settings." }
+    } catch { model.notice = error.localizedDescription }
+  }
+
+  func refresh() async {
+    guard enabled else { return }
+    let settings = await UNUserNotificationCenter.current().notificationSettings()
+    if settings.authorizationStatus == .denied { enabled = false }
+  }
+
+  func deliver(before: Any?, after: Any?) {
+    guard enabled, let before, let after,
+      let plan = try? clientStep("media", ["event": "snapshot", "enabled": enabled,
+        "focused": NSApp.isActive, "before": before, "after": after]),
+      plan["effect"] as? String == "notify", let body = plan["message"] as? String else { return }
+    let content = UNMutableNotificationContent()
+    content.title = "Relay"
+    content.body = body
+    content.sound = .default
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "completion", content: content, trigger: nil))
+  }
+}
+#else
+import UIKit
 
 @MainActor final class RelayAppDelegate: NSObject, UIApplicationDelegate, ObservableObject {
   @Published private(set) var enabled = UserDefaults.standard.bool(forKey: "completionAlerts")
@@ -109,3 +149,4 @@ struct NotificationSettings: View {
     }
   }
 }
+#endif

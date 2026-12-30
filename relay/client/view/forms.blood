@@ -152,6 +152,10 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
                 if blank && !req.attachment { return move result }
                 cmd.text = Option.Some(req.text.clone())
                 cmd.botId = result.recipient.clone()
+                // The Worker rejects over 16,000 UTF-16 units, so a retry from the outbox could never succeed.
+                let units = 0u64
+                for c in req.text.chars() { units += if c > 65535 { 2 } else { 1 } }
+                if units > 16000 { return FormsResult { notice: "Message too long" } }
             }
             if cmd.botId == "" { return FormsResult { notice: "Choose a bot" } }
             effect = FormsCapability.Send

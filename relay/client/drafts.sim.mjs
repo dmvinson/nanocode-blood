@@ -105,6 +105,41 @@ export function journey(step) {
   assert.equal(step({ event: 'enqueue', ...page.state(), intent, retry: true }).send, '')
 
   const photo = { ...intent, text: '', attached: true }
+  // A file-only composer must survive quota failure and tab reload. A retry
+  // belongs to its receipt, even with another attachment in the same room.
+  const attachment = { name: 'plan.txt', type: 'text/plain', data: btoa('first file') }
+  page.drafts.set(key, { attachment })
+  assert.ok(saveSnapshot(page.state(), tab))
+  page = reopen()
+  assert.deepEqual(page.drafts.get(key).attachment, attachment)
+  assert.ok(!JSON.stringify(page.state()).includes(attachment.data))
+  const upload = step({ event: 'enqueue', ...page.state(), composing: true, intent: photo })
+  assert.equal(upload.transfer, 'room')
+  full = true
+  assert.equal(saveEnqueue(page.state(), upload, tab), false)
+  assert.deepEqual(reopen().drafts.get(key).attachment, attachment)
+  full = false
+  assert.ok(saveEnqueue(page.state(), upload, tab))
+  page = reopen()
+  assert.equal(page.drafts.has(key), false)
+  assert.deepEqual(page.outbox.get('a').attachment, attachment)
+  const newer = { ...attachment, data: btoa('second file') }
+  const duplicate = JSON.parse(committed)
+  duplicate.pending.push([intent, 'a', true, newer])
+  committed = JSON.stringify(duplicate)
+  page = reopen()
+  assert.deepEqual(page.outbox.get('a').attachment, attachment)
+  assert.equal(page.drafts.has(key), false)
+  page.drafts.set(key, { attachment: newer })
+  const again = step({ ...page.state(), event: 'enqueue', retry: true, intent: page.outbox.get('a').command })
+  assert.equal(again.send, 'a')
+  assert.ok(saveEnqueue(page.state(), again, tab))
+  page = reopen()
+  assert.deepEqual(page.outbox.get('a').attachment, attachment)
+  assert.deepEqual(page.drafts.get(key).attachment, newer)
+  assert.equal(step({ event: 'enqueue', composing: true, outbox: [intent],
+    intent: { ...intent, attached: true, clientId: 'another' } }).send, 'another')
+
   const apple = { apple: true, composing: true, event: 'enqueue', intent: photo }
   const file = step(apple)
   check(file.transfer === 'room' && file.clear[0] === key, 'transfer attachment once')

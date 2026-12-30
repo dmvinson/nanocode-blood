@@ -181,6 +181,8 @@ struct WorkspaceSetup: View {
       Task {
         #if os(iOS)
           await notifications.signOut(model: model)
+        #else
+          model.alerts.disable()
         #endif
         SavedDrafts.clear()
         model.access.disconnect()

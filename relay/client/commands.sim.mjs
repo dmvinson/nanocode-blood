@@ -17,7 +17,8 @@ export async function exercise(world, view, record) {
   const { request, restart } = world
   let state = await request('state'), thread = 'scout', connection = '', tool = ''
   async function act(page, type, fields = {}, select = () => true) {
-    const screen = view({ state, thread, page, connection, tool })
+    const input = { state, thread, page, connection, tool }
+    const screen = view(input)
     const row = screen.rows.find(r => r.action.type === type && select(r))
     assert.ok(row, `${page} did not offer ${type}`)
     const { command, effect } = submit(state, row, { clientId: world.uuid(), ...fields })
@@ -27,7 +28,7 @@ export async function exercise(world, view, record) {
       state = await request('state')
     } else state = await request('command', command)
     assert.ok(state.revision > before, `${type} did not advance the workspace`)
-    record(type, state)
+    record(type, state, input)
   }
 
   await act('new', 'bot.create', { text: 'Guide', model: 'gpt-5' })
@@ -38,7 +39,7 @@ export async function exercise(world, view, record) {
   assert.equal(profile.effect, 'request')
   state = await request('command', profile.command)
   assert.equal(state.bots.find(b => b.id === bot.id).instructions, 'Plan day hikes.')
-  record(profile.command.type, state)
+  record(profile.command.type, state, { state, page: 'chat', thread: bot.id })
   await act('new', 'group.create', { text: 'Camp', members: ['scout', 'writer'] })
   const group = state.threads.at(-1)
   assert.deepEqual(group.botIds, ['scout', 'writer'])

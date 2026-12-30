@@ -5,7 +5,20 @@ import Network
 import SwiftUI
 
 extension Model {
-  func connectChatGPT() { access.connecting = true }
+  func connectChatGPT() {
+    #if RELAY_ACCESS
+      access.connecting = true
+    #else
+      connecting = true
+    #endif
+  }
+
+  fileprivate func credential(_ plan: [String: Any], body: [String: String]? = nil) async throws -> (Data, Int) {
+    guard plan["effect"] as? String == "request", let path = plan["path"] as? String,
+      let method = plan["method"] as? String else { throw URLError(.badURL) }
+    let (data, status) = try await request(path, method: method, command: body)
+    return (data, status ?? 0)
+  }
 }
 
 struct WorkspaceAccounts: View {
@@ -115,17 +128,9 @@ private struct AccountSection: View {
         let action = value == nil ? "remove" : "save"
         let plan = try clientStep("accounts", ["event": "credential", "action": action, "provider": providerID,
           "present": value?.isEmpty == false])
-        guard plan["effect"] as? String == "request", let path = plan["path"] as? String,
-          let url = URL(string: model.base + path) else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        request.httpMethod = plan["method"] as? String
-        if let value {
-          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-          request.httpBody = try JSONEncoder().encode(["key": value])
-        }
-        let (data, response) = try await model.access.data(for: request)
+        let (data, status) = try await model.credential(plan, body: value.map { ["key": $0] })
         let result = try clientStep("accounts", ["event": "changed", "action": action, "provider": providerID,
-          "status": (response as? HTTPURLResponse)?.statusCode ?? 0,
+          "status": status,
           "revoked": (try? JSONDecoder().decode([String: Bool].self, from: data))?["revoked"] == true])
         guard result["effect"] as? String != "failed" else { throw URLError(.badServerResponse) }
         await model.refreshCredential()
@@ -198,7 +203,7 @@ struct ChatGPTLogin: View {
       do {
         let plan = try clientStep("accounts", ["event": "credential", "action": "login"])
         guard let delay = plan["delay"] as? Int else { throw URLError(.badServerResponse) }
-        let (data, status) = try await post(plan, body: [:])
+        let (data, status) = try await model.credential(plan, body: [:])
         guard let url = try JSONDecoder().decode([String: URL].self, from: data)["url"],
           try clientStep("accounts", ["event": "login", "action": "login", "apple": true, "status": status, "present": true,
             "secure": url.scheme == "https", "trusted": url.host == "auth.openai.com"])["effect"] as? String == "authorize",
@@ -245,16 +250,6 @@ struct ChatGPTLogin: View {
     authorization = nil
   }
 
-  private func post(_ plan: [String: Any], body: [String: String]) async throws -> (Data, Int) {
-    guard let path = plan["path"] as? String, let url = URL(string: model.base + path) else { throw URLError(.badURL) }
-    var request = URLRequest(url: url)
-    request.httpMethod = plan["method"] as? String
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONEncoder().encode(body)
-    let (data, response) = try await model.access.data(for: request)
-    return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
-  }
-
   private func receive(_ connection: NWConnection, state: String, bytes: Data = Data()) {
     connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { chunk, _, done, error in
       Task { @MainActor in
@@ -273,7 +268,7 @@ struct ChatGPTLogin: View {
           let url = callback.string else { return connection.cancel() }
         finishing = true
         stop()
-        let response = try? await post(plan, body: ["url": url])
+        let response = try? await model.credential(plan, body: ["url": url])
         guard let next = try? clientStep("accounts", ["event": "login", "action": "callback",
           "apple": true, "status": response?.1 ?? 0]), let result = next["message"] as? String else {
           failure = true

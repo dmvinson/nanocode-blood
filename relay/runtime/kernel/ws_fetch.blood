@@ -80,6 +80,22 @@ priv fn workspace_fetch(request: i32) -> i32 needs { Host } {
     let url = Host.sync_url(Host.sync_prop(request, js("url")))
     let path = field(url, "pathname")
     let started = now()
+    if path == "/mcp-callback" {
+        let cmd = obj()
+        setstr(cmd, "type", "oauth.callback")
+        put(cmd, "url", get(url, "href"))
+        let result = mcp_connect(cmd, "")
+        record("mcp", if result < 0 { "failed" } else { "ok" }, 0, now() - started)
+        let headers = obj()
+        setstr(headers, "cache-control", "no-store")
+        setstr(headers, "referrer-policy", "no-referrer")
+        if yes(get(Host.sync_metadata(cmd), "native")) {
+            setstr(headers, "location", if result < 0 { "relay://mcp-callback?error=1" } else { "relay://mcp-callback" })
+        } else if result < 0 {
+            return Host.sync_response(js("Could not connect. Return to Relay and restart sign-in."), int(400), headers)
+        } else { setstr(headers, "location", "/#connections") }
+        return Host.sync_response(1, int(303), headers)
+    }
     if path == "/api/diagnostics" { return diagnostics_response() }
     if path == "/api/notifications" { return notifications_fetch(request) }
     if path == "/api/events" {

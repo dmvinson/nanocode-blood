@@ -38,7 +38,7 @@ Version 1 accepts a new order and short titles for Connections, Saved facts and 
 
 Open Apps → Connections and add the sample server. Set Scout's `weather` to Auto and `post_note` to Ask. Message Scout `weather Carmel` or `post note Meet at noon`. Review the exact arguments in Approvals. Results appear there after approval. The demo never contacts a real MCP server.
 
-In a live workspace use the web client to add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
+In a live workspace open Connections on web, iPhone or Mac. Add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. The workspace completes the exchange and returns you to the client that started it. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
 
 Each tool starts off for every bot. Only give Auto to trusted servers: the server supplies its own read-only hint. Other tools require a decision on every call. Refreshing a changed tool removes its grant. A bot can make up to six sequential MCP calls in its own DM. Groups inherit no MCP grants. Relay returns results to the selected provider, including after approval. If delivery is uncertain, check the remote service before repeating the action.
 

@@ -21,7 +21,10 @@ else
     output=$app/Contents/MacOS/Relay
 fi
 mode=$1
-set -- apple/Relay.swift
+set -- apple/Relay.swift ../ios/ChatGPTLogin.swift ../ios/ChatExtras.swift
+if [ "$mode" != sim ]; then
+    set -- "$@" ../ios/Notifications.swift
+fi
 if [ "$mode" = preview ]; then
     set -- "$@" -D RELAY_PREVIEW apple/Preview.swift
     sources() { find view -name '*.blood' -exec cksum {} +; cksum workspace.blood; }

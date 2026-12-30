@@ -130,7 +130,7 @@ const mappings = {
   decode64: method(
     construct('TextDecoder', literal('utf-8'), obj({ fatal: true })),
     'decode',
-    call('base64url.decode', 'a'),
+    call('Uint8Array.fromBase64', 'a'),
   ),
   match: method(construct('RegExp', 'b', 'c'), 'exec', 'a'),
   words: call('a.split', construct('RegExp', literal('\\s+'))),

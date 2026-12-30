@@ -1,4 +1,5 @@
 import { load, syncDecision, clientStep } from './view.mjs'
+import { composerMedia } from './media.mjs'
 import { saveEnqueue, saveSnapshot, restoreSnapshot, snapshot } from './storage.mjs'
 import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
@@ -105,27 +106,8 @@ function profile(bot) {
     label.append(field)
     editor.append(label)
   }
-  editor.append($('#modelSettings').content.cloneNode(true))
-  const { provider, model } = editor.elements
-  const saved = draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' })
-  provider.value = saved.provider
-  model.value = saved.model
-  function selectModels() {
-    const fields = clientStep('forms', { event: 'model', provider: provider.value })
-    const id = provider.value.slice(0, -1) || 'chatgpt'
-    const list = $(`#${id}-models`)
-    model.setAttribute('list', list.id)
-    model.required = fields.required
-    model.maxLength = fields.limit
-    model.placeholder = model.required ? `e.g. ${list.options[0].value}` : 'Default model'
-  }
-  selectModels()
+  modelFields(editor, draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' }))
   editor.oninput = () => drafts.set(key, Object.fromEntries(new FormData(editor)))
-  provider.onchange = () => {
-    model.value = ''
-    selectModels()
-    editor.oninput()
-  }
   editor.onsubmit = async (event) => {
     event.preventDefault()
     const sent = drafts.get(key)
@@ -142,9 +124,34 @@ function profile(bot) {
       $('#notice').textContent = done.notice
     }
   }
-  editor.append(el('button', 'primary', 'Save profile'))
+  const save = el('button', 'primary', 'Save profile')
+  save.dataset.command = 'bot.update'
+  editor.append(save)
   node.append(el('summary', '', bot.name), editor)
   return node
+}
+
+function modelFields(editor, saved) {
+  editor.append($('#modelSettings').content.cloneNode(true))
+  const { provider, model } = editor.elements
+  provider.value = saved.provider
+  model.value = saved.model
+  function selectModels() {
+    const fields = clientStep('forms', { event: 'model', provider: provider.value })
+    const id = provider.value.slice(0, -1) || 'chatgpt'
+    const list = $(`#${id}-models`)
+    model.setAttribute('list', list.id)
+    model.required = fields.required
+    model.maxLength = fields.limit
+    model.placeholder = model.required ? `e.g. ${list.options[0].value}` : 'Default model'
+  }
+  selectModels()
+  provider.onchange = () => {
+    model.value = ''
+    selectModels()
+    editor.oninput()
+  }
+  editor.onreset = () => queueMicrotask(selectModels)
 }
 
 function form(row, bots) {
@@ -158,11 +165,13 @@ function form(row, bots) {
   input.placeholder = input.ariaLabel = title
   input.value = drafts.get(key)?.text ?? row.detail
   let cost
-  input.oninput = () => {
-    drafts.set(key, { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent, members })
+  node.oninput = () => {
+    drafts.set(key, { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent, members,
+      provider: node.elements.provider?.value, model: node.elements.model?.value,
+      attachment: drafts.get(key)?.attachment })
     if (kind === 'compose') {
       saveChat()
-      if ($('#search').value) filter()
+      filter()
     }
   }
   input.required = kind !== 'editor'
@@ -173,9 +182,8 @@ function form(row, bots) {
       checkbox.type = 'checkbox'
       checkbox.value = bot.id
       checkbox.checked = members.includes(bot.id)
-      checkbox.onchange = () => {
+      checkbox.oninput = () => {
         members = clientStep('forms', { event: 'select', bots: ids, members, toggle: bot.id }).members
-        input.oninput()
       }
       label.prepend(checkbox)
       node.append(label)
@@ -194,12 +202,15 @@ function form(row, bots) {
     node.append(select)
   }
   node.append(input)
+  if (action.type === 'bot.create') {
+    node.classList.add('setup')
+    modelFields(node, drafts.get(key) ?? clientStep('forms', { event: 'model' }))
+  }
   if (kind === 'cost') {
     cost = el('input', '')
     Object.assign(cost, {
       type: 'number',
       value: drafts.get(key)?.amount ?? '',
-      oninput: input.oninput,
       step: '0.01',
       min: '0.01',
       required: true,
@@ -209,6 +220,7 @@ function form(row, bots) {
     node.append(cost)
   }
   const button = el('button', 'primary', kind === 'compose' ? '↑' : kind === 'editor' ? 'Save' : 'Add')
+  button.dataset.command = action.type
   if (kind === 'call') {
     button.textContent = title
     input.ariaLabel = `JSON arguments · ${title}`
@@ -216,6 +228,10 @@ function form(row, bots) {
   }
   if (kind === 'compose') {
     button.ariaLabel = 'Send'
+    composerMedia(node, input, button, () => drafts.get(key), attachment => {
+      drafts.set(key, { text: input.value, attachment })
+      if (!saveChat()) return 'Draft not saved. Enable browser storage or free up space.'
+    })
     input.onkeydown = (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault()
@@ -226,9 +242,12 @@ function form(row, bots) {
   node.append(button)
   node.onsubmit = async (e) => {
     e.preventDefault()
+    if (button.disabled) return
     const { command, effect, notice } = clientStep('forms', { event: 'submit', kind, action, busy,
+      attachment: !!drafts.get(key)?.attachment,
       text: input.value, amount: cost?.value, members, bots: ids, recipients,
-      recipient: node.querySelector('select')?.value, previous: drafts.get(key)?.intent,
+      provider: node.elements.provider?.value, model: node.elements.model?.value,
+      recipient: recipients.length > 1 ? node.querySelector('select').value : undefined, previous: drafts.get(key)?.intent,
       clientId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-') })
     if (notice) $('#notice').textContent = notice
     if (!command) return
@@ -236,9 +255,11 @@ function form(row, bots) {
     if (command.clientId)
       drafts.set(key, { text: input.value, amount: cost?.value, intent: command })
     const sent = drafts.get(key)
+    const known = page === 'new' ? state.threads.map(room => room.id) : []
     const accepted = await request(command, effect === 'mcp')
     const current = drafts.get(key)
     const done = clientStep('forms', { event: 'complete', kind, action, accepted, unchanged: current === sent,
+      page, known, rooms: page === 'new' ? state.threads.map(room => room.id) : [],
       clientId: command.clientId, currentId: current?.intent?.clientId })
     if (done.retire) delete current.intent
     if (done.clear) {
@@ -246,6 +267,7 @@ function form(row, bots) {
       // Sync can move or replace the submitting form before it returns.
       if (done.reset) document.getElementById(key)?.reset()
     }
+    if (done.open) location.hash = clientStep('navigation', { event: 'open', target: 'chat', key: done.open }).href
   }
   return node
 }
@@ -254,7 +276,10 @@ function widget(r, bots) {
   if (r.kind === 'profile') return profile(r.bot)
   if (r.kind === 'pending') {
     const { command, error, action } = r.entry
-    const bubble = el('div', 'mine pending', command.text ?? 'Retry run')
+    const bubble = command.text ? widget({ kind: 'mine', detail: command.text, action: {} }, bots)
+      : el('div', 'mine', command.text ?? 'Retry run')
+    bubble.classList.add('pending')
+    if (r.entry.attachment) bubble.append(el('small', '', r.entry.attachment.name))
     bubble.append(el('small', '', error || 'Sending…'))
     if (error) {
       const retry = el('button', '', 'Retry send')
@@ -281,6 +306,7 @@ function widget(r, bots) {
   if (kind === 'grant') {
     const label = el('label', kind, title)
     const menu = el('select', '')
+    menu.dataset.command = action.type
     menu.dataset.focusKey = JSON.stringify(action)
     menu.add(new Option('Off', 'off'))
     menu.add(new Option('Ask every time', 'ask'))
@@ -307,7 +333,10 @@ function widget(r, bots) {
     if (command) return request(command, effect === 'mcp')
     if (notice) $('#notice').textContent = notice
   }
-  if (action.type) node.onclick = () => submitAction()
+  if (action.type) {
+    node.dataset.command = action.type
+    node.onclick = () => submitAction()
+  }
   if (kind === 'thread') {
     node.dataset.focusKey = node.href
     node.ariaCurrent = String(selected)
@@ -361,6 +390,29 @@ function widget(r, bots) {
       }
     }
     text.append(copy)
+    if (page === 'chat') {
+      for (const [event, label] of [['quote', 'Quote'], ['edit', 'Edit as new']]) {
+        const button = el('button', 'copyMessage', label)
+        button.onclick = () => {
+          const input = $('.compose textarea')
+          input.value = clientStep('messages', { event, text: detail, draft: input.value }).value
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          input.focus()
+        }
+        text.append(button)
+      }
+      if (navigator.share) {
+        const share = el('button', 'copyMessage', 'Share')
+        share.onclick = async () => {
+          try {
+            await navigator.share({ text: clientStep('messages', { event: 'share', text: detail }).value })
+          } catch (error) {
+            if (error.name !== 'AbortError') $('#notice').textContent = 'Sharing unavailable. Copy the message instead.'
+          }
+        }
+        text.append(share)
+      }
+    }
   }
   node.append(text)
   return node
@@ -375,12 +427,16 @@ function sync(parent, rows, bots) {
     const token = JSON.stringify([row, needsBots ? bots.map(({ id, name }) => [id, name]) : null])
     const old = parent.children[i]
     if (old?.token === token) return
+    old?.cancelMedia?.('leave')
     const node = widget(row, bots)
     node.token = token
     if (old) old.replaceWith(node)
     else parent.append(node)
   })
-  while (parent.children.length > rows.length) parent.lastChild.remove()
+  while (parent.children.length > rows.length) {
+    parent.lastChild.cancelMedia?.('leave')
+    parent.lastChild.remove()
+  }
   // A row may move or disappear. Never transfer focus by its old list position.
   if (focusKey && !active.isConnected && document.activeElement === document.body)
     for (const control of parent.querySelectorAll('[data-focus-key]'))
@@ -397,7 +453,8 @@ function filter() {
   const query = $('#search').value.normalize()
   const { show, visible, snippets } = clientStep('navigation', {
     event: 'search', current: { page }, query, find: $('#find').value,
-    items: tiles.map(tile => ({ kind: tile.className, title: tile.textContent })),
+    items: tiles.map(tile => ({ kind: tile.className,
+      title: Array.from(tile.querySelector('.copy').children, part => part.textContent).join(' ').normalize() })),
     rooms: entries.map(entry => ({
       key: entry.threadId, title: entry.querySelector('b').textContent.normalize(),
       draft: drafts.get(`compose:${entry.threadId}`)?.text?.normalize(),
@@ -408,7 +465,8 @@ function filter() {
   })
   tiles.forEach((tile, i) => { tile.hidden = !show[i] })
   for (const [i, entry] of entries.entries()) {
-    const preview = snippets[i] || entry.preview
+    const draft = drafts.get(`compose:${entry.threadId}`)?.text
+    const preview = snippets[i] || (draft ? `Draft: ${draft}` : entry.preview)
     const span = entry.querySelector('.copy span')
     if (span.textContent !== preview) span.textContent = preview
     entry.hidden = !visible[i]
@@ -486,7 +544,7 @@ function renderOutbox() {
     for (const [key, entry] of outbox) {
       const { threadId, runId } = entry.command
       if ((threadId ?? state.runs.find((r) => r.id === runId)?.threadId) === thread)
-        visible.push({ kind: 'pending', key, entry })
+        visible.push({ kind: 'pending', key, entry: { ...entry, attachment: entry.attachment && { name: entry.attachment.name } } })
     }
   sync($('#outbox'), visible)
   filter()
@@ -521,18 +579,19 @@ async function send(action, input, retryId) {
   const clientId = retryId ?? crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
   const current = draftState()
   const queued = clientStep('drafts', { event: 'enqueue', ...current,
-    intent: { ...action, clientId }, retry: !!retryId, composing: !!input })
+    intent: { ...action, clientId, attached: !!input && current.media.files.has(action.threadId) }, retry: !!retryId, composing: !!input })
   const { send: key, clear } = queued
   if (!key) return
   if (!saveEnqueue(current, queued, window)) {
     $('#notice').textContent = 'Not sent. Enable browser storage or free up space, then try again.'
     return
   }
-  const entry = outbox.get(key) ?? { action, command: { ...action, clientId: key } }
+  const entry = outbox.get(key) ?? { action, command: { ...action, clientId: key }, attachment: current.media.files.get(queued.transfer) }
   for (const cleared of clear) {
-    entry.draftKey = cleared
+    if (!queued.transfer) entry.draftKey = cleared
     input.value = ''
     drafts.delete(cleared)
+    input.form.refreshMedia()
     input.focus()
   }
   entry.error = ''
@@ -541,7 +600,7 @@ async function send(action, input, retryId) {
   if (action.type === 'message.send') $('#scroll').scrollTop = $('#scroll').scrollHeight
   const start = performance.now()
   entry.trace ??= { run: uuid(entry.command.runId) }
-  const ok = await request(entry.command, false, entry.trace)
+  const ok = await request({ ...entry.command, attachment: entry.attachment }, false, entry.trace)
   if (!signedOut) record(action.type === 'run.retry' ? 'retry' : 'send', start, ok ? 'ok' : 'failed', entry.trace)
   const visible = action.threadId === thread && !!$('.compose')
   const plan = clientStep('drafts', { event: 'complete', ...draftState(), clientId: key,
@@ -613,6 +672,8 @@ async function request(command, mcp = false, trace = {}) {
     }
     if (plan.effect === 'signOut') {
       signedOut = true
+      setAlerts(false)
+      $('.compose')?.cancelMedia()
       clearDiagnostics()
       socket?.close()
       state = null
@@ -645,6 +706,19 @@ async function request(command, mcp = false, trace = {}) {
       const previous = state
       state = next
       try { render(trace) } catch (error) { state = previous; throw error }
+      if (previous && alerts.checked && !alerts.disabled) {
+        const unavailable = () => setAlerts(false, 'This browser couldn’t show an alert.')
+        try {
+          const alert = clientStep('media', { event: 'snapshot', enabled: alerts.checked, focused: document.hasFocus(),
+            before: previous.runs, after: next.runs })
+          if (Notification.permission !== 'granted') setAlerts(false, alertDenied)
+          else if (alert.effect === 'notify') {
+            const notification = new Notification('Relay', { body: alert.message, tag: 'relay-completion' })
+            notification.onerror = unavailable
+            notification.onclick = () => { window.focus(); notification.close() }
+          }
+        } catch { unavailable() }
+      }
     } else if (plan.effect !== 'accept') return false
     settleDrafts(decision)
     synced = true
@@ -721,7 +795,7 @@ async function checkRelease() {
     const evaluate = (refreshed, ok) => clientStep('transport', { event: 'release', release, next, status: response.status,
       lastTarget: last?.target, lastFrom: last?.from, refreshed, ok, idle, current: state?.revision,
       signedOut, refreshing, plan: decide(), busy, pending: !!outbox.size, hidden: document.hidden,
-      editing: !!$('dialog[open], input:focus, textarea:focus, select:focus, input:checked'),
+      editing: !!$('dialog[open], input:focus, textarea:focus, select:focus, input:checked, .media[data-active]'),
       searching: !!($('#search').value || $('#find').value), syncError: !!$('#syncError').textContent,
       notice: $('#notice').textContent, credential: !!$('form [name="credential"]'),
       drafts: Array.from(drafts, ([key, draft]) => ({ key, text: !!draft.text })) })
@@ -743,12 +817,58 @@ async function checkRelease() {
 $('#search').oninput = $('#find').oninput = filter
 onhashchange = () => render()
 const preferences = $('#preferences')
-$('#settings').onclick = () => preferences.showModal()
+const alerts = $('#completionAlerts')
+const alertHint = 'While this tab is open in the background. No task or reply text.'
+const alertDenied = 'Allow notifications in your browser settings.'
+function setAlerts(enabled, hint = alertHint) {
+  alerts.checked = enabled
+  $('#alertStatus').textContent = hint
+  try { sessionStorage.setItem('relay.completionAlerts', String(enabled)) } catch { /* This page only. */ }
+}
+if (window.isSecureContext && typeof window.Notification?.requestPermission === 'function') {
+  $('#alertSetting').hidden = false
+  $('#alertStatus').textContent = alertHint
+  try {
+    alerts.checked = Notification.permission === 'granted' && sessionStorage.getItem('relay.completionAlerts') === 'true'
+  } catch { alerts.checked = false }
+  alerts.onchange = async () => {
+    if (!alerts.checked) return setAlerts(false)
+    alerts.disabled = true
+    try {
+      const allowed = await Notification.requestPermission() === 'granted'
+      setAlerts(allowed && !signedOut, allowed ? alertHint : alertDenied)
+    } catch {
+      setAlerts(false, 'This browser couldn’t enable alerts.')
+    } finally { alerts.disabled = false }
+  }
+}
+$('#settings').onclick = () => {
+  if (alerts.checked && Notification.permission !== 'granted') setAlerts(false, alertDenied)
+  preferences.showModal()
+}
 $('#closeSettings').onclick = () => preferences.close()
 preferences.onclick = event => {
   if (event.target.closest('a')) preferences.close()
 }
 preferences.onclose = () => { preferences.querySelector('details').open = false }
+preferences.addEventListener('toggle', () => {
+  if (preferences.open && !signedOut && $('#connection').hidden) checkAccounts()
+})
+// Both Worker and standalone deployments use Access over HTTPS. The HTTP demo has no session.
+$('#signOut').hidden = location.protocol !== 'https:'
+$('#signOut').onclick = () => {
+  if (!confirm('Sign out of all apps in this Cloudflare Access session? Unsent Relay drafts in this tab will be lost.')) return
+  if (clientStep('accounts', { event: 'workspace', action: 'logout' }).effect !== 'discard') return
+  $('.compose')?.cancelMedia()
+  setAlerts(false)
+  drafts.clear()
+  outbox.clear()
+  if (!saveChat()) alert('Couldn’t clear saved drafts. Close this tab after signing out.')
+  signedOut = true
+  socket?.close()
+  clearDiagnostics()
+  location.replace('/cdn-cgi/access/logout')
+}
 async function checkAccounts() {
   const authStart = performance.now()
   try {
@@ -771,6 +891,10 @@ try {
   subscribe()
   refresh()
   window.addEventListener('online', refresh)
+  window.addEventListener('pagehide', () => $('.compose')?.cancelMedia('leave'))
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) $('.compose')?.cancelMedia('leave')
+  })
   setInterval(checkRelease, clientStep('transport', { event: 'check', hostname: location.hostname }).ms)
   document.addEventListener('visibilitychange', checkRelease)
 } catch (error) {

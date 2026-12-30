@@ -7,7 +7,7 @@ export function journey(step) {
   const attachment = step(file, 'attach')
   assert.equal(attachment.mime, 'text/plain')
   assert.equal(attachment.name, file.name)
-  for (const invalid of [{ bytes: read.limit }, { bytes: 0 }, { utf8: false }, { nul: true }]) {
+  for (const invalid of [{ bytes: read.limit }, { bytes: 0 }, { utf8: false }, { nul: true }, { name: ' ' }, { nameUnits: 256 }]) {
     const result = step({ ...file, ...invalid })
     assert.equal(result.effect, 'none')
     assert.ok(result.message)
@@ -63,6 +63,8 @@ export function journey(step) {
   }
   assert.match(dictate('start').message, /On-device/)
   dictate('start', { available: true })
+  assert.match(dictate('speech', { failed: true }, 'release').message, /On-device/)
+  dictate('start', { available: true })
   assert.match(dictate('speech', { restricted: true }).message, /restricted/)
   dictate('start', { available: true })
   dictate('speech', { allowed: true })
@@ -95,12 +97,27 @@ export function journey(step) {
   listen()
   assert.equal(dictate('result', { text: 'done', final: true }).draft, 'done')
   assert.equal(dictate('timeout').effect, 'none')
+  session = 'interrupted-finalization'
+  listen()
+  dictate('result', { text: 'partial' })
+  dictate('stop')
+  assert.equal(dictate('result', { failed: true, draft: 'edited' }, 'insert').draft, 'edited partial')
+  dictate('timeout', {}, 'none')
 
   step({ event: 'enable' }, 'authorize')
   assert.match(step({ event: 'authorization', current: true }, 'message').message, /Settings/)
   assert.equal(step({ event: 'authorization', allowed: true, current: false }).effect, 'none')
   step({ event: 'authorization', allowed: true, current: true }, 'enable')
   const on = { enabled: true, current: true }
+  const running = { id: 'one', status: 'running' }
+  const done = { ...running, status: 'completed', text: 'private' }
+  const other = { id: 'two', status: 'completed' }
+  const snapshot = { event: 'snapshot', enabled: true, before: [running], after: [done] }
+  assert.equal(step(snapshot, 'notify').message, 'A task is complete.')
+  step({ ...snapshot, before: [], after: [done, other] }, 'notify')
+  for (const facts of [{ focused: true }, { enabled: false },
+    { before: [done, other], after: [other, done] }, { after: [{ ...running, status: 'failed' }] }])
+    step({ ...snapshot, ...facts }, 'none')
   assert.match(step({ event: 'registrationError', ...on }).message, /retry/)
   step({ event: 'token', ...on }, 'upload')
   assert.match(step({ event: 'response', ...on, status: 500 }).message, /unavailable/)

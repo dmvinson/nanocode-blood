@@ -42,6 +42,7 @@ strong,
 .message,
 .thread,
 form,
+#alertSetting,
 .check,
 .choice,
 .card,
@@ -120,9 +121,17 @@ aside > a,
   padding: 0 8px 10px;
   overflow: auto;
 }
-#preferences > a, #preferences summary {
+#preferences > a, #preferences summary, #alertSetting, #signOut {
   cursor: pointer;
   padding: 12px 16px;
+}
+#signOut {
+  color: #ff9999;
+  text-align: left;
+}
+#alertStatus {
+  display: block;
+  color: var(--muted);
 }
 #preferences details {
   border-top: var(--line);
@@ -376,6 +385,8 @@ select {
   margin-left: auto;
 }
 .compose {
+  flex-wrap: wrap;
+  gap: 6px;
   background: #161616;
   border: 1px solid #383838;
   border-radius: 12px;
@@ -411,6 +422,31 @@ textarea {
   width: 36px;
   height: 36px;
 }
+.compose .media {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #bbb;
+}
+.media button {
+  flex: none;
+  width: auto;
+  height: 34px;
+  padding: 0 12px;
+  font-size: inherit;
+  background: #262626;
+  border-radius: 8px;
+  color: #eee;
+}
+.media button:hover { background: #383838; }
+.media span {
+  overflow-wrap: anywhere;
+  max-height: 4.5em;
+  overflow: auto;
+}
+.compose button:disabled { opacity: .45; cursor: default; }
 .library .bar,
 .library #rows {
   width: min(100% - 56px, 740px);
@@ -645,6 +681,12 @@ form:not(.compose) {
 }
 .group {
   flex-wrap: wrap;
+}
+.group > input:not([type='checkbox']) {
+  flex-basis: 12em;
+}
+.group label {
+  overflow-wrap: anywhere;
 }
 .editor {
   flex-direction: column;

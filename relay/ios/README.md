@@ -34,8 +34,9 @@ Enter your email and the one-time PIN. After canceling or disconnecting, tap Sig
 Check the browser hostname before entering credentials. When Access returns to the
 workspace root, Relay saves the workspace cookie in the device-only Keychain. It restores
 the session across launches until expiry, server rejection or Disconnect. It never saves
-the PIN. The MCP setup link opens separately
-in the system browser and may require its own sign-in.
+the PIN. Add MCP servers in Settings → Connections. OAuth opens a system consent
+sheet and returns to Relay. Cloudflare Access may ask you to sign in again in
+that sheet because the app's Keychain session is separate from Safari's.
 
 ## Completion alerts
 

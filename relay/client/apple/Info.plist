@@ -5,6 +5,8 @@
 <key>CFBundleName</key><string>Relay</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>NSMicrophoneUsageDescription</key><string>Dictate a message to your bot.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Turn your voice into an editable message on this device.</string>
 <key>UILaunchScreen</key><dict/>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>

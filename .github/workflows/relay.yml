@@ -62,6 +62,21 @@ jobs:
               bun provider/fake-sim.mjs "$start"
               bun run campaign --start "$start" --seeds 1000 ;;
           esac
+      - name: Check Chromium controls against Blood replay
+        if: matrix.suite == 'core'
+        run: |
+          curl -fsSL https://github.com/vercel-labs/agent-browser/releases/download/v0.38.1/agent-browser-linux-x64 -o "$RUNNER_TEMP/agent-browser"
+          echo "5100149a1903211c889de4e545bf36d90803740cea4f99aa22651649f9205ea1  $RUNNER_TEMP/agent-browser" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/agent-browser"
+          export AGENT_BROWSER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          PATH="$RUNNER_TEMP:$PATH" bun client/browser-parity.mjs
+      - uses: actions/upload-artifact@v4
+        if: matrix.suite == 'core'
+        with:
+          name: relay-controls
+          path: relay/client/.blood/controls.json
+          include-hidden-files: true
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -71,3 +86,26 @@ jobs:
             relay/campaign-*.json
             relay/history-*.json
             relay/concurrent-*.json
+  apple-controls:
+    needs: relay
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-controls
+          path: relay/client/.blood
+      - name: Check iPhone and Mac controls against the same replay
+        working-directory: relay/ios
+        run: |
+          brew install xcodegen
+          dest="$RUNNER_TEMP/blood"
+          mkdir -p "$dest"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz -o "$dest/compiler.tar.gz"
+          echo "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  $dest/compiler.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$dest/compiler.tar.gz" -C "$dest"
+          PATH="$dest:$PATH" sh archive.sh parity
+          phone=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcodebuild test -quiet -scheme Relay -destination "platform=iOS Simulator,id=$phone" BLOOD="$dest/blood"
+          xcodebuild test -quiet -scheme RelayMac -destination 'platform=macOS,arch=arm64' BLOOD="$dest/blood"

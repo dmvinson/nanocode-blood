@@ -132,12 +132,10 @@ priv fn nav_search(req: NavRequest) -> NavResult {
                 let draft = nav_snippet(room.draft, "", query, true)
                 if draft != "" { snippet = "Draft: $draft" }
                 visible = visible || draft != "" || nav_fold(room.title).contains(query)
-            } else if req.platform == "mac" {
-                let draft = if room.draftIndex == "" { room.draft } else { room.draftIndex }
-                visible = visible || nav_fold(draft).contains(standard) || nav_fold("${room.title}${room.detail}").contains(query)
             } else {
-                visible = visible || nav_fold(room.draft).contains(query) || nav_fold(room.title).contains(query) ||
-                    (room.active && nav_fold(room.detail).contains(query))
+                let draft = if room.draftIndex == "" { room.draft } else { room.draftIndex }
+                visible = visible || nav_fold(draft).contains(standard) || nav_fold(room.title).contains(query) ||
+                    ((room.active || req.platform == "mac") && nav_fold(room.detail).contains(query))
             }
         }
         result.visible.push(visible)

@@ -7,6 +7,8 @@ targets:
     sources:
       - Workspace.swift
       - ChatGPTLogin.swift
+      - ChatExtras.swift
+      - Notifications.swift
       - ../client/apple/Relay.swift
       - ../client/web/coast.png
     info:
@@ -16,6 +18,12 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSMicrophoneUsageDescription: Dictate a message to your bot.
+        NSSpeechRecognitionUsageDescription: Turn your voice into an editable message on this Mac.
+    entitlements:
+      path: Relay.xcodeproj/Mac.entitlements
+      properties:
+        com.apple.security.device.audio-input: true
     settings:
       base:
         PRODUCT_NAME: Relay

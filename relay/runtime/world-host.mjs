@@ -126,13 +126,17 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
     await drain()
     return true
   }
-  async function request(path, body, status = 200, headers = {}) {
+  async function exchange(path, body, headers = {}) {
     check(!stopped, 'stopped world')
-    const response = await worker.fetch(new Request(`http://localhost/api/${path}`, {
+    const response = await worker.fetch(new Request(`http://localhost${path}`, {
       headers: { authorization: `Bearer ${env.LOCAL_TOKEN}`, 'content-type': 'application/json', ...headers },
       method: body ? 'POST' : 'GET', body: JSON.stringify(body),
     }), env)
     await drain()
+    return response
+  }
+  async function request(path, body, status = 200, headers = {}) {
+    const response = await exchange(`/api/${path}`, body, headers)
     check(response.status === status, `${path.split('?')[0]} status ${status} expected`)
     if (status === 101) return response.webSocket
     if (status !== 204) return response.json()
@@ -180,7 +184,7 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
   })
   if (saved) for (const [id, snapshot] of saved.runs) runs.set(id, { ctx: actor(snapshot) })
   boot()
-  return { request, restart, crash, advance, tick, drain, dropped, inbox, uuid, evidence,
+  return { request, exchange, restart, crash, advance, tick, drain, dropped, inbox, uuid, evidence,
     get workspace() { return workspace },
     get runContexts() { return [...runs.values()].map(run => run.ctx) },
     get pushes() { return pushes }, failAlarms(n) { alarmFailures = n },

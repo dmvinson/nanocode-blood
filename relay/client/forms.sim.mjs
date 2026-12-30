@@ -36,6 +36,12 @@ export function journey(step, view) {
   const restored = submit({ ...row('chat', 'compose', 'team'), recipient, attachment: true })
   assert.equal(restored.command.botId, 'scout')
   assert.equal(restored.command.text, '')
+  // The Worker accepts at most 16,000 UTF-16 units; a tree is two.
+  for (const text of ['a'.repeat(16000), '🌲'.repeat(8000)]) {
+    assert.equal(submit({ ...compose, text }).command.text, text)
+    const over = submit({ ...compose, text: text + 'a', attachment: true }, 'none')
+    assert.equal(over.notice, 'Message too long')
+  }
   const starter = row('chat', 'button')
   assert.deepEqual(submit(starter).command, starter.action)
   assert.equal(submit(starter).effect, 'send')

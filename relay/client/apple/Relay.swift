@@ -1,3 +1,5 @@
+import AuthenticationServices
+import PhotosUI
 import SwiftUI
 
 struct Bot: Decodable, Identifiable {
@@ -54,6 +56,7 @@ struct Row: Decodable {
   let action: [String: Argument]
   let recipients: [String]
   var command: [String: Any] { action.mapValues(\.value) }
+  var controlID: String { command["type"] as? String ?? kind }
   var appIcon: String {
     ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield",
      "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass", "notes": "book"][target] ?? "square"
@@ -160,13 +163,13 @@ private struct Diagnostic: Decodable {
     if localEvents.count > 128 { localEvents.removeLast() }
   }
 
-  private func request(_ path: String, command: [String: Any]? = nil) async throws -> (Data, Int?) {
+  func request(_ path: String, method: String? = nil, command: [String: Any]? = nil) async throws -> (Data, Int?) {
     guard let url = URL(string: base + path),
       url.scheme == "https" || ["localhost", "127.0.0.1"].contains(url.host)
     else { throw URLError(.badURL) }
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    req.httpMethod = method ?? (command == nil ? "GET" : "POST")
     if let command {
-      req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONSerialization.data(withJSONObject: command)
     }
@@ -186,22 +189,25 @@ private struct Diagnostic: Decodable {
     guard let path = try clientStep("debug", ["event": "refresh"])["path"] as? String else { throw URLError(.badURL) }
     let (data, code) = try await request(path)
     let plan = try clientStep("debug", ["event": "response", "status": code ?? 0, "cancelled": Task.isCancelled])
-    if plan["effect"] as? String == "clear" { localEvents.removeAll() }
+    if plan["effect"] as? String == "clear" {
+      localEvents.removeAll()
+      throw URLError(.userAuthenticationRequired)
+    }
     guard plan["effect"] as? String == "show" else { throw URLError(.badServerResponse) }
     return try JSONDecoder().decode(Feed.self, from: data).events.prefix(128).filter { event in
       (event.ms ?? 0) >= 0
         && [event.run, event.attempt].compactMap { $0 }.allSatisfy { Diagnostic.id($0.uuidString) != nil }
     }
   }
+  struct Credentials: Decodable {
+    let connected, zen, anthropic: Bool
+    let local: Bool?
+  }
+  var credentials: Credentials?
+  var showingAccounts = false
   #if RELAY_ACCESS
     let access: WorkspaceAccess
     var base: String { access.origin.absoluteString }
-    struct Credentials: Decodable {
-      let connected, zen, anthropic: Bool
-      let local: Bool?
-    }
-    var credentials: Credentials?
-    var showingAccounts = false
     init(access: WorkspaceAccess) {
       self.access = access
       let source = SavedDrafts.load()
@@ -214,26 +220,27 @@ private struct Diagnostic: Decodable {
       changingDrafts = false
       open(page)
     }
-    func refreshCredential() async {
-      let start = ContinuousClock.now
-      if let check = try? clientStep("accounts", ["event": "credential", "action": "check"]),
-        let path = check["path"] as? String, let (data, code) = try? await request(path),
-        let plan = try? clientStep("accounts", ["event": "settings", "status": code ?? 0]),
-        plan["effect"] as? String == "show",
-        let status = try? JSONDecoder().decode(Credentials.self, from: data) {
-        credentials = status
-        record(.auth, start, true)
-      } else if !Task.isCancelled {
-        credentials = nil
-        record(.auth, start, false)
-      }
-    }
   #else
     let base = ProcessInfo.processInfo.environment["RELAY_URL"] ?? "http://localhost:8787"
+    var connecting = false
     init() { open(page) }
   #endif
+  func refreshCredential() async {
+    let start = ContinuousClock.now
+    if let check = try? clientStep("accounts", ["event": "credential", "action": "check"]),
+      let path = check["path"] as? String, let (data, code) = try? await request(path),
+      let plan = try? clientStep("accounts", ["event": "settings", "status": code ?? 0]),
+      plan["effect"] as? String == "show",
+      let status = try? JSONDecoder().decode(Credentials.self, from: data) {
+      credentials = status
+      record(.auth, start, true)
+    } else if !Task.isCancelled {
+      credentials = nil
+      record(.auth, start, false)
+    }
+  }
   private var state: [String: Any] = [:]
-  private var busy = false
+  private(set) var busy = false
   var screen: Screen?
   var page = ProcessInfo.processInfo.environment["RELAY_PAGE"] ?? "chat"
   var thread = "scout"
@@ -325,6 +332,7 @@ private struct Diagnostic: Decodable {
     private let platform = "ios"
   #else
     private let platform = "mac"
+    let alerts = CompletionAlerts()
   #endif
   func filtered(_ screen: Screen) -> (rooms: [Row], matches: [String: String], rows: [Row]) {
     guard !search.isEmpty || !appSearch.isEmpty else { return (screen.inbox, [:], screen.rows) }
@@ -350,7 +358,10 @@ private struct Diagnostic: Decodable {
       "event": "search", "platform": platform, "current": ["page": page],
       "query": search.precomposedStringWithCanonicalMapping, "queryIndex": index(search),
       "rooms": rooms, "messages": messages, "find": appSearch.precomposedStringWithCanonicalMapping,
-      "items": screen.rows.map { ["kind": $0.kind, "title": $0.title.precomposedStringWithCanonicalMapping] },
+      "items": screen.rows.map { row in
+        let label = page == "apps" ? "\(row.title) \(row.detail)" : row.title
+        return ["kind": row.kind, "title": label.precomposedStringWithCanonicalMapping]
+      },
     ]), let visible = result["visible"] as? [Bool], let snippets = result["snippets"] as? [String],
       let show = result["show"] as? [Bool] else { return (screen.inbox, [:], screen.rows) }
     var matches: [String: String] = [:]
@@ -454,7 +465,8 @@ private struct Diagnostic: Decodable {
     return Diagnostic.id(try? clientStep("debug", input)["run"])
   }
 
-  @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false) async -> Bool {
+  @discardableResult func sync(_ command: [String: Any]? = nil, mcp: Bool = false,
+                               authorize: ((URL) -> Void)? = nil) async -> Bool {
     let type = command?["type"] as? String ?? ""
     let current = state["revision"] as? Int ?? -1
     guard let begin = try? clientStep("transport", ["event": "begin", "apple": true, "signedOut": signedOut,
@@ -510,8 +522,18 @@ private struct Diagnostic: Decodable {
         plan = try response(body: true, message: message ?? "")
       case "refresh":
         feedback(plan)
-        navigate(["event": "completed", "target": type])
-        await sync()
+        if let authorize {
+          struct Authorization: Decodable { let authorizeUrl: URL }
+          guard let url = try? JSONDecoder().decode(Authorization.self, from: data).authorizeUrl,
+            url.scheme == "https", url.host?.isEmpty == false else {
+            notice = "Expected a secure OAuth URL."
+            return false
+          }
+          authorize(url)
+        } else {
+          navigate(["event": "completed", "target": type])
+          await sync()
+        }
         success = true
         return true
       default: break
@@ -521,6 +543,9 @@ private struct Diagnostic: Decodable {
         let previous = state
         state = next
         do { try render(run: run) } catch { state = previous; throw error }
+        #if os(macOS)
+          alerts.deliver(before: previous["runs"], after: next["runs"])
+        #endif
       } else if plan["effect"] as? String != "accept" {
         return finish(plan)
       }
@@ -708,6 +733,12 @@ struct Editor: View {
   }
   @State var members = [String]()
   @State var sending = false
+  @State private var photo: PhotosPickerItem?
+  @State private var file: URL?
+  @State private var voice = Dictation()
+  private var extras: some View {
+    ChatExtras(model: model, thread: row.key, photo: $photo, file: $file, voice: voice)
+  }
   @State private var intent = [String: Any]()
   @FocusState var focused: Bool
   private var text: Binding<String> {
@@ -728,7 +759,7 @@ struct Editor: View {
     input["kind"] = row.kind
     input["action"] = row.command
     input["detail"] = row.detail
-    input["busy"] = sending
+    input["busy"] = sending || voice.active || photo != nil || file != nil
     input["attachment"] = model.attachments[row.key] != nil
     input["recipients"] = row.recipients
     input["recipient"] = model.drafts["recipient:" + row.key]
@@ -746,9 +777,7 @@ struct Editor: View {
       return
     }
     if cmd["clientId"] != nil { intent = cmd }
-    #if os(iOS)
-      let known = (model.screen?.inbox ?? []).map(\.key)
-    #endif
+    let known = model.page == "new" ? model.screen?.inbox.map(\.key) ?? [] : []
     let submitted = fields
     sending = true
     Task {
@@ -758,11 +787,11 @@ struct Editor: View {
         "accepted": sent, "submitted": submitted, "current": fields]
       completion["clientId"] = cmd["clientId"]
       completion["currentId"] = intent["clientId"]
-      #if os(iOS)
+      if model.page == "new" {
         completion["page"] = model.page
         completion["known"] = known
         completion["rooms"] = model.screen?.inbox.map(\.key) ?? []
-      #endif
+      }
       guard let done = try? clientStep("forms", completion) else { return }
       if done["retire"] as? Bool == true { intent = [:] }
       if done["clear"] as? Bool == true {
@@ -837,15 +866,13 @@ struct Editor: View {
                 Text(row.kind == "call" ? row.title : "Save").fontWeight(.semibold)
                   .padding(.horizontal, 18).frame(minHeight: 44).foregroundStyle(.black)
                   .background(.white.opacity(ready ? 1 : 0.35), in: Capsule())
-              }.disabled(!ready)
+              }.disabled(!ready).accessibilityIdentifier(row.controlID)
             }
           }.padding(12).background(
             .white.opacity(0.07), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         } else {
           HStack(alignment: .bottom, spacing: 6) {
-            #if RELAY_ACCESS
-              if row.kind == "compose" { ChatExtras(model: model, thread: row.key) }
-            #endif
+            if row.kind == "compose" { extras }
             TextField(row.title, text: text, prompt: Text(row.title).foregroundColor(.white.opacity(0.62)),
                       axis: row.kind == "compose" ? .vertical : .horizontal)
               .lineLimit(row.kind == "compose" ? 1...6 : 1...1).focused($focused)
@@ -869,6 +896,7 @@ struct Editor: View {
                 .background(.white.opacity(ready || sending ? 1 : 0.3), in: Circle())
                 .frame(width: 44, height: 44).contentShape(Circle())
             }.disabled(!ready).accessibilityLabel(row.kind == "compose" ? "Send" : "Add")
+              .accessibilityIdentifier(row.controlID)
           }.padding(.leading, 18).padding([.vertical, .trailing], 4)
             .floating(RoundedRectangle(cornerRadius: 26, style: .continuous))
         }
@@ -895,6 +923,7 @@ struct Editor: View {
         }
       }
       HStack {
+        if row.kind == "compose" { extras }
         if row.kind == "call" {
           TextEditor(text: text).font(.body.monospaced()).frame(height: 72)
             .accessibilityLabel("JSON arguments · " + row.title)
@@ -909,8 +938,8 @@ struct Editor: View {
           action: submit
         ).padding(.horizontal, 12).padding(.vertical, 6).foregroundStyle(.black)
           .background(.white, in: RoundedRectangle(cornerRadius: 8))
-          .opacity(row.kind != "editor" && text.wrappedValue.isEmpty ? 0.55 : 1)
-          .disabled(!ready)
+          .opacity(ready ? 1 : 0.55)
+          .disabled(!ready).accessibilityIdentifier(row.controlID)
       }
     }.padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
   }
@@ -958,20 +987,43 @@ private struct MessageText: View {
     }
   }
 
-  var body: some View {
-    formatted.textSelection(.enabled).contextMenu {
+  private var actions: some View {
+    Group {
       Button("Copy", systemImage: "doc.on.doc") {
         guard let text = messageValue("copy") else { return }
         #if os(iOS)
           UIPasteboard.general.string = text
+          let copied = true
         #else
           NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
+          let copied = NSPasteboard.general.setString(text, forType: .string)
         #endif
+        guard let feedback = try? clientStep("messages", ["event": "clipboard", "ok": copied]),
+          let label = feedback["value"] as? String else { return }
+        if feedback["effect"] as? String == "notice" { model.notice = label }
+        else if model.notice.isEmpty, let delay = feedback["delay"] as? Int {
+          model.notice = label
+          Task {
+            try? await Task.sleep(for: .milliseconds(delay))
+            if model.notice == label { model.notice = "" }
+          }
+        }
       }
       if let value = messageValue("share") { ShareLink(item: value) }
       Button("Quote", systemImage: "text.quote") { insert("quote") }
       Button("Edit as new", systemImage: "pencil") { insert("edit") }
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+      formatted.textSelection(.enabled).contextMenu { actions }
+      #if os(macOS)
+        // Selectable text can consume the context click before SwiftUI sees it.
+        Menu { actions } label: { Label("Message actions", systemImage: "ellipsis") }
+          .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
+          .fixedSize().foregroundStyle(.secondary).help("Message actions")
+      #endif
     }
     .padding(.leading, mine ? 42 : 0)
     .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
@@ -999,9 +1051,145 @@ private struct Outbox: View {
   }
 }
 
+private struct MCPSetup: View {
+  let model: Model
+  let row: Row
+  @Environment(\.webAuthenticationSession) private var session
+  @State private var name = ""
+  @State private var transport = "http"
+  @State private var server = ""
+  @State private var endpoint = ""
+  @State private var auth = "none"
+  @State private var credential = ""
+  @State private var connecting = false
+  private var address: String { endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  private func setup(headers: [String: Any]? = nil) -> [String: Any] {
+    (try? clientStep("accounts", ["event": "setup", "transport": transport, "auth": auth,
+      "present": !credential.isEmpty, "object": headers != nil,
+      "textValues": headers?.values.allSatisfy { $0 is String } == true])) ?? [:]
+  }
+
+  var body: some View {
+    let plan = setup()
+    let local = plan["local"] as? Bool == true
+    let url = URL(string: address, encodingInvalidCharacters: false)
+    VStack(alignment: .leading, spacing: 12) {
+      Text(row.title).font(.headline)
+      Text("Name").font(.subheadline).accessibilityHidden(true)
+      TextField("Name", text: $name, prompt: Text("My workspace"))
+      if !row.recipients.isEmpty {
+        LabeledContent("Transport") {
+          Picker("Transport", selection: $transport) {
+            Text("HTTP").tag("http")
+            Text("Local process (stdio)").tag("stdio")
+          }.labelsHidden()
+        }
+      }
+      if local {
+        LabeledContent("Local server") {
+          Picker("Local server", selection: $server) {
+            ForEach(row.recipients, id: \.self) { Text($0).tag($0) }
+          }.labelsHidden()
+        }
+      } else {
+        Text("Server URL").font(.subheadline).accessibilityHidden(true)
+        TextField("Server URL", text: $endpoint, prompt: Text(verbatim: "https://example.com/mcp"))
+          .accessibilityIdentifier("mcp.endpoint")
+          .autocorrectionDisabled()
+          #if os(iOS)
+            .keyboardType(.URL).textInputAutocapitalization(.never)
+          #endif
+        LabeledContent("Authentication") {
+          Picker("Authentication", selection: $auth) {
+            Text("None").tag("none")
+            Text("OAuth").tag("oauth")
+            Text("Bearer token").tag("bearer")
+            Text("Custom headers").tag("headers")
+          }.labelsHidden().accessibilityIdentifier("mcp.authentication")
+        }
+        if let label = plan["label"] as? String, !label.isEmpty {
+          Text(label).font(.subheadline).accessibilityHidden(true)
+          SecureField(label, text: $credential).autocorrectionDisabled()
+            #if os(iOS)
+              .textInputAutocapitalization(.never)
+            #endif
+        }
+      }
+      Button(connecting ? "Connecting…" : "Connect and discover tools") { Task { await connect() } }
+        .accessibilityIdentifier("mcp.setup")
+        .buttonStyle(.borderedProminent)
+        .disabled(model.busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          || (local ? !row.recipients.contains(server) : url?.scheme != "https" || url?.host?.isEmpty != false)
+          || (plan["required"] as? Bool == true && credential.isEmpty))
+    }.textFieldStyle(.roundedBorder).pickerStyle(.menu).disabled(connecting)
+      .onChange(of: row.recipients, initial: true) {
+        if !row.recipients.contains(server) { server = row.recipients.first ?? "" }
+        if row.recipients.isEmpty { transport = "http" }
+      }
+      .onChange(of: transport) { credential = "" }
+      .onChange(of: auth) { credential = "" }
+  }
+
+  private func connect() async {
+    guard !connecting, !model.busy else { return }
+    let headers = auth == "headers" ? try? JSONSerialization.jsonObject(with: Data(credential.utf8)) as? [String: Any] : nil
+    let plan = setup(headers: headers)
+    guard plan["effect"] as? String == "connect", let type = plan["target"] as? String else {
+      model.notice = plan["message"] as? String ?? "Check your server settings."
+      return
+    }
+    var target: [String: Any] = ["type": type]
+    let local = plan["local"] as? Bool == true
+    if local {
+      target["server"] = server
+    } else {
+      var method: [String: Any] = ["type": auth]
+      if let field = plan["field"] as? String, !field.isEmpty {
+        if let headers { method[field] = headers } else { method[field] = credential }
+      }
+      target["url"] = address
+      target["auth"] = method
+    }
+    credential = ""
+    connecting = true
+    defer { connecting = false }
+    var command: [String: Any] = ["type": "connect", "target": target,
+      "name": name.trimmingCharacters(in: .whitespacesAndNewlines)]
+    if !local && auth == "oauth" {
+      command["native"] = true
+      var authorization: URL?
+      guard await model.sync(command, mcp: true, authorize: { authorization = $0 }),
+        let authorization, !Task.isCancelled else { return }
+      do {
+        let callback = try await session.authenticate(using: authorization, callback: .customScheme("relay"),
+          additionalHeaderFields: [:])
+        guard callback.absoluteString == "relay://mcp-callback" else {
+          model.notice = "Couldn’t connect the server. Try signing in again."
+          return
+        }
+      } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+        model.notice = "Sign-in canceled."
+        return
+      } catch {
+        model.notice = "Couldn’t finish sign-in. Try again."
+        return
+      }
+      guard !Task.isCancelled else { return }
+      await model.sync()
+    } else if !(await model.sync(command, mcp: true)) { return }
+    name = ""
+    endpoint = ""
+    transport = "http"
+    auth = "none"
+    server = row.recipients.first ?? ""
+  }
+}
+
 struct Widget: View {
   let model: Model
   let row: Row
+  var preview: String? = nil
   @State private var disconnect = false
   private func submitAction(mode: String = "", confirmed: Bool = false) {
     guard let (effect, command) = model.submitForm(["kind": row.kind, "action": row.command,
@@ -1024,21 +1212,19 @@ struct Widget: View {
   #endif
   var body: some View {
     if row.kind == "connectChatGPT" {
-      #if RELAY_ACCESS
-        Button(row.title) { model.connectChatGPT() }
-      #else
-        if let url = URL(string: model.base + "/connect") { Link(row.title, destination: url) }
-      #endif
+      Button(row.title) { model.connectChatGPT() }
     } else if row.kind == "call" {
+      #if os(macOS)
+      Editor(model: model, row: row).id(row.draftKey)
+      #else
       DisclosureGroup(row.title) {
         Editor(model: model, row: row).id(row.draftKey)
       }.font(.subheadline)
+      #endif
     } else if !row.field.isEmpty {
       Editor(model: model, row: row).id(row.draftKey)
     } else if row.kind == "setup" {
-      if let url = URL(string: model.base + "/#connections") {
-        Link(destination: url) { Label("Connect in browser", systemImage: "arrow.up.right.square") }
-      }
+      MCPSetup(model: model, row: row)
     } else if row.kind == "grant" {
       HStack {
         Text(row.title).fontWeight(.medium)
@@ -1049,7 +1235,7 @@ struct Widget: View {
           Text("Off").tag("off")
           Text("Ask every time").tag("ask")
           if row.selected { Text("Run automatically").tag("auto") }
-        }.pickerStyle(.menu).labelsHidden()
+        }.pickerStyle(.menu).labelsHidden().accessibilityIdentifier(row.controlID)
       }.frame(minHeight: 44)
     } else if row.kind == "code" && model.page == "inspect" {
       DisclosureGroup(row.title) {
@@ -1107,7 +1293,7 @@ struct Widget: View {
         Text(row.title).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 46)
           .foregroundStyle(approve ? Color.black : Color.white)
           .background(approve ? Color.white : Color.white.opacity(0.09), in: Capsule())
-      }.buttonStyle(.plain).id(row.draftKey)
+      }.buttonStyle(.plain).id(row.draftKey).accessibilityIdentifier(row.controlID)
     } else if row.kind == "heading" || row.kind == "amount" {
       HStack {
         Text(row.title).font(.headline)
@@ -1132,7 +1318,10 @@ struct Widget: View {
           }
           VStack(alignment: .leading, spacing: 4) {
             Text(row.title).fontWeight(.medium)
-            if !row.detail.isEmpty { Text(row.detail).foregroundStyle(.secondary).lineLimit(1) }
+            if let preview { Text(preview).foregroundStyle(.secondary).lineLimit(2) }
+            else if !row.detail.isEmpty {
+              Text(row.detail).foregroundStyle(.secondary).lineLimit(row.kind == "manage" ? 2 : 1)
+            }
           }
           if !row.target.isEmpty {
             Spacer()
@@ -1142,6 +1331,7 @@ struct Widget: View {
           .background(
             .white.opacity(row.selected ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 9))
       }.accessibilityAddTraits(row.selected ? .isSelected : [])
+        .accessibilityIdentifier(row.controlID)
         .confirmationDialog("Disconnect this server and remove bot access?", isPresented: $disconnect) {
           Button("Disconnect", role: .destructive) { submitAction(confirmed: true) }
         }
@@ -1197,7 +1387,7 @@ private struct BotProfile: View {
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
-            Button("Save", action: save).disabled(!model.formReady(fields))
+            Button("Save", action: save).disabled(!model.formReady(fields)).accessibilityIdentifier("bot.update")
           }
         }
     }
@@ -1271,7 +1461,7 @@ private struct BotProfile: View {
             } label: {
               Image(systemName: "xmark").font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
-            }.accessibilityLabel(remove.title)
+            }.accessibilityLabel(remove.title).accessibilityIdentifier(remove.controlID)
           }
         }
       }
@@ -1390,6 +1580,16 @@ private struct BotProfile: View {
           ).id(model.thread)
         case "inbox": page { inbox(screen) }
         case "apps": page { launcher(screen) }
+        case "new":
+          page {
+            Rows(model: model, rows: screen.rows)
+            Text("Bot profiles").font(.headline)
+            ForEach(screen.bots) { bot in
+              Button { profile = bot } label: {
+                Label("Edit \(bot.name)", systemImage: "pencil").frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+              }
+            }
+          }
         default:
           page {
             // The header already goes back, so drop the parent links inside a connection.
@@ -1448,6 +1648,7 @@ private struct BotProfile: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("Search chats and messages", text: $model.search,
                       prompt: Text("Search chats and messages").foregroundColor(.white.opacity(0.62)))
+              .accessibilityIdentifier("chat.search")
               .autocorrectionDisabled()
               .submitLabel(.search).frame(minHeight: 46)
             if !model.search.isEmpty {
@@ -1489,7 +1690,7 @@ private struct BotProfile: View {
               Button(
                 tool.command["type"] as? String == "executor.read" ? "Check Big Sur tasks" : tool.title,
                 systemImage: "checklist"
-              ) { Task { await model.sync(tool.command) } }
+              ) { Task { await model.sync(tool.command) } }.accessibilityIdentifier(tool.controlID)
             }
           } label: { circle("ellipsis") }.accessibilityLabel("More")
         }
@@ -1518,19 +1719,17 @@ private struct BotProfile: View {
     private var footer: some View {
       VStack(spacing: 10) {
         if model.page == "chat", let screen = model.screen {
-          #if RELAY_ACCESS
-            if let credentials = model.credentials,
-              let bot = screen.bots.first(where: { $0.id == model.thread }),
-              let account = try? clientStep("accounts", ["event": "account", "apple": true,
-                "provider": String(BotModel(bot.model ?? "").provider.prefix.dropLast()),
-                "connected": credentials.connected, "listed": screen.rows.contains(where: { $0.kind == "connectChatGPT" })]),
-              account["showLogin"] as? Bool == true {
-              Button { model.connectChatGPT() } label: {
-                Label("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus")
-                  .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44).floating(Capsule())
-              }
+          if let credentials = model.credentials,
+            let bot = screen.bots.first(where: { $0.id == model.thread }),
+            let account = try? clientStep("accounts", ["event": "account", "apple": true,
+              "provider": String(BotModel(bot.model ?? "").provider.prefix.dropLast()),
+              "connected": credentials.connected, "listed": screen.rows.contains(where: { $0.kind == "connectChatGPT" })]),
+            account["showLogin"] as? Bool == true {
+            Button { model.connectChatGPT() } label: {
+              Label("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus")
+                .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44).floating(Capsule())
             }
-          #endif
+          }
           if pending > 0 && !keyboard {
             Button { model.open("approvals") } label: {
               HStack(spacing: 8) {
@@ -1631,9 +1830,14 @@ private struct BotProfile: View {
       }
     }
 
-    private func launcher(_ screen: Screen) -> some View {
+    @ViewBuilder private func launcher(_ screen: Screen) -> some View {
+      let apps = model.filtered(screen).rows
+      TextField("Find an app", text: $model.appSearch).autocorrectionDisabled()
+        .accessibilityIdentifier("app.search")
+        .padding(.horizontal, 16).frame(minHeight: 46).floating(Capsule())
+      if apps.isEmpty && !model.appSearch.isEmpty { ContentUnavailableView.search(text: model.appSearch) }
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 12)], spacing: 12) {
-        ForEach(screen.rows.filter { $0.kind == "tile" }, id: \.target) { app in
+        ForEach(apps.filter { $0.kind == "tile" }, id: \.target) { app in
           Button { model.open(app.target) } label: {
             VStack(alignment: .leading, spacing: 3) {
               Image(systemName: app.appIcon).font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44)
@@ -1656,6 +1860,9 @@ private struct BotProfile: View {
           }
         }
       }
+      ForEach(apps.filter { $0.kind == "manage" }, id: \.target) { app in
+        Widget(model: model, row: app)
+      }
     }
 
     @ViewBuilder private var settings: some View {
@@ -1666,22 +1873,14 @@ private struct BotProfile: View {
         Button { model.open("connections") } label: { setting("link", "Connections") }
         Button { model.open("memory") } label: { setting("bookmark", "Saved facts") }
       }
-      #if RELAY_ACCESS
-        group {
-          Button { model.showingAccounts = true } label: {
-            setting("person.crop.circle", "Workspace accounts")
-          }
+      group {
+        Button { model.showingAccounts = true } label: {
+          setting("person.crop.circle", "Workspace accounts")
+        }
+        #if RELAY_ACCESS
           NotificationSettings(model: model).padding(.horizontal, 16).padding(.bottom, 16)
-        }
-      #else
-        if let url = URL(string: model.base + "/connect") {
-          group {
-            Link(destination: url) {
-              setting("person.crop.circle", "ChatGPT account", trailing: "arrow.up.right")
-            }.accessibilityHint("Opens in your browser")
-          }
-        }
-      #endif
+        #endif
+      }
       group {
         DisclosureGroup {
           Button { model.showingDiagnostics = true } label: { setting("waveform.path.ecg", "Message diagnostics") }
@@ -1731,7 +1930,8 @@ private struct Diagnostics: View {
   @Environment(\.dismiss) private var dismiss
   @State private var server: [Diagnostic] = []
   @State private var refreshing = false
-  @State private var unavailable = false
+  @State private var failure: String?
+  @State private var selected = ""
   @State private var refresh = 0
 
   var body: some View {
@@ -1746,11 +1946,22 @@ private struct Diagnostics: View {
       Text("Last 24 hours, newest first. Device events stay on this device.")
         .font(.callout).foregroundStyle(.secondary)
       if refreshing { ProgressView("Refreshing server events…") }
-      if unavailable { Text("Server events unavailable. Check your connection and refresh.").foregroundStyle(.orange) }
+      if let failure { Text(failure).foregroundStyle(.orange) }
       let feed = model.localEvents.map { ("Device", $0) } + server.map { ("Server", $0) }
       let order = try? clientStep("debug", ["event": "display", "dates": feed.map { $0.1.at },
         "now": Int(Date.now.timeIntervalSince1970 * 1000)])["indices"] as? [Int]
-      let events = (order ?? []).map { feed[$0] }
+      let recent = (order ?? []).map { feed[$0] }
+      let runs = recent.map { $0.1.run?.uuidString ?? "" }
+      let choices = Set(runs).subtracting([""]).sorted()
+      let active = choices.contains(selected) ? selected : ""
+      if !choices.isEmpty {
+        Picker("Run", selection: Binding(get: { active }, set: { selected = $0 })) {
+          Text("All runs").tag("")
+          ForEach(choices, id: \.self) { run in Text(String(run.prefix(8))).tag(run) }
+        }.pickerStyle(.menu).accessibilityIdentifier("diagnostics.run")
+      }
+      let visible = try? clientStep("debug", ["event": "filter", "runs": runs, "selected": active])["indices"] as? [Int]
+      let events = (visible ?? []).map { recent[$0] }
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 10) {
           if events.isEmpty && !refreshing { Text("No recent events.").foregroundStyle(.secondary) }
@@ -1783,10 +1994,13 @@ private struct Diagnostics: View {
         defer { refreshing = false }
         do {
           server = try await model.diagnostics()
-          unavailable = false
+          failure = nil
+        } catch URLError.userAuthenticationRequired {
+          server = []
+          failure = "Sign in again to see diagnostics."
         } catch {
           server = []
-          unavailable = true
+          failure = "Server events unavailable. Check your connection and refresh."
         }
       }
   }
@@ -1804,6 +2018,13 @@ struct Root: View {
   #else
     @State var model = Model()
   #endif
+  private var syncing: Bool {
+    #if os(macOS)
+      phase == .active || model.alerts.enabled
+    #else
+      phase == .active
+    #endif
+  }
   var body: some View {
     Group {
       #if os(iOS) && RELAY_ACCESS
@@ -1818,25 +2039,56 @@ struct Root: View {
       #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
         .task { await model.watchPreview() }
       #endif
-      .task(id: phase) {
-        guard phase == .active else { return }
+      #if os(macOS)
+        .task(id: phase) { if phase == .active { await model.alerts.refresh() } }
+      #endif
+      .task(id: syncing) {
+        guard syncing else { return }
         await model.listen()
       }
-      #if RELAY_ACCESS
-        .sheet(isPresented: $model.showingAccounts) { WorkspaceAccounts(model: model) }
-        .task(id: phase) { if phase == .active { await model.refreshCredential() } }
+      .sheet(isPresented: $model.showingAccounts) { WorkspaceAccounts(model: model) }
+      .task(id: phase) { if phase == .active { await model.refreshCredential() } }
+      #if !RELAY_ACCESS
+        .sheet(isPresented: $model.connecting) { ChatGPTLogin(model: model) }
       #endif
-      .task(id: phase) {
-        guard phase == .active else { return }
+      .task(id: syncing) {
+        guard syncing else { return }
         await model.poll()
       }
   }
   #if os(macOS)
+  private var desktopSettings: some View {
+    Menu {
+      if model.screen != nil {
+        Button("Saved facts", systemImage: "bookmark") { model.open("memory") }
+        Button("Review history", systemImage: "clock") { model.open("approvals") }
+        Button("Connections", systemImage: "link") { model.open("connections") }
+      }
+      Toggle("Task completion alerts while open", isOn: Binding(
+        get: { model.alerts.enabled },
+        set: { _ in Task { await model.alerts.toggle(model: model) } }))
+      Menu("Debug", systemImage: "wrench.and.screwdriver") {
+        Button("Message diagnostics", systemImage: "waveform.path.ecg") { model.showingDiagnostics = true }
+      }
+      Divider()
+      Button("Workspace accounts", systemImage: "person.crop.circle") { model.showingAccounts = true }
+      #if RELAY_ACCESS
+        Button("Sign out") { confirmSignOut = true }
+      #endif
+    } label: { Label("Settings", systemImage: "gearshape") }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
+      #if RELAY_ACCESS
+      .confirmationDialog("Sign out and clear local drafts?", isPresented: $confirmSignOut) {
+        Button("Sign out", role: .destructive, action: signOut)
+      }
+      #endif
+  }
+
   private var desktop: some View {
     VStack(spacing: 0) {
       if !model.notice.isEmpty { Text(model.notice).padding() }
       if let screen = model.screen {
-        let (rooms, _, rows) = model.filtered(screen)
+        let (rooms, matches, rows) = model.filtered(screen)
         HStack(spacing: 0) {
           VStack(spacing: 14) {
             HStack(spacing: 14) {
@@ -1846,27 +2098,9 @@ struct Root: View {
                 .keyboardShortcut("n").help("New chat")
               Button("Apps", systemImage: "square.grid.2x2") { model.navigate(["event": "tab", "target": "apps"]) }
                 .help("Apps")
-              Menu {
-                Button("Saved facts", systemImage: "bookmark") { model.open("memory") }
-                Button("Review history", systemImage: "clock") { model.open("approvals") }
-                Button("Connections", systemImage: "link") { model.open("connections") }
-                Menu("Debug", systemImage: "wrench.and.screwdriver") {
-                  Button("Message diagnostics", systemImage: "waveform.path.ecg") { model.showingDiagnostics = true }
-                }
-                #if RELAY_ACCESS
-                  Divider()
-                  Button("Workspace accounts", systemImage: "person.crop.circle") { model.showingAccounts = true }
-                  Button("Sign out") { confirmSignOut = true }
-                #endif
-              } label: { Label("Settings", systemImage: "gearshape") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
-                #if RELAY_ACCESS
-                .confirmationDialog("Sign out and clear local drafts?", isPresented: $confirmSignOut) {
-                  Button("Sign out", role: .destructive, action: signOut)
-                }
-                #endif
+              desktopSettings
             }.labelStyle(.iconOnly).font(.title3)
-            TextField("Search chats", text: $model.search).textFieldStyle(.roundedBorder)
+            TextField("Search chats", text: $model.search).textFieldStyle(.roundedBorder).accessibilityIdentifier("chat.search")
             if screen.pending > 0 {
               Button { model.open("approvals") } label: {
                 Label("Needs review (\(screen.pending))", systemImage: "checkmark.circle")
@@ -1874,7 +2108,9 @@ struct Root: View {
               }
             }
             ScrollView {
-              ForEach(rooms, id: \.key) { row in Widget(model: model, row: row) }
+              ForEach(rooms, id: \.key) { row in
+                Widget(model: model, row: row, preview: matches[row.key] ?? model.drafts[row.draftKey].flatMap { $0.isEmpty ? nil : "Draft: \($0)" })
+              }
             }
           }.padding().frame(width: 270).background(.white.opacity(0.025))
           Divider()
@@ -1887,13 +2123,20 @@ struct Root: View {
               if model.page == "chat", let bot = screen.bots.first(where: { $0.id == model.thread }) {
                 Button("Edit bot", systemImage: "slider.horizontal.3") { profile = bot }
                   .labelStyle(.iconOnly).help("Edit bot")
+              } else if model.page == "chat", let room = screen.inbox.first(where: { $0.key == model.thread }) {
+                Menu {
+                  ForEach(screen.bots.filter { room.recipients.contains($0.id) }) { bot in
+                    Button("Edit \(bot.name)") { profile = bot }
+                  }
+                } label: { Label("Edit bot", systemImage: "slider.horizontal.3") }
+                  .labelStyle(.iconOnly).fixedSize().help("Edit bot")
               }
               Spacer()
               if model.page == "apps" {
-                TextField("Find an app", text: $model.appSearch).frame(maxWidth: 170)
+                TextField("Find an app", text: $model.appSearch).frame(maxWidth: 170).accessibilityIdentifier("app.search")
               }
               if let tool = screen.rows.first(where: { $0.kind == "tool" }) {
-                Button(tool.title) { Task { await model.sync(tool.command) } }.foregroundStyle(
+                Button(tool.title) { Task { await model.sync(tool.command) } }.accessibilityIdentifier(tool.controlID).foregroundStyle(
                   .secondary)
               }
             }
@@ -1905,7 +2148,15 @@ struct Root: View {
                 }
                 ForEach(rows.indices, id: \.self) { i in
                   let row = rows[i]
-                  if !["tool", "compose", "remove", "tile"].contains(row.kind) {
+                  if row.kind == "tile" {
+                    if i == 0 || rows[i - 1].kind != "tile" {
+                      LazyVGrid(columns: [GridItem(.adaptive(minimum: 190))]) {
+                        ForEach(rows[i...].prefix { $0.kind == "tile" }, id: \.target) { tile in
+                          Widget(model: model, row: tile)
+                        }
+                      }
+                    }
+                  } else if !["tool", "compose", "remove", "setup"].contains(row.kind) {
                     HStack {
                       Widget(model: model, row: row)
                       if i + 1 < rows.count, rows[i + 1].kind == "remove" {
@@ -1914,17 +2165,19 @@ struct Root: View {
                           Task { await model.sync(remove.command) }
                         } label: {
                           Image(systemName: "xmark").padding(10)
-                        }.accessibilityLabel(remove.title)
+                        }.accessibilityLabel(remove.title).accessibilityIdentifier(remove.controlID)
                       }
                     }
                   }
                 }
+                if let setup = rows.first(where: { $0.kind == "setup" }) {
+                  Widget(model: model, row: setup)
+                }
                 if model.page == "chat" { Outbox(model: model) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190))]) {
-                  ForEach(
-                    rows.filter { $0.kind == "tile" }, id: \.target
-                  ) { row in
-                    Widget(model: model, row: row)
+                if model.page == "new" {
+                  Text("Bot profiles").font(.headline)
+                  ForEach(screen.bots) { bot in
+                    Button("Edit \(bot.name)", systemImage: "pencil") { profile = bot }
                   }
                 }
               }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1936,6 +2189,7 @@ struct Root: View {
           }.padding(20).frame(maxWidth: 980)
         }
       } else {
+        desktopSettings.padding().frame(maxWidth: .infinity, alignment: .trailing)
         Spacer()
         ProgressView()
         Spacer()
@@ -1945,7 +2199,7 @@ struct Root: View {
   #endif
 }
 
-#if !OUTBOX_REPLAY
+#if !OUTBOX_REPLAY && !RELAY_PARITY
 @main struct Relay: App {
   #if os(iOS) && RELAY_ACCESS
     @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var notifications

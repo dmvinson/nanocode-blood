@@ -14,6 +14,7 @@ priv enum MediaCapability {
     @std.Json(rename: "message") Message,
     @std.Json(rename: "microphone") Microphone,
     @std.Json(rename: "none") None,
+    @std.Json(rename: "notify") Notify,
     @std.Json(rename: "open") Open,
     @std.Json(rename: "read") Read,
     @std.Json(rename: "record") Record,
@@ -46,6 +47,7 @@ priv enum MediaEvent {
     @std.Json(rename: "leave") Leave,
     @std.Json(rename: "interrupt") Interrupt,
     @std.Json(rename: "cancel") Cancel,
+    @std.Json(rename: "snapshot") Snapshot,
     @std.Json(rename: "restore") Restore,
     @std.Json(rename: "settings") Settings,
     @std.Json(rename: "enable") Enable,
@@ -60,14 +62,17 @@ priv enum MediaEvent {
 @derive(std.Json)
 priv struct MediaVoice { phase: str = "idle", session: str = "", transcript: str = "" }
 @derive(std.Json)
+priv struct AlertRun { id: str, status: str }
+@derive(std.Json)
 priv struct MediaInput {
     event: MediaEvent, voice: MediaVoice = MediaVoice {}, session: str = "",
     allowed: bool = false, restricted: bool = false, available: bool = false,
     text: str = "", final: bool = false, failed: bool = false, draft: str = "",
     attached: bool = false, cancelled: bool = false, bytes: i64 = 0, utf8: bool = false, nul: bool = false,
-    name: str = "", attempt: i32 = 0, error: str = "",
+    name: str = "", nameUnits: i32 = 0, attempt: i32 = 0, error: str = "",
     enabled: bool = false, installed: bool = false, current: bool = false, expired: bool = false,
     removing: bool = false, provisional: bool = false, status: i32 = 0,
+    focused: bool = false, before: Vec<AlertRun> = [], after: Vec<AlertRun> = [],
 }
 @derive(std.Json)
 priv struct MediaResult {
@@ -127,6 +132,7 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
         },
         .File => {
             if req.cancelled || req.attached { return MediaResult {} }
+            if clientTrim(req.name).is_empty() || req.nameUnits > 255 { return MediaResult { message: "Choose a file with a name of 1 to 255 characters." } }
             if req.bytes > 131072 { return MediaResult { message: "Choose a text file no larger than 128 KiB." } }
             if req.bytes <= 0 || req.nul || !req.utf8 { return MediaResult { message: "Choose a nonempty UTF-8 text file." } }
             return MediaResult { effect: MediaCapability.Attach, name: req.name.clone(), mime: "text/plain" }
@@ -145,6 +151,7 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
         },
         .Speech => {
             if same && v.phase == "speech" {
+                if req.failed { return MediaResult { effect: MediaCapability.Release, message: "On-device dictation isn’t available for this language." } }
                 if !req.allowed { return MediaResult { effect: MediaCapability.Release, message: if req.restricted { "Speech recognition is restricted on this device." } else { "Allow Speech Recognition for Relay in Settings to dictate." } } }
                 return MediaResult { effect: MediaCapability.Microphone, voice: MediaVoice { phase: "microphone", session: req.session.clone() } }
             }
@@ -185,6 +192,19 @@ priv fn mediaStep(req: MediaInput) -> MediaResult {
             if same && listening { return MediaResult { effect: MediaCapability.Release, message: "Dictation was interrupted. Please try again." } }
         },
         .Cancel => { if same { return MediaResult { effect: MediaCapability.Release } } },
+        .Snapshot => {
+            // Hosts supply adjacent applied snapshots. Coalesce completions within one revision.
+            if !req.enabled || req.focused { return MediaResult {} }
+            let completed = Map.new<str, bool>()
+            for run in req.before {
+                if run.status == "completed" { completed.insert(run.id.clone(), true) }
+            }
+            for run in req.after {
+                if run.status != "completed" { continue }
+                if completed.lookup(run.id) is .Some(_) { continue }
+                return MediaResult { effect: MediaCapability.Notify, message: "A task is complete." }
+            }
+        },
         .Restore => {
             if req.enabled { return MediaResult { effect: MediaCapability.Settings } }
             if req.installed { return mediaDisable(req) }

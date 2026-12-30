@@ -30,10 +30,15 @@
     <a href="#approvals" id="approvals">Approvals</a>
     <a href="#connections">Connections</a>
     <a href="#memory">Saved facts</a>
+    <label id="alertSetting" hidden>
+      <input id="completionAlerts" type="checkbox" aria-describedby="alertStatus" />
+      <span>Task completion alerts<small id="alertStatus" role="status"></small></span>
+    </label>
     <details>
       <summary>Debug</summary>
       <button id="diagnostics" aria-haspopup="dialog">Message diagnostics</button>
     </details>
+    <button id="signOut" hidden>Sign out</button>
   </dialog>
   <dialog aria-labelledby="diagnosticTitle">
     <div class="bar">

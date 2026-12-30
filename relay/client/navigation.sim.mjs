@@ -86,6 +86,10 @@ export function journey(step, view) {
   const accent = { ...search, query: 'cafe', messages: [{ threadId: key, text: 'Café', textIndex: 'Cafe' }] }
   assert.equal(step({ ...accent, platform: 'ios' }).snippets[0], 'Café')
   assert.equal(step(accent).visible[0], false)
+  for (const platform of ['ios', 'mac']) {
+    const rooms = [{ key, title: 'One', draft: 'Résumé plan', draftIndex: 'Resume plan' }]
+    assert.deepEqual(step({ event: 'search', platform, query: 'resume', rooms }).visible, [true])
+  }
   const text = 'K'.repeat(10) + '🙂' + 'x'.repeat(19) + '[É]' + 'z'.repeat(170)
   const long = { ...search, rooms: [{ key, title: 'One' }], messages: [{ threadId: key, text }] }
   assert.equal(step(long).snippets[0], '…' + 'x'.repeat(19) + '[É]' + 'z'.repeat(170))

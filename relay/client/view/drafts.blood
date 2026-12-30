@@ -55,6 +55,7 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
     let seen = Set.new<str>()
     let occupied = Set.new<str>()
     let snapshot = req.event == DraftsEvent.Save || req.event == DraftsEvent.Restore
+    for room in req.files { occupied.insert("compose:${room}") }
     for entry in req.entries {
         if snapshot && (!entry.key.starts_with("compose:") && !entry.key.starts_with("recipient:") || entry.text == "") { continue }
         occupied.insert(entry.key.clone())
@@ -105,7 +106,7 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
         }
         plan.outbox.push(item.clone())
     }
-    if snapshot && req.apple { plan.files = req.files.clone() }
+    if snapshot { plan.files = req.files.clone() }
     if req.event == DraftsEvent.Save && !req.signedOut {
         plan.storage = if plan.entries.len() + plan.files.len() + plan.outbox.len() == 0 { DraftsCapability.Remove } else { DraftsCapability.Write }
     }
@@ -115,14 +116,14 @@ priv fn drafts(req: DraftInput) -> DraftPlan {
         // by receipt. The current composer may be empty or hold another file.
         if !req.retry && !draftValid(intent) { return move plan }
         let decision = decide(SyncInput { signedOut: req.signedOut, intent: req.intent.clone(), state: Option.None,
-            fresh: req.apple && req.composing && !req.retry, retry: req.retry, outbox: req.outbox.clone() })
+            fresh: (req.apple || intent.attached) && req.composing && !req.retry, retry: req.retry, outbox: req.outbox.clone() })
         if decision.send == "" { return move plan }
         plan.send = decision.send.clone()
         plan.append = !seen.contains(plan.send)
         if plan.append { plan.outbox.push(intent.clone()) }
         if req.composing && !req.retry && intent.op == "message.send" && (plan.append || !req.apple) {
             plan.clear.push("compose:${intent.threadId}")
-            if req.apple && intent.attached { plan.transfer = intent.threadId.clone() }
+            if intent.attached { plan.transfer = intent.threadId.clone() }
         }
     }
     move plan

@@ -101,6 +101,7 @@ priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Host } {
                 if state.is_empty() { return mcp_error("Missing OAuth state") }
                 let saved = obj()
                 setstr(saved, "name", name)
+                put(saved, "native", Host.sync_same(get(cmd, "native"), flag(true)))
                 put(saved, "pending", pending)
                 save("mcp:oauth:${state}", saved)
                 let reply = obj()
@@ -118,6 +119,8 @@ priv fn mcp_connect(cmd: i32, redirectUri: str) -> i32 needs { Host } {
         let saved = kv("mcp:oauth:${state}")
         if state.is_empty() || saved <= 1 { return mcp_error("Invalid authorization") }
         drop_key("mcp:oauth:${state}")
+        // Only the original connect request chooses the return destination.
+        put(Host.sync_metadata(cmd), "native", get(saved, "native"))
         name = field(saved, "name")
         target = mcp_complete(get(saved, "pending"), url)
         if target < 0 || !mcp_available(target) { return mcp_error("Invalid authorization") }

@@ -8,22 +8,12 @@ import UniformTypeIdentifiers
 struct ChatExtras: View {
   let model: Model
   let thread: String
-
-  var body: some View {
-    // A reused composer must not inherit a picker, pending import or recording.
-    ComposerTools(model: model, thread: thread).id(thread)
-  }
-}
-
-private struct ComposerTools: View {
-  let model: Model
-  let thread: String
+  @Binding var photo: PhotosPickerItem?
+  @Binding var file: URL?
+  let voice: Dictation
   @Environment(\.scenePhase) private var phase
   @State private var showPhotos = false
   @State private var showFiles = false
-  @State private var photo: PhotosPickerItem?
-  @State private var file: URL?
-  @State private var voice = Dictation()
 
   var body: some View {
     HStack(spacing: 0) {
@@ -56,6 +46,9 @@ private struct ComposerTools: View {
           Image(systemName: "plus").font(.body.weight(.medium))
             .frame(width: 44, height: 44).contentShape(Circle())
         }.accessibilityLabel("Composer options")
+        #if os(macOS)
+          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Composer options")
+        #endif
       }
       if let attachment = model.attachments[thread] {
         let name = attachment["name"] ?? "Attachment"
@@ -106,9 +99,16 @@ private struct ComposerTools: View {
       .onChange(of: phase) { _, phase in
         if phase == .background { voice.leave() }
       }
-      .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
-        voice.interrupt()
-      }
+      #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+          voice.interrupt()
+        }
+      #else
+        .onReceive(NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange)
+          .receive(on: RunLoop.main)) { note in
+          if note.object as? AVAudioEngine === voice.engine { voice.interrupt() }
+        }
+      #endif
   }
 
   @discardableResult private func apply(_ event: [String: Any], _ data: Data? = nil) -> [String: Any] {
@@ -160,13 +160,13 @@ private struct ComposerTools: View {
   }
 }
 
-@MainActor @Observable private final class Dictation {
+@MainActor @Observable final class Dictation {
   private var voice: [String: String] = [:]
   var listening: Bool { voice["phase"] == "listening" }
   var active: Bool { !(voice["session"] ?? "").isEmpty }
   private weak var model: Model?
   private var key = ""
-  private var engine: AVAudioEngine?
+  private(set) var engine: AVAudioEngine?
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var recognition: SFSpeechRecognitionTask?
   private var timeout: Task<Void, Never>?
@@ -217,13 +217,19 @@ private struct ComposerTools: View {
       }
       guard step(["event": "speech", "session": id, "allowed": status == .authorized,
         "restricted": status == .restricted]) == "microphone" else { return }
-      let allowed = await AVAudioApplication.requestRecordPermission()
+      #if os(macOS)
+        let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+      #else
+        let allowed = await AVAudioApplication.requestRecordPermission()
+      #endif
       guard step(["event": "microphone", "session": id, "allowed": allowed,
         "available": recognizer.isAvailable]) == "open" else { return }
       do {
-        let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.record, mode: .measurement)
-        try audio.setActive(true)
+        #if os(iOS)
+          let audio = AVAudioSession.sharedInstance()
+          try audio.setCategory(.record, mode: .measurement)
+          try audio.setActive(true)
+        #endif
         let engine = AVAudioEngine()
         self.engine = engine
         let input = engine.inputNode
@@ -278,6 +284,8 @@ private struct ComposerTools: View {
     if recognition != nil { engine.inputNode.removeTap(onBus: 0) }
     request?.endAudio()
     self.engine = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    #if os(iOS)
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    #endif
   }
 }

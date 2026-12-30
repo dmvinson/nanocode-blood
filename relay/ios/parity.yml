@@ -1,0 +1,40 @@
+include: [project.yml]
+targets:
+  Relay:
+    sources: &fixtures
+      - ../client/apple/ParityApp.swift
+      - ../client/.blood/controls.json
+    settings:
+      base: &isolated
+        PRODUCT_BUNDLE_IDENTIFIER: dev.relay.parity
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) RELAY_ACCESS RELAY_PARITY'
+        CODE_SIGN_ENTITLEMENTS: ''
+  RelayMac:
+    sources: *fixtures
+    settings:
+      base: *isolated
+  PhoneControls:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: '18.0'
+    sources: &checks
+      - ../client/apple/Controls.swift
+      - ../client/.blood/controls.json
+    dependencies: [{target: Relay}]
+    settings: &testSettings
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: dev.relay.controls
+  MacControls:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: '15.0'
+    sources: *checks
+    dependencies: [{target: RelayMac}]
+    settings: *testSettings
+schemes:
+  Relay:
+    test:
+      targets: [PhoneControls]
+  RelayMac:
+    test:
+      targets: [MacControls]

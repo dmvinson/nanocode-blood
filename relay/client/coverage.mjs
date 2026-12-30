@@ -5,6 +5,7 @@ import { dlopen, suffix } from 'bun:ffi'
 import { bind, load, clientStep } from './web/view.mjs'
 import { check, host } from '../runtime/world-host.mjs'
 import { exercise } from './commands.sim.mjs'
+import { oauth } from './oauth.sim.mjs'
 
 const module = await WebAssembly.compile(await Bun.file(`${import.meta.dirname}/dist/view.wasm`).arrayBuffer())
 const domains = WebAssembly.Module.exports(module).map(e => e.name)
@@ -65,10 +66,11 @@ async function replay(view) {
       return output
     }, view)
   }
-  await exercise(world, view, (op, state) => {
+  await exercise(world, view, (op, state, input) => {
     seen.add(op)
-    trace.push([op, state])
+    trace.push([op, state, input])
   })
+  await oauth(view, trace)
   const missing = [...expected].filter(op => !seen.has(op))
   check(!missing.length, `Missing DST coverage: ${missing.join(', ')}`)
   return trace
@@ -76,6 +78,23 @@ async function replay(view) {
 
 const baseline = await replay(await load(module))
 check(isDeepStrictEqual(baseline, await replay(await load(module))), 'Client action replay diverged')
+
+// Supply both renderer checks with the exact input that offered each command.
+// Never serve these snapshots with the production assets.
+const cases = Object.fromEntries([...commands].map(op => {
+  const input = baseline.find(([name]) => name === op)?.[2]
+  check(input?.state, `No renderer case for ${op}`)
+  return [op, input]
+}))
+{
+  using live = host({}, {}, [])
+  await live.drain()
+  const state = await live.request('state')
+  for (const [op, page] of Object.entries({ 'mcp.setup': 'connections', 'app.search': 'apps',
+    'chat.search': 'inbox', 'chat.media': 'chat', 'account.manage': 'settings', 'account.logout': 'settings',
+    'notification.settings': 'settings', 'diagnostics': 'settings' })) cases[op] = { state, page, thread: 'scout' }
+}
+await Bun.write(`${import.meta.dirname}/.blood/controls.json`, JSON.stringify(cases))
 
 // Replay through the same C ABI as Swift, including the size-query retry.
 // Never place the host library in the directory served by the Worker.

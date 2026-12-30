@@ -53,23 +53,9 @@ pub fn route(request: i32) -> i32 needs { Host } {
     let origin = field(url, "origin")
     let method = text(Host.sync_prop(request, js("method")))
     if path == "/mcp-callback" && method == "GET" {
-        let cmd = obj()
-        setstr(cmd, "type", "oauth.callback")
-        put(cmd, "url", get(url, "href"))
-        let init = obj()
-        setstr(init, "method", "POST")
-        setstr(init, "body", json(cmd))
         let args = arr()
-        Host.push(args, Host.sync_request(js("$origin/api/mcp"), init))
-        let result = rpc("WORKSPACES", "owner", "fetch", args)
-        let headers = obj()
-        setstr(headers, "cache-control", "no-store")
-        setstr(headers, "referrer-policy", "no-referrer")
-        if result < 0 || !yes(Host.sync_prop(result, js("ok"))) {
-            return Host.sync_response(js("Could not connect. Return to Relay and restart sign-in."), int(400), headers)
-        }
-        setstr(headers, "location", "/#connections")
-        return Host.sync_response(1, int(303), headers)
+        Host.push(args, request)
+        return rpc("WORKSPACES", "owner", "fetch", args)
     }
     if !path.starts_with("/api/") { return Host.wait_assets(request) }
     let source = header(request, "Origin")

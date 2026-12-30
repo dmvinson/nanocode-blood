@@ -74,7 +74,7 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
   receive(await request('state'))
   const compose = (text, attachment = false) => submit(phone.state, rows().find(r => r.kind === 'compose'),
     { clientId: world.uuid(), text, attachment }).command
-  const source = 'marker'
+  const source = '~~~???' // Standard Base64 contains both + and /.
   const completion = { event: 'file', name: 'map.txt', bytes: source.length, utf8: true }
   const file = clientStep('media', completion)
   assert.equal(file.effect, 'attach')

@@ -13,7 +13,7 @@ pub fn chat_journey(input: [u8], mut out: [u8]) -> i32 {
     let cases = Vec.new<ChatJourney>()
     for account in ["zen", "anthropic", "chatgpt"] {
         for lateFirst in [false, true] {
-            let attached = Reply { prompt: .Some("Route?"), document: .Some("Attached document (map.txt):\nmarker"),
+            let attached = Reply { prompt: .Some("Route?"), document: .Some("Attached document (map.txt):\n~~~???"),
                 previous: .None, callId: .None, result: .None, unavailable: .None, status: 401 }
             let retry = attached.clone()
             retry.status = 200

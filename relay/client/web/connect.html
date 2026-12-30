@@ -14,6 +14,7 @@
   article form{flex-wrap:wrap}article form:not(.compose){margin:10px 0}
   .key input{min-width:150px}
   .key [role=status]{width:100%;color:var(--muted)}
+  article button:disabled{opacity:.5;cursor:default}
 </style>
 <article>
   <a href="/">← Relay</a>
@@ -22,6 +23,7 @@
   <h2>ChatGPT</h2>
   <p>Uses your subscription, never API billing. <span id="retention"></span></p>
   <p id="status" role="status">Checking connection…</p>
+  <button class="primary" id="retry" hidden>Try again</button>
   <button class="primary" id="begin" hidden>Sign in with ChatGPT</button>
   <button id="native" hidden>Connect from iPhone or Mac</button>
   <button id="cancel" hidden>Cancel</button>
@@ -31,14 +33,16 @@
     <input required type="password" autocomplete="off" id="callback" placeholder="Callback URL">
     <button class="primary">Connect account</button>
   </form>
-  <button class="primary" id="disconnect" hidden>Disconnect ChatGPT</button>
+  <button id="disconnect" hidden>Disconnect ChatGPT</button>
   <template id="keyForm">
     <h2></h2>
     <form class="key" autocomplete="off">
       <span role="status"></span>
-      <input required type="password" autocomplete="off" placeholder="API key" pattern=".*\S.*">
-      <button class="primary"></button>
-      <button type="button" hidden>Remove key</button>
+      <button type="button" class="primary"></button>
+      <input required type="password" autocomplete="off" placeholder="API key">
+      <button class="primary">Save key</button>
+      <button type="button">Cancel</button>
+      <button type="button"></button>
     </form>
   </template>
 </article>
@@ -64,36 +68,53 @@
     const fragment = $('keyForm').content.cloneNode(true)
     fragment.querySelector('h2').textContent = name
     const node = fragment.querySelector('form')
-    const [input, save, remove] = node.elements
+    const [edit, input, save, cancel, remove] = node.elements
     const status = node.querySelector('span')
+    let editing = false
     input.ariaLabel = name + ' API key'
-    function render() {
-      const plan = clientStep('accounts', { event: 'account', provider, connected })
-      status.textContent = `${plan.message} ${name} bills API usage separately.`
-      save.textContent = plan.label
+    remove.textContent = 'Disconnect ' + name
+    function render(message) {
+      const plan = clientStep('accounts', { event: 'account', provider, connected, editing,
+        present: !!input.value.trim() })
+      status.textContent = message || `${plan.message} ${name} bills API usage separately.`
+      edit.textContent = plan.label
+      edit.hidden = plan.edit
+      input.hidden = save.hidden = cancel.hidden = !plan.edit
+      save.disabled = !plan.save
       remove.hidden = !plan.showDisconnect
     }
     async function change(action) {
       const body = action === 'save' ? { key: input.value.trim() } : undefined
       node.reset()
-      input.disabled = save.disabled = remove.disabled = true
-      status.textContent = 'Updating…'
+      editing = false
+      render('Updating…')
+      for (const control of node.elements) control.disabled = true
       let code = 0
       try { code = (await credential(action, body, provider)).status } catch {}
-      input.disabled = save.disabled = remove.disabled = false
+      for (const control of node.elements) control.disabled = false
       const result = clientStep('accounts', { event: 'changed', action, provider, status: code })
-      if (result.effect === 'failed') {
-        status.textContent = result.message
-        return
-      }
-      connected = result.connected
+      if (result.effect !== 'failed') connected = result.connected
+      render(result.message)
+    }
+    edit.onclick = () => {
+      editing = true
       render()
+      input.focus()
+    }
+    input.oninput = () => render()
+    cancel.onclick = () => {
+      node.reset()
+      editing = false
+      render()
+      edit.focus()
     }
     node.onsubmit = event => {
       event.preventDefault()
       change('save')
     }
-    remove.onclick = () => change('remove')
+    remove.onclick = () => {
+      if (confirm(`Disconnect ${name} for all workspace devices?`)) change('remove')
+    }
     render()
     $('keyForm').after(fragment)
   }
@@ -122,12 +143,24 @@
     }
     check()
   }
+  // A failed status check or disconnect says nothing about sign-in, so neither uses the login plan.
+  function failed(action, status) {
+    if (action === 'remove') {
+      render({ ...clientStep('accounts', { event: 'changed', action, status }), showDisconnect: true })
+    } else if (action === 'check' && clientStep('accounts', { event: 'settings', status }).outcome === 'failed') {
+      $('status').textContent = 'Couldn’t check workspace accounts.'
+      $('retry').hidden = false
+    } else return false
+    return true
+  }
   async function update(action = 'check', body, tab) {
     try {
       const pending = credential(action, body)
-      $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = form.hidden = true
-      $('status').textContent = 'Checking connection…'
+      $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = $('retry').hidden =
+        form.hidden = true
+      $('status').textContent = action === 'remove' ? 'Updating…' : 'Checking connection…'
       const response = await pending
+      if (!response.ok && failed(action, response.status)) return
       const result = response.ok ? await response.json() : {}
       if (response.ok && action === 'check') {
         $('retention').textContent = clientStep('accounts', { event: 'settings', status: response.status, local: !!result.local }).retention
@@ -145,7 +178,7 @@
       } else tab?.close()
     } catch {
       tab?.close()
-      render(clientStep('accounts', { event: 'login', status: 0 }))
+      if (!failed(action, 0)) render(clientStep('accounts', { event: 'login', status: 0 }))
     }
   }
   $('native').onclick = waitForApp
@@ -157,7 +190,10 @@
     if (tab) tab.opener = null
     update('login', undefined, tab)
   }
-  $('disconnect').onclick = () => update('remove')
+  $('retry').onclick = () => update()
+  $('disconnect').onclick = () => {
+    if (confirm('Disconnect ChatGPT for all workspace devices?')) update('remove')
+  }
   form.onsubmit = event => {
     event.preventDefault()
     const url = $('callback').value.trim()
