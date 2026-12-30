@@ -152,6 +152,7 @@ try {
     if (op === 'bot.create') {
       await browser('click', '.modelRow')
       await browser('select', '.modelPicker select', 'zen:')
+      await browser('wait', '--text', 'Workspace model')
       await browser('find', 'role', 'button', 'click', '--name', 'Workspace model')
       assert.equal(await browser('eval', 'document.querySelector("[name=model]").value'), '"fixture-id"')
       await browser('click', '.modelRow')
