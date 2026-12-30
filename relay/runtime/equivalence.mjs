@@ -113,14 +113,19 @@ async function reopen(open, { rows, alarm }) {
 
 // Instrument just the measured request. Count ABI span lengths once per
 // crossing, not allocations inside the JS engine or suspended JSPI imports.
-async function profile(queued) {
+async function profile(queued, command) {
   using world = host({}, {}, [])
   await world.request('state')
   for (let i = 0; i < queued; i++) await world.request('command', { ...send, clientId: `queue-${i}` })
   const stats = { queued, imports: 0, afterBroadcast: 0, toKernel: 0, fromKernel: 0,
     historyRows: 0, historyJSON: 0, checkpointBytes: 0 }
   const kv = world.inbox.storage.kv
-  const { list, get } = kv
+  const { list, get, put } = kv
+  const written = []
+  kv.put = (key, value) => {
+    if (key.startsWith('run:')) written.push(key)
+    return put(key, value)
+  }
   kv.list = options => {
     const rows = list(options)
     if (['message:', 'run:'].includes(options.prefix)) {
@@ -153,8 +158,9 @@ async function profile(queued) {
     return new target(module, imports)
   } })
   try {
-    const response = await world.exchange('/api/command', create)
+    const response = await world.exchange('/api/command', command)
     assert.equal(response.status, 200)
+    assert.deepEqual(written, command === send ? [`run:${queued}`] : [])
     stats.responseBytes = (await response.arrayBuffer()).byteLength
     assert.ok(stats.imports > 0)
     return stats
@@ -172,4 +178,6 @@ if (previousRoot) {
   assert.deepEqual(await reopen(previous.host, current), baseline.restored)
   console.log('Phase 14 Worker reopened current workspace; both clients rendered matching projections')
 }
-for (const queued of [0, 8, 32]) console.log('bot.create', JSON.stringify(await profile(queued)))
+for (const command of [create, send]) {
+  for (const queued of [0, 8, 32]) console.log(command.type, JSON.stringify(await profile(queued, command)))
+}

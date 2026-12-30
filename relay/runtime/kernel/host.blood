@@ -54,6 +54,7 @@ extern service Values {
     fn sync_slice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_slice"
     fn sync_sort(a: i32) -> i32 = "cf_sync_sort"
     fn sync_splice(a: i32, b: i32, c: i32) -> i32 = "cf_sync_splice"
+    fn sync_unshift(array: i32, item: i32) -> i32 = "cf_sync_unshift"
     fn sync_stringify(a: i32) -> i32 = "cf_sync_stringify"
     fn sync_trim(a: i32) -> i32 = "cf_sync_trim"
     fn sync_typeof(a: i32) -> i32 = "cf_sync_typeof"

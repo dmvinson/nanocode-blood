@@ -61,11 +61,14 @@ priv fn ws_plan(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32
         runId: id, messageId: message, fresh })
 }
 
-priv fn ws_run(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
+priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
+    let state = edit.state
     let send = kind == .Send
     let stage = match kind { .Send => "send", .Retry => "retry", .Cancel => "cancel", .Reassign => "reassign" }
     let id = if receipt > 1 { field(receipt, "runId") } else if send { "" } else { field(cmd, "runId") }
-    let task = if id.is_empty() { 0 } else { ws_find(get(state, "runs"), id) }
+    let runs = get(state, "runs")
+    let index = if id.is_empty() { -1 } else { ws_index(runs, id) }
+    let task = if index < 0 { 0 } else { Values.at(runs, index) }
     if receipt != 0 && task <= 1 { return problem(409, "clientId already used") }
     let prior = if task > 1 && receipt == 0 { kv(id) } else { 0 }
     match ws_plan(state, cmd, kind, receipt, task, prior) {
@@ -94,7 +97,8 @@ priv fn ws_run(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32,
                     setstr(meta, "data", "")
                     put(message, "attachment", meta)
                 } else { put(message, "attachment", 0) }
-                Values.push(get(state, "runs"), patch)
+                index = Values.length(runs)
+                Values.push(runs, patch)
             } else {
                 if task <= 1 || prior <= 1 { return host_error("Missing run assignment") }
                 Values.remove(task, "code")
@@ -111,7 +115,7 @@ priv fn ws_run(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32,
             if auth > 1 { record("auth", "ok", a, Values.numeric(auth), started) }
             record(stage, ws_status_name(change.patch.status), a)
             if change.patch.status == .Cancelled { checkpoint() }
-            ws_run_commit(state, change.assignment.id, relay.domain.run_action(kind), change.assignment.attempt)
+            ws_run_commit(mut edit, index, relay.domain.run_action(kind), change.assignment.attempt)
             ws_reply(state, change.wake, change.stop)
         },
     }
@@ -122,7 +126,8 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
     if cmd <= 1 { return problem(400, "Invalid command") }
     let kind = field(cmd, "type")
     let .Some(tag) = allowed(kind, ws_fixtures()) else { return problem(400, "Invalid command") }
-    let state = workspace_state()
+    let edit = workspace_state()
+    let state = edit.state
     let add = tag == .AddItem || tag == .AddExpense
     let client = get(cmd, "clientId")
     let receipt: i32 = 0
@@ -138,7 +143,7 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
         }
     }
     if relay.protocol.run_kind(tag) is .Some(op) {
-        return ws_run(state, cmd, op, receipt, request, started)
+        return ws_run(mut edit, cmd, op, receipt, request, started)
     }
     let wake = false
     if tag == .Read {
@@ -171,6 +176,6 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
             let _ = ws_message(state, uuid(), bot, bot, js(body))
         }
     }
-    workspace_save(state)
+    ws_commit(mut edit)
     ws_reply(state, wake, "")
 }

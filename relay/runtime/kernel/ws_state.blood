@@ -23,15 +23,10 @@ priv fn ws_rows(prefix: str, count: i32) -> i32 needs { Values, StorageRead } {
     rows
 }
 
-priv fn ws_runs(rows: i32, before: i32) -> i32 needs { Values, StorageWrite } {
-    let values = arr()
-    for i in 0..Values.length(rows).to_u64() {
-        let row = Values.at(rows, i.to_i32())
-        let value = Values.sync_stringify(row)
-        if before != 0 && !yes(Values.sync_equal(value, Values.at(before, i.to_i32()))) { save("run:$i", row) }
-        Values.push(values, value)
-    }
-    values
+// One synchronous edit owns the graph and its projection. Only the projection
+// handle can escape to a response; the write set never enters host metadata.
+priv struct Workspace {
+    state: i32, actor: WsActor, imageSize: i32, messages: u64, repairs: Vec<u64>,
 }
 
 priv fn ws_revision(state: i32) -> i32 needs { Values } {
@@ -39,8 +34,6 @@ priv fn ws_revision(state: i32) -> i32 needs { Values } {
     put(event, "revision", get(state, "revision"))
     Values.sync_stringify(event)
 }
-
-priv enum WsRead { Edit, Owner(str), Revision }
 
 // A cold poll must still reject corrupt checkpoints. Reuse validation only
 // while the durable image and both projection coordinates match exactly.
@@ -51,7 +44,7 @@ priv fn ws_current_header(state: i32, image: i32, local: i32) -> bool needs { Va
     if yes(Values.sync_same(image, get(local, "checkedImage"))) &&
         yes(Values.sync_same(revision, get(local, "checkedRevision"))) &&
         yes(Values.sync_same(count, get(local, "checkedRuns"))) { return true }
-    if ws_control(ws_open(state)) is .Some(control) {
+    if ws_control(ws_open(state, image)) is .Some(control) {
         // A previous Worker may have advanced the rows without the graph.
         if control.revision.to_f64() != Values.numeric(revision) { return false }
         assert control.slots.len().to_f64() == Values.numeric(count)
@@ -64,71 +57,100 @@ priv fn ws_current_header(state: i32, image: i32, local: i32) -> bool needs { Va
     false
 }
 
-priv fn workspace_state(read: WsRead = WsRead.Edit) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+@derive(Copy)
+priv struct WsHeader { state: i32, image: i32, layout: i32 }
+
+priv fn ws_header() -> WsHeader needs { Values, Entropy, StorageRead, ActorState, Environment } {
     let stored = kv("state")
     let state = if stored > 1 { stored } else { initial_state(ws_fixtures()) }
     let local = ActorState.sync_local()
     let check = !yes(get(local, "checkedLauncher"))
     let layout = if check { Values.sync_stringify(launcher(ws_fixtures())) } else { 0 }
     let changed = check && !yes(Values.sync_equal(kv("launcher"), layout))
-    let snapshot = Values.sync_metadata(state)
-    let image = ws_load_image()
-    put(snapshot, "actor", image)
-    let header = match read {
-        .Edit => false,
-        .Owner(since) => since == json(get(state, "revision")),
-        .Revision => true,
-    }
-    if !changed && header && ws_current_header(state, image, local) {
-        if check { put(local, "checkedLauncher", flag(true)) }
-        return state
-    }
-    if get(state, "messages") == 0 {
+    if check && !changed { put(local, "checkedLauncher", flag(true)) }
+    WsHeader { state, image: ws_load_image(), layout: if changed { layout } else { 0 } }
+}
+
+priv fn ws_poll(since: Option<str>) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+    let head = ws_header()
+    let header = match since { .Some(value) => value == json(get(head.state, "revision")), .None => true }
+    if head.layout == 0 && header && ws_current_header(head.state, head.image, ActorState.sync_local()) { return head.state }
+    ws_load(head).state
+}
+
+priv fn workspace_state() -> Workspace needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+    ws_load(ws_header())
+}
+
+priv fn ws_load(head: WsHeader) -> Workspace needs { Values, Sockets, StorageRead, StorageWrite, ActorState } {
+    let state = head.state
+    let inline = get(state, "messages") != 0
+    let messages: u64 = 0
+    if !inline {
         let count = get(state, "messageCount")
         let runs = ws_rows("run:", get(state, "runCount"))
         put(state, "messages", ws_rows("message:", count))
         put(state, "runs", runs)
         Values.remove(state, "messageCount")
         Values.remove(state, "runCount")
-        if changed || read is .Edit {
-            put(snapshot, "count", count)
-            put(snapshot, "runs", ws_runs(runs, 0))
-        }
+        messages = num(count).to_u64()
     }
     let runs = get(state, "runs")
-    for i in 0..Values.length(runs).to_u64() {
-        let task = Values.at(runs, i.to_i32())
-        if get(task, "messageId") <= 1 { put(task, "messageId", get(kv(field(task, "id")), "messageId")) }
+    let edit = Workspace { state, actor: ws_open(state, head.image), imageSize: Values.length(head.image), messages, repairs: [] }
+    if ws_control(edit.actor) is .Some(control) {
+        // A pre-graph writer may have advanced the rows during a rollback.
+        let newer = control.revision < Values.numeric(get(state, "revision")).to_u64()
+        if newer { edit.actor = ws_open(state, 0) } else {
+            assert control.slots.len() == Values.length(runs).to_u64()
+            put(state, "revision", Values.number(control.revision.to_f64()))
+        }
+        for i in 0..Values.length(runs).to_u64() {
+            let task = Values.at(runs, i.to_i32())
+            let repair = inline
+            if get(task, "messageId") <= 1 {
+                put(task, "messageId", get(kv(field(task, "id")), "messageId"))
+                repair = true
+            }
+            if !newer {
+                let status = js(ws_status_name(slot_status(control.slots[i])))
+                if !yes(Values.sync_same(get(task, "status"), status)) {
+                    put(task, "status", status)
+                    repair = true
+                }
+            }
+            if repair { edit.repairs.push(i) }
+        }
     }
-    ws_project(state, ws_open(state))
-    if changed {
-        workspace_save(state)
-        save("launcher", layout)
+    if head.layout != 0 {
+        ws_commit(mut edit)
+        save("launcher", head.layout)
+        put(ActorState.sync_local(), "checkedLauncher", flag(true))
     }
-    if check { put(local, "checkedLauncher", flag(true)) }
-    state
+    move edit
 }
 
-priv fn workspace_save(state: i32) needs { Values, Sockets, StorageRead, StorageWrite } {
-    ws_commit(state, Vec.new<WsMove>())
-}
-
-priv fn ws_store(state: i32) needs { Values, Sockets, StorageWrite } {
+priv fn ws_store(mut edit: Workspace, plan: WsPlan) needs { Values, Sockets, StorageWrite } {
+    let state = edit.state
+    let runs = get(state, "runs")
+    assert plan.count == Values.length(runs).to_u64()
+    put(state, "revision", Values.number(plan.revision.to_f64()))
+    edit.imageSize = ws_save_image(edit.imageSize, js(ws_encode(plan.image)))
     let records = Values.sync_assign(obj(), state)
     Values.remove(records, "messages")
     Values.remove(records, "runs")
-    // Snapshot data belongs only to this read/modify/write, never the owner view.
-    let snapshot = Values.sync_metadata(state)
     let messages = get(state, "messages")
-    let runs = get(state, "runs")
-    let count = int(Values.length(messages))
-    let start = if get(snapshot, "count") == 0 { 0 } else { num(get(snapshot, "count")) }
-    for i in start.to_u64()..Values.length(messages).to_u64() { save("message:$i", Values.at(messages, i.to_i32())) }
-    let previous = get(snapshot, "runs")
-    put(snapshot, "runs", ws_runs(runs, if previous == 0 { arr() } else { previous }))
-    put(snapshot, "count", count)
-    put(records, "messageCount", count)
-    put(records, "runCount", int(Values.length(runs)))
+    let count = Values.length(messages)
+    for i in edit.messages..count.to_u64() { save("message:$i", Values.at(messages, i.to_i32())) }
+    edit.messages = count.to_u64()
+    for write in plan.writes {
+        let (i, status) = write
+        let task = Values.at(runs, i.to_i32())
+        setstr(task, "status", ws_status_name(status))
+        save("run:$i", task)
+    }
+    edit.repairs = []
+    put(records, "messageCount", int(count))
+    put(records, "runCount", int(plan.count.to_i32()))
     save("state", records)
     let _ = Sockets.sync_socket_broadcast(ws_revision(state))
 }

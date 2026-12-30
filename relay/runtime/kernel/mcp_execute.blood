@@ -11,7 +11,7 @@ priv fn mcp_invoke(cmd: i32, bots: i32, target: i32, invocationKey: str, task: i
     let memories = get(task, "memoryIds")
     if memories <= 1 { memories = arr() }
     if Values.length(memories) > 0 {
-        let context = context_for(workspace_state(), field(task, "threadId"), field(task, "botId"))
+        let context = context_for(workspace_state().state, field(task, "threadId"), field(task, "botId"))
         if context < 0 || !mcp_subset(memories, get(context, "grants")) { return host_error("Memory access changed") }
     }
     let deciding = field(cmd, "type") == "decide"

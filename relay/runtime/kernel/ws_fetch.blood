@@ -43,7 +43,7 @@ priv fn ws_bots(state: i32) -> i32 needs { Values } {
 priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let cmd = Streams.wait_json(request)
     if cmd <= 1 || text(Values.sync_typeof(get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
-    let state = workspace_state()
+    let state = workspace_state().state
     let deciding = field(cmd, "type") == "decide"
     let id = field(cmd, "requestId")
     let local = ActorState.sync_local()
@@ -100,14 +100,14 @@ priv fn workspace_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Ide
     if path == "/api/notifications" { return notifications_fetch(request) }
     if path == "/api/events" {
         if text(Values.sync_header(request, js("Upgrade"))) != "websocket" { return problem(426, "Expected WebSocket") }
-        let socket = Sockets.wait_socket_open(ws_revision(workspace_state(WsRead.Revision)))
+        let socket = Sockets.wait_socket_open(ws_revision(ws_poll(.None)))
         if socket >= 0 { record("socket", "ok") }
         return socket
     }
     if path == "/api/mcp" { return ws_mcp(request, field(url, "origin"), started) }
     if text(Values.sync_prop(request, js("method"))) != "GET" { return ws_command(request, started) }
     let since = field(get(url, "params"), "since")
-    let state = workspace_state(WsRead.Owner(since.clone()))
+    let state = ws_poll(.Some(since.clone()))
     if since == json(get(state, "revision")) { return Values.sync_response(1, int(204), 0) }
     record("sync", "ok")
     ws_owner(state)

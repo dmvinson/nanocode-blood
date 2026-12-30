@@ -7,8 +7,8 @@ priv fn ws_resume(request: i32) -> relay.domain.ResumeDecision needs { Values, A
 }
 
 priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
-    let state = workspace_state()
-    let runs = get(state, "runs")
+    let edit = workspace_state()
+    let runs = get(edit.state, "runs")
     let requests: i32 = 0
     let resumed = Vec.new<WsMove>()
     let deciding = false
@@ -42,8 +42,8 @@ priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, Storag
             resumed.push(WsMove { index: i, action: .Resume, attempt: field(a, "attempt") })
         }
     }
-    if resumed.len() > 0 { ws_commit(state, resumed) }
-    let queued = ws_pending(state)
+    if resumed.len() > 0 { ws_commit(mut edit, resumed) }
+    let queued = ws_pending(edit)
     let count = Values.length(queued).to_u64()
     if count == 0 && !deciding { return 0 }
     // Arm redelivery before launching the batch. One failed RPC cannot stop the others.

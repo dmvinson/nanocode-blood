@@ -91,9 +91,7 @@ priv fn ws_load_image() -> i32 needs { Values, StorageRead } {
     Values.sync_join(parts, js(""))
 }
 
-priv fn ws_save_image(state: i32, encoded: i32) needs { Values, StorageWrite } {
-    let meta = Values.sync_metadata(state)
-    let previous = Values.length(get(meta, "actor"))
+priv fn ws_save_image(previous: i32, encoded: i32) -> i32 needs { Values, StorageWrite } {
     let size = Values.length(encoded)
     let count = if size <= WS_CHUNK { 0 } else { (size + WS_CHUNK - 1) / WS_CHUNK }
     for i in 0..count.to_u64() {
@@ -105,7 +103,7 @@ priv fn ws_save_image(state: i32, encoded: i32) needs { Values, StorageWrite } {
         for i in count.to_u64()..old.to_u64() { drop_key("ws:actor:1:$i") }
     }
     save("ws:actor:1", if count == 0 { encoded } else { int(count) })
-    put(meta, "actor", encoded)
+    size
 }
 
 priv fn ws_encode(image: WsImage) -> str {
@@ -123,9 +121,7 @@ priv fn decode_checkpoint<T: bind.Pack>(encoded: str) -> Option<T> {
     }
 }
 
-priv fn ws_open(state: i32) -> WsActor needs { Values, StorageRead } {
-    let meta = Values.sync_metadata(state)
-    let stored = get(meta, "actor")
+priv fn ws_open(state: i32, stored: i32) -> WsActor needs { Values, StorageRead } {
     let initial = WsControl { revision: Values.numeric(get(state, "revision")).to_u64(), slots: Vec.new<WsSlot>() }
     if stored == 0 {
         let runs = get(state, "runs")
@@ -139,11 +135,7 @@ priv fn ws_open(state: i32) -> WsActor needs { Values, StorageRead } {
             }
         }
     }
-    let actor = restore_workspace(initial, if stored == 0 { .None } else { .Some(text(stored)) })
-    if stored == 0 {
-        setstr(meta, "actor", ws_encode(WsImage { base: actor.graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }))
-    }
-    move actor
+    restore_workspace(initial, if stored == 0 { .None } else { .Some(text(stored)) })
 }
 
 priv fn restore_workspace(initial: WsControl, stored: Option<str>) -> WsActor {
@@ -170,55 +162,44 @@ priv fn ws_control(actor: WsActor) -> Option<WsControl> {
     move value
 }
 
-priv fn ws_project(state: i32, actor: WsActor, changes: Option<Vec<WsMove>> = .None) needs { Values, StorageRead } {
-    if ws_control(actor) is .Some(control) {
-        // A rollback can advance the legacy rows without updating the graph.
-        // Import that newer revision before any command changes those rows.
-        if control.revision < Values.numeric(get(state, "revision")).to_u64() {
-            Values.remove(Values.sync_metadata(state), "actor")
-            let _ = ws_open(state)
-            return
-        }
-        let runs = get(state, "runs")
-        assert control.slots.len() == Values.length(runs).to_u64()
-        put(state, "revision", Values.number(control.revision.to_f64()))
-        // Restore every slot on load. A commit can only change the slots
-        // addressed by its event, including repeated moves of the same slot.
-        let count = match changes { .Some(rows) => rows.len(), .None => control.slots.len() }
-        for n in 0..count {
-            let i = match changes { .Some(rows) => rows[n].index, .None => n }
-            setstr(Values.at(runs, i.to_i32()), "status", ws_status_name(slot_status(control.slots[i])))
-        }
-    }
+priv struct WsPlan {
+    image: WsImage, revision: u64, count: u64, writes: Vec<(u64, relay.domain.RunStatus)>,
 }
 
-priv fn advance_workspace(mut actor: WsActor, updates: Vec<WsMove>) -> WsImage {
+// Derive the durable image and the rows it projects from one graph event.
+// A repair and several moves may touch one slot. Only its final state matters.
+priv fn advance_workspace(mut actor: WsActor, updates: Vec<WsMove>, repairs: Vec<u64> = []) -> WsPlan {
     let image = WsImage { base: actor.graph.checkpoint(), tail: Vec.new<tardigrade.EventRecord>() }
     image.tail.push(actor.graph.send(actor.control, WsCommit { updates: updates.clone() }))
-    move image
+    let dirty = repairs.clone()
+    for change in updates { dirty.push(change.index) }
+    dirty.sort_by { a, b => a.cmp(b) }
+    let plan = WsPlan { image: move image, revision: 0, count: 0, writes: [] }
+    if ws_control(actor) is .Some(control) {
+        plan.revision = control.revision
+        plan.count = control.slots.len()
+        for n in 0..dirty.len() {
+            let i = dirty[n]
+            if n == 0 || i != dirty[n - 1] { plan.writes.push((i, slot_status(control.slots[i]))) }
+        }
+    }
+    move plan
 }
 
-priv fn ws_commit(state: i32, updates: Vec<WsMove>) needs { Values, Sockets, StorageRead, StorageWrite } {
-    let actor = ws_open(state)
-    let image = advance_workspace(mut actor, updates)
-    ws_project(state, actor, .Some(updates.clone()))
-    ws_save_image(state, js(ws_encode(image)))
-    ws_store(state)
+priv fn ws_commit(mut edit: Workspace, updates: Vec<WsMove> = []) needs { Values, Sockets, StorageWrite } {
+    let plan = advance_workspace(mut edit.actor, updates, edit.repairs)
+    ws_store(mut edit, plan)
 }
 
-priv fn ws_run_commit(state: i32, id: str, action: relay.domain.WsAction, attempt: str = "") needs { Values, Sockets, StorageRead, StorageWrite } {
-    let updates = Vec.new<WsMove>()
-    let index = ws_index(get(state, "runs"), id)
+priv fn ws_run_commit(mut edit: Workspace, index: i32, action: relay.domain.WsAction, attempt: str = "") needs { Values, Sockets, StorageWrite } {
     assert index >= 0
-    updates.push(WsMove { index: index.to_u64(), action, attempt: attempt.clone() })
-    ws_commit(state, updates)
+    ws_commit(mut edit, [WsMove { index: index.to_u64(), action, attempt: attempt.clone() }])
 }
 
-priv fn ws_pending(state: i32) -> i32 needs { Values, StorageRead } {
-    let actor = ws_open(state)
-    let pending = actor.graph.pending_effects()
+priv fn ws_pending(edit: Workspace) -> i32 needs { Values, StorageRead } {
+    let pending = edit.actor.graph.pending_effects()
     let queued = arr()
-    let runs = get(state, "runs")
+    let runs = get(edit.state, "runs")
     for i in 0..pending.len() {
         let command: Option<WsEnqueue> = try { Option.Some(atoms.unpack<WsEnqueue>(pending[i].payload.view_of())?) } catch {
             atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,

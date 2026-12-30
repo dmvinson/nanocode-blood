@@ -5,7 +5,7 @@
 const intrinsic = `assign base64Length charCodeAt clone date decode decode64 decoder
     encodeForm equal error fatalDecoder fromEntries header indexOf isArray iso join jose.header keys literalIndex
     lower match metadata paramsAll parse prop request request.header response response.json same
-    schema sha256Url sha256hex slice sort splice stringify trim typeof url urlProtocol urlSet utf8Length
+    schema sha256Url sha256hex slice sort splice stringify trim typeof unshift url urlProtocol urlSet utf8Length
     wellFormed words`.split(/\s+/)
 
 // Keep the marshalling ABI closed. Adding a method to the generator's ABI

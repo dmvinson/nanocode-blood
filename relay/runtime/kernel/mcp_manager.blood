@@ -57,9 +57,9 @@ priv fn mcp_snapshot() -> i32 needs { Values, StorageRead, Environment } {
 }
 
 priv fn mcp_changed() needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
-    let state = workspace_state()
-    workspace_save(state)
-    let runs = get(state, "runs")
+    let edit = workspace_state()
+    ws_commit(mut edit)
+    let runs = get(edit.state, "runs")
     for i in 0..Values.length(runs) {
         if field(Values.at(runs, i), "status") == "waiting" {
             let _ = Schedule.sync_alarm_start(Clock.sync_now())

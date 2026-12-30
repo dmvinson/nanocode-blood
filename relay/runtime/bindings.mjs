@@ -116,7 +116,7 @@ const mappings = {
   clone: call('structuredClone', 'a'),
   assign: call('Object.assign', 'a', 'b'),
   ...Object.fromEntries(
-    Object.entries({ slice: 2, splice: 2, sort: 0, join: 1, trim: 0, charCodeAt: 1, lower: 0, wellFormed: 0 }).map(
+    Object.entries({ slice: 2, splice: 2, unshift: 1, sort: 0, join: 1, trim: 0, charCodeAt: 1, lower: 0, wellFormed: 0 }).map(
       ([k, n]) => [
         k,
         method('a', { lower: 'toLowerCase', wellFormed: 'isWellFormed' }[k] ?? k, ...args.slice(1, 1 + n)),

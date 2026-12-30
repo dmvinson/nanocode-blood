@@ -46,8 +46,13 @@ priv fn native_snapshot(revision: u64, row: relay.domain.RunPatch, sent: Submitt
 
 priv fn restart_after(actor: WsActor, action: relay.domain.WsAction, attempt: str = "") -> WsActor {
     let live = actor.clone()
-    let image = advance_workspace(mut live, [WsMove { index: 0, action, attempt: attempt.clone() }])
-    restore_workspace(WsControl { revision: 0, slots: [] }, .Some(ws_encode(image)))
+    let plan = advance_workspace(mut live, [WsMove { index: 0, action, attempt: attempt.clone() }])
+    let restored = restore_workspace(WsControl { revision: 0, slots: [] }, .Some(ws_encode(plan.image)))
+    assert plan.count == 1 && plan.writes.len() == 1 && plan.writes[0].0 == 0
+    if ws_control(restored) is .Some(control) {
+        assert plan.revision == control.revision && plan.writes[0].1 == slot_status(control.slots[0])
+    }
+    move restored
 }
 
 priv fn native_status(actor: WsActor, revision: u64) -> relay.domain.RunStatus needs { std.test.Asserts } {

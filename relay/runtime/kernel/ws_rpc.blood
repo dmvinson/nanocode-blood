@@ -4,11 +4,13 @@ priv fn ws_current(a: i32) -> bool needs { Values, StorageRead } {
     field(kv(field(a, "id")), "attempt") == field(a, "attempt")
 }
 
-priv fn ws_advance(state: i32, a: i32, event: relay.domain.WsAction) -> i32 needs { Values, StorageRead } {
-    let task = ws_find(get(state, "runs"), field(a, "id"))
+priv fn ws_advance(state: i32, a: i32, event: relay.domain.WsAction) -> (i32, i32) needs { Values, StorageRead } {
+    let runs = get(state, "runs")
+    let index = ws_index(runs, field(a, "id"))
+    let task = Values.at(runs, index)
     let dest = relay.domain.transition(read_status<relay.domain.RunStatus>(task), event, ws_current(a))
-    if dest is .None { return 0 }
-    task
+    if dest is .None { return (-1, 0) }
+    (index, task)
 }
 
 priv fn ws_tools(bot: str) -> i32 needs { Values, StorageRead, Environment } {
@@ -47,9 +49,10 @@ priv fn ws_revoked(ids: i32, grants: i32) -> bool needs { Values } {
 }
 
 priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
-    let state = workspace_state()
+    let edit = workspace_state()
+    let state = edit.state
     let id = field(a, "id")
-    let task = ws_advance(state, a, .Start)
+    let (index, task) = ws_advance(state, a, .Start)
     let recovering = read_status<relay.domain.RunStatus>(task) == .Some(.Running)
     record("claim", if task == 0 { "stale" } else if recovering { "recovered" } else { "started" }, a)
     if task == 0 { return 1 }
@@ -68,14 +71,14 @@ priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, 
     // A continuation may quote a previously authorized tool result.
     if saved > 1 && ws_revoked(get(task, "memoryIds"), grants) {
         setstr(task, "text", "Memory access changed during approval. Start a new message.")
-        ws_run_commit(state, id, .Revoked)
+        ws_run_commit(mut edit, index, .Revoked)
         return 1
     }
     put(task, "memoryIds", grants)
     let history = if member { history_for(state, context, thread, origin) } else { arr() }
     if history < 0 { return history }
     setstr(task, "text", "")
-    ws_run_commit(state, id, .Start)
+    ws_run_commit(mut edit, index, .Start)
     let bot = ws_find(get(state, "bots"), bot_id)
     // Group membership does not confer private tool grants.
     let tools = if thread == bot_id { ws_tools(bot_id) } else { arr() }
@@ -101,17 +104,17 @@ priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, 
 }
 
 priv fn workspace_progress(a: i32, body: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
-    let state = workspace_state()
-    let task = ws_advance(state, a, .Progress)
+    let edit = workspace_state()
+    let (index, task) = ws_advance(edit.state, a, .Progress)
     if task == 0 { return flag(false) }
     put(task, "text", body)
-    ws_run_commit(state, field(task, "id"), .Progress)
+    ws_run_commit(mut edit, index, .Progress)
     flag(true)
 }
 
 priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
-    let state = workspace_state()
-    let task = ws_advance(state, a, .Progress)
+    let state = workspace_state().state
+    let (_, task) = ws_advance(state, a, .Progress)
     if task == 0 { return host_error("Inactive assignment") }
     let context = context_for(state, field(task, "threadId"), field(task, "botId"))
     if context < 0 { return context }
@@ -126,8 +129,8 @@ priv fn workspace_recall(a: i32, name: i32, args: i32) -> i32 needs { Values, En
 }
 
 priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    let state = workspace_state()
-    let task = ws_advance(state, a, .Progress)
+    let state = workspace_state().state
+    let (_, task) = ws_advance(state, a, .Progress)
     if task == 0 || field(task, "threadId") != field(task, "botId") { return host_error("Inactive assignment") }
     // Fence cancellation through the gap between pending invocation and publication.
     let id = field(task, "id")
@@ -159,9 +162,12 @@ priv fn workspace_invoke(a: i32, step: i32, connection: i32, tool: i32, args: i3
 }
 
 priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Schedule } {
-    let state = workspace_state()
+    let edit = workspace_state()
+    let state = edit.state
     let id = field(a, "id")
-    let task = ws_find(get(state, "runs"), id)
+    let runs = get(state, "runs")
+    let index = ws_index(runs, id)
+    let task = Values.at(runs, index)
     let approval_data = get(output, "approval")
     let (action, status) = match relay.domain.publish(read_status<relay.domain.RunStatus>(task), ws_current(a), yes(approval_data),
         yes(Values.sync_same(get(task, "requestId"), get(approval_data, "requestId"))), yes(get(output, "failed"))) {
@@ -210,7 +216,7 @@ priv fn workspace_finish(a: i32, output: i32, recovered: i32) -> i32 needs { Val
         if pack { setstr(message, "app", "pack") }
         Values.remove(task, "memoryIds")
     }
-    ws_run_commit(state, id, action)
+    ws_run_commit(mut edit, index, action)
     record("publish", ws_status_name(status), a)
     checkpoint()
     if status == .Waiting { return Schedule.wait_alarm_set(Clock.sync_now()) }

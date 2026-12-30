@@ -1,23 +1,24 @@
 namespace relay.kernel
 
-// Carry the invocation-local snapshot across the verification host's edit
-// boundary without adding it to the workspace or its stored representation.
 @export("relay_workspace_load")
-pub fn workspace_load_handle(snapshot: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
-    let state = workspace_state()
-    let _ = Values.sync_assign(snapshot, Values.sync_metadata(state))
-    state
+pub fn workspace_load_handle() -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
+    workspace_state().state
 }
 
+// A warm migration and the following edit share the same live graph.
 @export("relay_workspace_save")
-pub fn workspace_save_handle(state: i32, snapshot: i32, commit: i32) -> i32 needs { Values, Sockets, StorageRead, StorageWrite } {
-    let metadata = Values.sync_metadata(state)
-    let _ = Values.sync_assign(metadata, snapshot)
+pub fn workspace_save_handle(commit: i32) -> i32 needs { Values, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment } {
     let event = try { std.json.decode<WsCommit>(json(commit))? } catch {
         std.json.Bad { .. } => return host_error("Invalid workspace commit")
     }
-    ws_commit(state, event.updates)
-    Values.sync_assign(snapshot, metadata)
+    let edit = workspace_state()
+    if yes(get(commit, "warm")) { ws_commit(mut edit) }
+    let message = get(commit, "message")
+    let run = get(commit, "run")
+    if message > 1 { Values.push(get(edit.state, "messages"), message) }
+    if run > 1 { Values.push(get(edit.state, "runs"), run) }
+    ws_commit(mut edit, event.updates)
+    edit.state
 }
 
 @export("relay_initial_state")

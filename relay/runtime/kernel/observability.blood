@@ -33,27 +33,33 @@ priv fn record(stage: str, outcome: str, assignment: i32 = 0, ms: f64 = -1.0, at
     let size = Values.length(events)
     let ambient: i32 = 0
     let oldest: i32 = -1
-    let elapsed = ms
-    let queued = stage == "claim" && outcome == "started"
-    let claimed = if queued { field(sample, "attempt") } else { "" }
-    for i in 0..size {
-        let event = Values.at(events, i)
-        if !yes(get(event, "run")) { ambient += 1; oldest = i }
-        if queued && field(event, "outcome") == "queued" && field(event, "attempt") == claimed {
-            elapsed = time - Values.numeric(get(event, "at"))
-            queued = false
+    // Turns always evict from the tail, regardless of the ambient mix.
+    if !turn {
+        for i in 0..size {
+            if !yes(get(Values.at(events, i), "run")) { ambient += 1; oldest = i }
         }
     }
     let index = evict(size, ambient, oldest, if turn { 1 } else { 0 })
     if index == -2 { return }
+    let elapsed = ms
+    if stage == "claim" && outcome == "started" {
+        let claimed = field(sample, "attempt")
+        for i in 0..size {
+            let event = Values.at(events, i)
+            if field(event, "outcome") == "queued" && field(event, "attempt") == claimed {
+                elapsed = time - Values.numeric(get(event, "at"))
+                break
+            }
+        }
+    }
     if elapsed >= 0.0 && elapsed <= 86400000.0 && diag_integer(elapsed) {
         put(sample, "ms", Values.number(elapsed))
     }
-    let next = arr()
-    Values.push(next, sample)
-    for i in 0..size {
-        if i != index { Values.push(next, Values.at(events, i)) }
-    }
+    // Keep the checkpoint snapshot untouched until the next persistence boundary.
+    let end = if index >= 0 && index == size - 1 { index } else { size }
+    let next = Values.sync_slice(events, int(0), int(end))
+    if index >= 0 && index < end { let _ = Values.sync_splice(next, int(index), int(1)) }
+    let _ = Values.sync_unshift(next, sample)
     put(ActorState.sync_local(), "diagnostics:v1", next)
 }
 
