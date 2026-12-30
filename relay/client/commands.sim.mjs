@@ -46,30 +46,40 @@ export async function exercise(world, view, record) {
     return reply
   }
 
-  assert.deepEqual(view({ state, thread, page: 'chat' }).rows.map(r => r.kind), ['heading', 'compose'])
-  await act('new', 'bot.create', { text: 'Guide' })
+  assert.deepEqual(view({ state, thread, page: 'chat' }).rows.map(r => r.kind), ['compose'])
+  assert.equal(view({ state, thread, page: 'new' }).bots[0].avatar, '')
+  await act('new', 'bot.create', { text: 'Guide', avatar: '2' })
   assert.equal(state.bots.at(-1).name, 'Guide')
+  assert.equal(state.bots.at(-1).avatar, '2')
   const bot = view({ state, thread, page: 'new' }).bots.at(-1)
-  const fields = { text: 'Ranger', instructions: 'Plan day hikes.' }
+  assert.equal(bot.avatar, '2')
+  const fields = { text: 'Ranger', avatar: '5', instructions: 'Plan day hikes.' }
   const profile = clientStep('forms', { event: 'submit', kind: 'profile', action: { botId: bot.id }, ...fields })
   assert.equal(profile.effect, 'request')
   const edit = { state, page: 'chat', thread: bot.id, command: profile.command, fields, effect: profile.effect, index: 0 }
   state = await request('command', profile.command)
   assert.equal(state.bots.find(b => b.id === bot.id).instructions, 'Plan day hikes.')
+  assert.equal(state.bots.find(b => b.id === bot.id).avatar, fields.avatar)
   record(profile.command.type, state, edit)
   assert.deepEqual(view({ state, page: 'chat', thread: bot.id }).bots.at(-1),
-    { id: bot.id, name: fields.text, instructions: fields.instructions, model: '' })
-  await act('new', 'group.create', { text: 'Camp', members: ['scout', 'writer'] })
+    { id: bot.id, name: fields.text, avatar: fields.avatar, instructions: fields.instructions, model: '' })
+  await request('command', { ...profile.command, avatar: '7' }, 400)
+  assert.deepEqual(await request('state'), state)
+  // A pre-avatar client can still edit the profile without erasing the portrait.
+  state = await request('command', { type: 'bot.update', botId: bot.id, name: fields.text, instructions: 'Plan hikes.', model: '' })
+  assert.equal(state.bots.at(-1).avatar, fields.avatar)
+  await act('group', 'group.create', { text: 'Camp', members: ['scout', 'writer'] })
   const group = state.threads.at(-1)
   assert.deepEqual(group.botIds, ['scout', 'writer'])
   thread = group.id
-  assert.deepEqual(view({ state, thread, page: 'chat' }).rows.map(r => r.kind), ['heading', 'compose'])
+  assert.deepEqual(view({ state, thread, page: 'chat' }).rows.map(r => r.kind), ['compose'])
   await act('chat', 'message.send', { text: 'Rain?', recipient: 'writer' })
   assert.equal(state.runs.at(-1).botId, 'writer')
   await act('chat', 'run.reassign', {}, row => row.action.botId === 'scout')
   await act('chat', 'run.cancel')
   await restart()
   state = await request('state')
+  assert.equal(state.bots.find(b => b.id === bot.id).avatar, fields.avatar)
   assert.equal(state.runs.at(-1).status, 'cancelled')
   await act('chat', 'run.retry')
   assert.equal(state.runs.at(-1).botId, 'scout')

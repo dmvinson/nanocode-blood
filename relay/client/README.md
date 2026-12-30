@@ -72,11 +72,11 @@ Replay with a pending retry for run `r` and client `old` alongside an unrelated 
 
 ## Local checks
 
-1. In an empty workspace, create a bot. Leave a draft, switch to Apps, search for Saved facts and return to Messages. Check that the draft remains on that device.
-2. Create a second bot. In Saved facts, add two facts for the first bot, share just one with the second bot and check the sharing status on both clients.
-3. Inspect a group chat. The recipient picker must offer members only. Check a running reply while selecting older text and scrolling away from the end.
-4. Open Connections and connect a trusted MCP server. Set a read-only tool to Ask every time for one bot and leave the other off. Submit JSON, review the exact arguments in Approvals, reject the request and turn access off. Only read-only tools offer automatic runs.
+1. Create a bot, choose an avatar and model, then leave a draft. Open Apps → Request an app. Check that the draft remains on that device and nothing was sent.
+2. Create a second bot. In Settings → Memory, select the first bot, add two memories and share just one with the second bot. Check the sharing status on both clients.
+3. Choose New group in the Messages menu. The recipient picker must offer members only. Check a running reply while selecting older text and scrolling away from the end.
+4. Open Settings → Connections and connect a trusted MCP server. Set a read-only tool to Ask first for one bot and leave the other off. Submit JSON, review the exact arguments in Approvals, reject the request and turn access off. Only read-only tools offer automatic runs.
 
 From `relay/`, run `make -C client web`, `bun client/coverage.mjs`, then `bun client/browser-parity.mjs`. Coverage writes synthetic checkpoints to `client/.blood/controls.json`. Chromium and the `ios/parity.yml` XCUITest schemes render those same checkpoints. Run `sh ios/archive.sh parity` to generate the test project, then test both schemes as in the Relay workflow. Regenerate the normal project before archiving. The gate checks rendered controls, not live OAuth, OS permission grants, or delivery of push notifications.
 
-On iPhone, tap the conversation portrait or the active Messages tab to search bots and groups. Check that switching to Apps and back preserves drafts. The signed app adds account sign-out in Settings. Check spoken VoiceOver output, keyboard avoidance and scrolling with a long live reply on a device before release.
+On iPhone, tap the active Messages tab, then tap Search to find bots and groups. Check that switching to Apps and back preserves drafts. The signed app adds account sign-out in Settings. Check spoken VoiceOver output, keyboard avoidance and scrolling with a long live reply on a device before release.

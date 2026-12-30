@@ -3,6 +3,15 @@ namespace relay.protocol
 @derive(Copy, Eq)
 pub enum RunKind { Send, Retry, Cancel, Reassign }
 
+// Omission preserves a saved portrait; an empty ID follows the bot name.
+pub fn valid_avatar(avatar: Option<str>) -> bool {
+    let .Some(id) = avatar else { return true }
+    match id {
+        "" | "1" | "2" | "3" | "4" | "5" | "6" => true,
+        _ => false,
+    }
+}
+
 // Only closed protocol labels may be stored or displayed as server diagnostics.
 pub fn diagnostic_tag(stage: str, outcome: str) -> bool {
     match stage {

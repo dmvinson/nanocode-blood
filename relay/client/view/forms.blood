@@ -23,6 +23,7 @@ priv struct Action {
     @std.Json(omit_empty: true) requestId: str = "",
     @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
     @std.Json(omit_empty: true) name: str = "",
+    @std.Json(omit_empty: true) avatar: Option<str> = Option.None,
     @std.Json(omit_empty: true) instructions: Option<str> = Option.None,
     @std.Json(omit_empty: true) model: Option<str> = Option.None,
     @std.Json(omit_empty: true) botIds: Vec<str> = Vec.new<str>(),
@@ -41,7 +42,7 @@ priv enum FormsEvent {
 
 @derive(Eq, std.Json)
 priv struct FormsFields {
-    text: str, members: Vec<str> = Vec.new<str>(),
+    text: str, avatar: str = "", members: Vec<str> = Vec.new<str>(),
     provider: str = "", model: str = "", instructions: str = "",
 }
 
@@ -50,6 +51,7 @@ priv struct FormsInput {
     event: FormsEvent, kind: str = "", action: Action = Action {},
     query: str = "", listing: str = "", loading: bool = false,
     text: str = "", attachment: bool = false,
+    avatar: Option<str> = Option.None,
     provider: str = "", model: str = "", instructions: str = "",
     recipients: Vec<str> = Vec.new<str>(), recipient: str = "",
     bots: Vec<str> = Vec.new<str>(), members: Vec<str> = Vec.new<str>(), toggle: str = "",
@@ -149,7 +151,8 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
         if result.clear {
             result.reset = req.kind != "profile"
             if req.kind == "profile" { result.notice = "Profile saved." }
-            if req.page == "new" && (req.action.op == .Some(relay.protocol.ClientCommand.CreateBot) || req.action.op == .Some(relay.protocol.ClientCommand.CreateGroup)) {
+            if (req.page == "new" && req.action.op == .Some(relay.protocol.ClientCommand.CreateBot)) ||
+                (req.page == "group" && req.action.op == .Some(relay.protocol.ClientCommand.CreateGroup)) {
                 for id in req.rooms {
                     if !req.known.contains(id) { result.open = id.clone(); break }
                 }
@@ -183,7 +186,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
         result.ready = match op {
             .Send => req.attachment || !blank,
             .CreateGroup => !blank && !result.members.is_empty(),
-            .CreateBot | .UpdateBot => !blank && forms_model(req.provider, clientTrim(req.model)),
+            .CreateBot | .UpdateBot => !blank && relay.protocol.valid_avatar(req.avatar) && forms_model(req.provider, clientTrim(req.model)),
             .Remember | .Call => !blank,
             _ => false,
         }
@@ -208,11 +211,13 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
             let id = clientTrim(req.model)
             let value = clientTrim(req.text)
             if blank || value.len() > 80 || value.contains("\n") || value.contains("\r") { return FormsResult { notice: "Invalid bot name" } }
+            if !relay.protocol.valid_avatar(req.avatar) { return FormsResult { notice: "Invalid avatar" } }
             if !forms_model(req.provider, id) { return FormsResult { notice: "Invalid model" } }
             if req.instructions.len() > 8000 { return FormsResult { notice: "Instructions too long" } }
             cmd.name = req.text.clone()
+            cmd.avatar = req.avatar.clone()
             cmd.model = Option.Some("${req.provider}$id")
-            if op == relay.protocol.ClientCommand.UpdateBot { cmd.instructions = Option.Some(req.instructions.clone()) }
+            if op == relay.protocol.ClientCommand.UpdateBot || !req.instructions.is_empty() { cmd.instructions = Option.Some(req.instructions.clone()) }
         },
         .CreateGroup => {
             if blank { return FormsResult { notice: "Name required" } }

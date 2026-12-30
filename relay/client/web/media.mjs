@@ -1,4 +1,5 @@
 import { clientStep } from './view.mjs'
+import { icon } from './chrome.mjs'
 
 const media = (event, facts) => clientStep('media', { event, ...facts })
 
@@ -66,10 +67,12 @@ export function composerMedia(form, input, send, draft, change) {
     input.required = !file
     send.disabled = !!(importing || voice)
     attach.hidden = !!(importing || voice)
-    attach.textContent = file ? 'Remove' : 'Attach'
+    attach.ariaLabel = file ? 'Remove' : 'Attach'
+    attach.replaceChildren(file ? 'Remove' : icon('plus'))
     attach.title = file ? `Remove ${file.name}` : 'Photo or UTF-8 text file up to 128 KiB'
     dictate.hidden = !!importing || !!voice && voice.phase !== 'listening'
-    dictate.textContent = voice ? 'Stop' : 'Dictate'
+    dictate.ariaLabel = dictate.title = voice ? 'Stop' : 'Dictate'
+    dictate.replaceChildren(voice ? 'Stop' : icon('mic'))
     cancel.hidden = !send.disabled
     bar.toggleAttribute('data-active', send.disabled)
     status.textContent = message || (importing ? 'Preparing…' : voice ? voice.transcript ||

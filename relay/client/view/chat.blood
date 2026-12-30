@@ -58,7 +58,7 @@ priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run, offerLogin: b
         }
     }
     if r.status == "queued" || r.status == "running" {
-        rows.push(component(.Button { title: "Cancel", action: Action { op: .Some(relay.protocol.ClientCommand.Cancel), runId: r.id.clone() } }))
+        rows.push(component(.Button { title: "Stop", action: Action { op: .Some(relay.protocol.ClientCommand.Cancel), runId: r.id.clone() } }))
         let dm = direct(room)
         let members = membership(room.botIds)
         for b in s.bots {
@@ -138,7 +138,7 @@ priv fn inbox(mut v: Screen, s: State, tid: str) {
     for i in order {
         let room = s.threads[i]
         let last = latest[i]
-        let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
+        let preview = if last == 0 { "" } else { message_text(s.messages[last - 1]) }
         let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
         v.inbox.push(component(.Thread { title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), editorKey: "compose:${room.id}", selected: tid == room.id, activity: activity, recipients: room.botIds.clone() }))
     }
@@ -163,9 +163,6 @@ priv fn chat(mut v: Screen, s: State, tid: str, connected: bool) {
                 let r = s.runs[j]
                 run_rows(mut v.rows, s, room, r, !connected && login.lookup(r.botId) == .Some(j))
             }
-        }
-        if v.rows.is_empty() {
-            v.rows.push(component(.Heading { title: "Start a conversation with ${room.name}" }))
         }
         v.rows.push(component(.Compose { title: "Message ${room.name}", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(relay.protocol.ClientCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } }))
     }

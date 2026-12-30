@@ -3,6 +3,7 @@ import { clientStep, diagnosticHint } from './view.mjs'
 let limit
 const local = []
 const dialog = document.querySelector('dialog[aria-labelledby="diagnosticTitle"]')
+const trigger = document.querySelector('#diagnostics')
 const list = document.querySelector('#events')
 const status = document.querySelector('#diagnosticStatus')
 const refresh = document.querySelector('#refreshDiagnostics')
@@ -70,7 +71,8 @@ function show(server, selected = '') {
     list.append(row)
   }
   if (!list.childElementCount) list.textContent = 'No recent events.'
-  filter.hidden = filter.length < 2
+  filter.hidden = false
+  filter.disabled = filter.length < 2
   if (selected && filter.namedItem(selected)) filter.value = selected
   filter.onchange()
 }
@@ -124,10 +126,10 @@ async function load() {
 export function clearDiagnostics() {
   local.length = 0
   dialog.close()
-  document.querySelector('#diagnostics').hidden = true
+  trigger.hidden = true
 }
 
-document.querySelector('#diagnostics').onclick = () => {
+trigger.onclick = () => {
   dialog.showModal()
   load()
 }

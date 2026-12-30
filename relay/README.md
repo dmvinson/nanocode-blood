@@ -42,17 +42,17 @@ bun run check:core
 
 For the full suite, run `bun run check` (build, core and Cloudflare). Only the Cloudflare toolchain needs Node 26: `bun run check:cloudflare`, `bun run dev` and Wrangler deployment. Keep these on Node until [Bun supports Miniflare's dispatcher](https://github.com/oven-sh/bun/issues/39247) and both the isolation and restart checks pass under Bun. Production runs on workerd.
 
-See the [client guide](client/README.md) for local builds and device checks. In an empty workspace, choose **Create your first bot** in Messages and select a model. Apps opens Connections, Saved facts and Approvals for that workspace.
+See the [client guide](client/README.md) for local builds and device checks. Create a bot in Messages and select a model. Use **Settings** for Accounts, Connections, Memory, Approvals and Diagnostics. **Apps → Request an app** opens a bot conversation without sending a message.
 
-## Update Apps without rebuilding the phone app
+## Update workspace settings without rebuilding the phone app
 
 Change the tiles in `launcher` in `runtime/kernel/hist_plugins.blood`, rebuild and deploy the Worker. On the first workspace read after a change, Relay advances the existing sync revision. Open clients pick it up through the same socket or poll as a message. Redeploying an identical layout does nothing. Restoring an earlier layout advances the revision again, without reverting workspace data.
 
-Version 1 accepts a new order and short titles for Connections, Saved facts and Approvals, each exactly once. The shared Blood view supplies the controls, commands and live values. An unsupported or malformed layout falls back to the built-in tiles. Older builds ignore the extra field. Adding a native component or a new destination still requires an app build.
+Version 1 accepts a new order and short titles for Connections, Memory and Approvals, each exactly once. The client displays the legacy default memory title as **Memory**. The shared Blood view supplies the controls, commands and live values. An unsupported or malformed layout falls back to the built-in tiles. Adding a native component or a new destination still requires an app build.
 
 ## Connect MCP tools
 
-Open Apps → Connections on web, iPhone or Mac. Add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. The workspace completes the exchange and returns you to the client that started it. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
+Open Settings → Connections on web, iPhone or Mac. Add a Streamable HTTP endpoint with no authentication, bearer token, custom headers or OAuth. Register `https://<workspace>/mcp-callback` for OAuth when using an existing client. The workspace completes the exchange and returns you to the client that started it. For local-process servers, configure the [optional stdio Worker](mcp/stdio/README.md). Never paste credentials in a message. The Worker stores connection credentials separately from client state.
 
 Each tool starts off for every bot. Only give Auto to trusted servers: the server supplies its own read-only hint. Other tools require a decision on every call. Refreshing a changed tool removes its grant. A bot can make up to six sequential MCP calls in its own DM. Groups inherit no MCP grants. Relay returns results to the selected provider, including after approval. If delivery is uncertain, check the remote service before repeating the action.
 

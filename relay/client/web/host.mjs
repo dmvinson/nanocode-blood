@@ -4,8 +4,23 @@ import { composerMedia } from './media.mjs'
 import { saveEnqueue, saveSnapshot, restoreSnapshot, snapshot } from './storage.mjs'
 import wasm from 'relay:view'
 import { clearDiagnostics, record, uuid } from './diagnostics.mjs'
+import { header, icon } from './chrome.mjs'
 
 const $ = (selector) => document.querySelector(selector)
+header()
+const special = { accounts: $('#connection'), notifications: $('#alertSetting'), diagnostics: $('#diagnostics'), signout: $('#signOut') }
+for (const [name, control] of Object.entries(special)) {
+  control.prepend(icon(name))
+  if (name === 'accounts' || name === 'diagnostics') control.append(icon('go'))
+}
+$('#back').prepend(icon('back'))
+$('#closeDiagnostics').prepend(icon('back'))
+$('#toggleSearch').append(icon('search'))
+$('#openCreate').append(icon('plus'))
+$('#edit').append(icon('more'))
+$('#choices a').prepend(avatar('Scout'))
+$('#choices a:last-child').prepend(icon('people'))
+let memoryBot = '', editing = '', requesting = ''
 const drafts = new Map()
 const outbox = new Map()
 
@@ -26,14 +41,15 @@ let view,
   signedOut = false,
   chatGPTConnected = false,
   lastRoute
-const el = (tag, cls, text = '') => {
+function el(tag, cls, text = '') {
   const node = document.createElement(tag)
   node.className = cls
   node.textContent = text
   return node
 }
 
-function avatar(name) {
+function avatar(name, picture) {
+  name = ['Scout', 'Ranger', 'Camp', 'Orbit', 'Moss', 'Vector'][Number(picture) - 1] ?? name
   const icon = el('canvas', 'avatar')
   icon.width = icon.height = 12
   icon.ariaHidden = 'true'
@@ -87,64 +103,71 @@ function setup(servers) {
     if (await request({ type: plan.effect, name: label.value.trim(), target }, true)) {
       node.reset()
       node.onchange({ target: transport })
+      node.closest('details')?.removeAttribute('open')
     }
   }
   return node
 }
 
-function profile(bot) {
-  const node = el('details', 'profile')
-  const key = `profile:${bot.id}`
-  node.id = key
-  const draft = drafts.get(key)
-  node.open = !!draft
-  const editor = el('form', 'setup')
-  for (const name of ['name', 'instructions']) {
-    const label = el('label', '', name[0].toUpperCase() + name.slice(1))
-    const field = el(name === 'instructions' ? 'textarea' : 'input', '')
-    field.name = name
-    field.required = name === 'name'
-    field.value = (draft ?? bot)[name] ?? ''
-    label.append(field)
-    editor.append(label)
+function identity(editor, input, bot, members) {
+  const draft = drafts.get(editor.id)
+  const portrait = el('div', 'portrait')
+  const preview = el('div', 'stack')
+  const fields = el('div', 'identityInput')
+  input.autocomplete = 'off'
+  input.maxLength = 80
+  input.name = 'name'
+  fields.append(input)
+  portrait.append(preview, fields)
+  editor.append(portrait)
+  if (members) return () => {
+    const selected = members()
+    preview.replaceChildren(...selected.slice(0, 3).map(b => avatar(b.name, b.avatar)))
+    if (!selected.length) preview.append(icon('people'))
   }
-  modelFields(editor, draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' }), node)
-  editor.oninput = () => drafts.set(key, Object.fromEntries(new FormData(editor)))
-  editor.onsubmit = async (event) => {
-    event.preventDefault()
-    const sent = drafts.get(key)
-    const { name, ...fields } = Object.fromEntries(new FormData(editor))
-    const result = clientStep('forms', { event: 'submit', kind: 'profile', busy,
-      action: { botId: bot.id }, text: name, ...fields })
-    if (result.notice) $('#notice').textContent = result.notice
-    if (!result.command) return
-    const accepted = await request(result.command)
-    const done = clientStep('forms', { event: 'complete', kind: 'profile', accepted, unchanged: drafts.get(key) === sent })
-    if (done.clear) {
-      drafts.delete(key)
-      document.getElementById(key)?.removeAttribute('open')
-      $('#notice').textContent = done.notice
-    }
+  input.placeholder = 'Name your bot'
+  const faces = el('div', 'faces')
+  const picture = el('input', '')
+  picture.type = 'hidden'
+  picture.name = 'avatar'
+  picture.defaultValue = draft?.avatar ?? (bot ? bot.avatar : '1') ?? ''
+  for (let i = 1; i <= 6; i++) {
+    const face = el('button', '')
+    face.type = 'button'
+    face.ariaLabel = `Avatar ${i}`
+    face.append(avatar('', i))
+    face.onclick = () => { picture.value = String(i); editor.oninput() }
+    faces.append(face)
   }
-  const save = el('button', 'primary', 'Save profile')
-  save.dataset.command = 'bot.update'
-  editor.append(save)
-  node.append(el('summary', '', bot.name), editor)
-  return node
+  fields.append(faces, picture)
+  modelFields(editor, draft ?? clientStep('forms', { event: 'model', model: bot?.model ?? '' }))
+  const instructions = el('textarea', '')
+  instructions.name = 'instructions'
+  instructions.ariaLabel = 'Instructions'
+  instructions.placeholder = 'What should this bot do?'
+  instructions.maxLength = 8000
+  instructions.value = draft?.instructions ?? bot?.instructions ?? ''
+  editor.append(instructions)
+  return () => {
+    preview.replaceChildren(avatar(input.value.trim(), picture.value))
+    Array.from(faces.children).forEach((face, i) => { face.ariaPressed = String(i + 1 === Number(picture.value)) })
+  }
 }
 
-function modelFields(editor, saved, profile) {
+function modelFields(editor, saved) {
   editor.append($('#modelSettings').content.cloneNode(true))
   const { provider, model } = editor.elements
   const row = editor.querySelector('.modelRow')
+  row.append(icon('down'))
   const dialog = editor.querySelector('.modelPicker')
   const search = dialog.querySelector('input')
   const list = dialog.querySelector('.choices')
-  let listing = '', pending
+  let listing = '', pending, original
   provider.value = saved.provider
   model.value = saved.model
   function choose(id) {
     model.value = id
+    original = undefined
     dialog.close()
     renderModels()
     editor.oninput()
@@ -152,8 +175,9 @@ function modelFields(editor, saved, profile) {
   function renderModels() {
     const fields = clientStep('forms', { event: 'model', provider: provider.value, model: model.value,
       query: search.value, listing, loading: !!pending })
-    row.querySelector('span').textContent = fields.title
-    dialog.querySelector('strong').textContent = provider.selectedOptions[0].text
+    const option = provider.selectedOptions[0]
+    row.querySelector('span').textContent = `${option.text} · ${fields.title}`
+    dialog.querySelector('small').textContent = option.dataset.billing
     list.replaceChildren()
     if (fields.follow) {
       const follow = el('button', 'follow', 'Follow default')
@@ -179,11 +203,9 @@ function modelFields(editor, saved, profile) {
     }
     return fields
   }
-  renderModels()
-  if (profile) profile.ontoggle = () => {
-    if (profile.open && renderModels().resolveTitle) discover()
-  }
+  if (renderModels().resolveTitle) discover()
   row.onclick = () => {
+    original = { provider: provider.value, model: model.value, listing }
     search.value = ''
     dialog.showModal()
     discover()
@@ -203,8 +225,19 @@ function modelFields(editor, saved, profile) {
     listing = data
     renderModels()
   }
-  dialog.onclose = () => { if (!dialog.open) { pending?.abort(); pending = undefined } }
+  dialog.onclose = () => {
+    if (dialog.open) return
+    pending?.abort()
+    pending = undefined
+    if (original) {
+      provider.value = original.provider
+      model.value = original.model
+      listing = original.listing
+      renderModels()
+    }
+  }
   dialog.querySelector('button').onclick = () => dialog.close()
+  provider.oninput = event => event.stopPropagation()
   search.oninput = event => {
     event.stopPropagation()
     renderModels()
@@ -215,8 +248,7 @@ function modelFields(editor, saved, profile) {
     listing = ''
     model.value = ''
     search.value = ''
-    renderModels()
-    editor.oninput()
+    discover()
   }
   editor.onreset = () => queueMicrotask(() => { model.value = ''; renderModels() })
 }
@@ -230,35 +262,55 @@ function form(row, bots) {
   node.onreset = () => { members = [] }
   const input = el(['compose', 'call'].includes(kind) ? 'textarea' : 'input', '')
   input.placeholder = input.ariaLabel = title
-  input.value = drafts.get(key)?.text ?? row.detail
+  input.value = drafts.get(key)?.text ?? row.bot?.name ?? row.detail
+  const fields = () => ({ text: input.value, members,
+    provider: node.elements.provider?.value, model: node.elements.model?.value,
+    instructions: node.elements.instructions?.value, avatar: node.elements.avatar?.value })
+  const button = el('button', 'primary', 'Add')
+  button.dataset.command = action.type
+  let update
   node.oninput = () => {
-    drafts.set(key, { text: input.value, members,
-      provider: node.elements.provider?.value, model: node.elements.model?.value,
-      attachment: drafts.get(key)?.attachment })
+    drafts.set(key, { ...fields(), attachment: drafts.get(key)?.attachment })
+    update?.()
     if (kind === 'compose') {
       saveChat()
       filter()
     }
   }
   input.required = true
-  if (kind === 'group')
+  if (kind === 'group' || kind === 'profile' || action.type === 'bot.create') {
+    node.classList.add('editor')
+    button.textContent = kind === 'group' ? 'Create group' : row.bot ? 'Save changes' : 'Create bot'
+    const preview = identity(node, input, row.bot, kind === 'group' && (() => bots.filter(bot => members.includes(bot.id))))
+    update = () => {
+      preview()
+      button.disabled = !clientStep('forms', { event: 'ready', kind, action, ...fields(), bots: ids }).ready
+    }
+    update()
+  }
+  if (kind === 'group') {
+    const list = el('div', 'members')
     for (const bot of bots) {
       const label = el('label', '', bot.name)
       const checkbox = el('input', '')
       checkbox.type = 'checkbox'
+      checkbox.name = 'member'
       checkbox.value = bot.id
       checkbox.checked = members.includes(bot.id)
       checkbox.oninput = () => {
         members = clientStep('forms', { event: 'select', bots: ids, members, toggle: bot.id }).members
       }
-      label.prepend(checkbox)
-      node.append(label)
+      label.prepend(avatar(bot.name, bot.avatar))
+      label.append(checkbox, icon('check'))
+      list.append(label)
     }
+    node.append(list)
+  }
   if (row.recipients.length > 1) {
     const select = el('select', '')
     select.ariaLabel = 'Reply from'
     for (const id of row.recipients)
-      select.add(new Option(bots.find((b) => b.id === id)?.name ?? id, id))
+      select.add(new Option(`To ${bots.find((b) => b.id === id)?.name ?? id}`, id))
     const recipient = drafts.get(`recipient:${action.threadId}`)
     select.value = clientStep('forms', { event: 'select', recipients, recipient }).recipient
     select.onchange = () => {
@@ -267,19 +319,16 @@ function form(row, bots) {
     }
     node.append(select)
   }
-  node.append(input)
-  if (action.type === 'bot.create') {
-    node.classList.add('setup')
-    modelFields(node, drafts.get(key) ?? clientStep('forms', { event: 'model' }))
-  }
-  const button = el('button', 'primary', kind === 'compose' ? '↑' : 'Add')
-  button.dataset.command = action.type
+  if (!update) node.append(input)
   if (kind === 'call') {
     button.textContent = title
     input.ariaLabel = `JSON arguments · ${title}`
     input.spellcheck = false
   }
   if (kind === 'compose') {
+    input.placeholder = row.requesting ? 'Describe your app…' : 'Message'
+    input.rows = 1
+    button.replaceChildren(icon('up'))
     button.ariaLabel = 'Send'
     composerMedia(node, input, button, () => drafts.get(key), attachment => {
       drafts.set(key, { text: input.value, attachment })
@@ -298,20 +347,28 @@ function form(row, bots) {
     if (button.disabled) return
     const { command, effect, notice } = clientStep('forms', { event: 'submit', kind, action, busy,
       attachment: !!drafts.get(key)?.attachment,
-      text: input.value, members, bots: ids, recipients,
-      provider: node.elements.provider?.value, model: node.elements.model?.value,
+      ...fields(), bots: ids, recipients,
       recipient: recipients.length > 1 ? node.querySelector('select').value : undefined })
     if (notice) $('#notice').textContent = notice
     if (!command) return
-    if (effect === 'send') return send(command, input)
+    if (effect === 'send') {
+      requesting = ''
+      input.placeholder = 'Message'
+      return send(command, input)
+    }
     const sent = drafts.get(key)
-    const known = page === 'new' ? state.threads.map(room => room.id) : []
+    const rooms = () => ['new', 'group'].includes(page) ? state.threads.map(room => room.id) : []
+    const known = rooms()
     const accepted = await request(command, effect === 'mcp')
     const current = drafts.get(key)
     const done = clientStep('forms', { event: 'complete', kind, action, accepted, unchanged: current === sent,
-      page, known, rooms: page === 'new' ? state.threads.map(room => room.id) : [] })
+      page, known, rooms: rooms() })
     if (done.clear) {
       drafts.delete(key)
+      if (kind === 'profile' && editing === row.bot.id) {
+        editing = ''
+        render()
+      }
       // Sync can move or replace the submitting form before it returns.
       if (done.reset) document.getElementById(key)?.reset()
     }
@@ -320,8 +377,13 @@ function form(row, bots) {
   return node
 }
 
+function disclosure(title, content) {
+  const details = el('details', 'disclosure')
+  details.append(el('summary', '', title), content)
+  return details
+}
+
 function widget(r, bots) {
-  if (r.kind === 'profile') return profile(r.bot)
   if (r.kind === 'pending') {
     const { command, error } = r.entry
     const bubble = command.text ? widget({ kind: 'mine', detail: command.text, action: {} }, bots)
@@ -343,22 +405,62 @@ function widget(r, bots) {
     }
     return bubble
   }
-  if (r.kind === 'setup') return setup(r.recipients)
+  if (r.kind === 'setup') {
+    const details = disclosure('Add connection', setup(r.recipients))
+    const summary = details.querySelector('summary')
+    summary.className = 'action'
+    summary.prepend(icon('plus'))
+    return details
+  }
   if (r.field) return form(r, bots)
   const { kind, title, detail, action, target, selected } = r
+  if (Object.hasOwn(special, target)) return special[target]
+  if (kind === 'heading') return el('h3', 'heading', title)
+  if (kind === 'botPicker') {
+    const label = el('label', 'item', 'Bot')
+    const menu = el('select', '')
+    menu.id = 'memoryBot'
+    for (const bot of bots) menu.add(new Option(bot.name, bot.id))
+    menu.value = r.key
+    menu.onchange = () => { memoryBot = menu.value; render(); $('#memoryBot').focus() }
+    label.prepend(icon('accounts'))
+    label.append(menu)
+    return label
+  }
+  if (kind === 'memoryEntry') {
+    const item = el('div', 'item memoryEntry')
+    item.append(el('span', '', detail), el('small', '', title))
+    if (r.controls.length) {
+      const more = el('button', 'more')
+      more.ariaLabel = 'Manage memory'
+      more.append(icon('more'))
+      const menu = el('div', 'menu')
+      menu.popover = 'auto'
+      more.popoverTargetElement = menu
+      for (const control of r.controls) menu.append(widget(control, bots))
+      menu.onclick = () => menu.hidePopover()
+      item.append(more, menu)
+    }
+    return item
+  }
+  if (kind === 'details' || kind === 'decisions') {
+    const group = el('div', kind)
+    for (const item of r.items) group.append(widget(item, bots))
+    return kind === 'details' ? disclosure(title, group) : group
+  }
   if (kind === 'connectChatGPT') {
     const link = el('a', 'link', title)
     link.href = '/connect'
     return link
   }
   if (kind === 'grant') {
-    const label = el('label', kind, title)
+    const label = el('label', 'grant item', title)
     const menu = el('select', '')
     menu.dataset.command = action.type
     menu.dataset.focusKey = JSON.stringify(action)
     menu.add(new Option('Off', 'off'))
-    menu.add(new Option('Ask every time', 'ask'))
-    if (selected) menu.add(new Option('Run automatically', 'auto'))
+    menu.add(new Option('Ask first', 'ask'))
+    if (selected) menu.add(new Option('Allow', 'auto'))
     menu.value = detail
     menu.onchange = async () => {
       const mode = menu.value
@@ -371,6 +473,22 @@ function widget(r, bots) {
   const link = kind === 'thread' || target
   const node = el(link ? 'a' : action.type ? 'button' : 'div', kind)
   if (link) node.href = clientStep('navigation', { event: 'link', kind, target, key: r.key, title }).href
+  if (target === 'request') {
+    const empty = el('div', 'emptyApps', detail)
+    node.append(icon('chat'), title)
+    node.onclick = () => { requesting = node.hash }
+    empty.append(node)
+    return empty
+  }
+  if (['tile', 'manage', 'toolEntry'].includes(kind)) {
+    node.classList.add('item')
+    if (kind !== 'toolEntry') node.append(icon(kind === 'tile' ? target : 'connections'))
+    if (target === 'approvals') node.id = 'approvals'
+    node.append(el('span', 'caption', title))
+    if (detail) node.append(el('span', kind === 'tile' ? 'number' : 'value', detail))
+    node.append(icon('go'))
+    return node
+  }
   function submitAction(mode, confirmed = false) {
     const { effect, command, notice } = clientStep('forms', { event: 'submit', kind, action, selected, mode, confirmed, busy })
     if (effect === 'confirm') {
@@ -385,15 +503,25 @@ function widget(r, bots) {
     node.dataset.command = action.type
     node.onclick = () => submitAction()
   }
+  if (kind === 'mcp') {
+    node.classList.add('action')
+    if (action.approve) node.classList.add('primary')
+    if (action.type === 'disconnect') node.classList.add('danger')
+    if (action.type === 'disconnect' || action.type === 'refresh') node.append(icon(action.type === 'refresh' ? 'refresh' : 'signout'))
+  }
   if (kind === 'thread') {
     node.dataset.focusKey = node.href
     node.ariaCurrent = String(selected)
   }
-  if (kind === 'thread' || kind === 'message') node.append(avatar(title))
-  if (kind === 'tile')
-    node.append(el('span', 'glyph', { connections: '⌘', memory: '▤', approvals: '☑' }[target]))
+  if (kind === 'thread' || kind === 'message') node.append(avatar(r.author ?? title, r.picture))
   const text = el('div', 'copy')
-  if (kind !== 'mine') text.append(el('b', '', title))
+  if (kind !== 'mine' && (kind !== 'message' || r.showAuthor)) text.append(el('b', '', r.author ?? title))
+  if (r.status) {
+    const status = el('div', 'status', r.status)
+    if (r.inline) status.append(widget(r.inline, bots))
+    text.append(status)
+  }
+  if (r.summary) text.append(el('span', '', r.summary))
   if (kind === 'message' && r.blocks) {
     for (const block of r.blocks) {
       if (block.language == null) text.append(el('span', '', block.text))
@@ -404,12 +532,18 @@ function widget(r, bots) {
         text.append(pre)
       }
     }
-  } else if (detail || kind === 'thread') text.append(el('span', '', detail))
+  } else if (r.summary && detail) text.append(disclosure('Details', el('span', '', detail)))
+  else if (detail || kind === 'thread') text.append(el('span', '', detail))
   if (kind === 'thread') {
     node.threadId = r.key
     node.preview = detail
   }
   if ((kind === 'mine' || kind === 'message') && detail && !action.type && !link) {
+    const actions = el('details', 'messageActions')
+    const toggle = el('summary', '')
+    toggle.ariaLabel = 'Message actions'
+    toggle.append(icon('more'))
+    actions.append(toggle)
     const copy = el('button', 'copyMessage', 'Copy')
     copy.ariaLabel = `Copy message from ${kind === 'mine' ? 'you' : title}`
     copy.onclick = async () => {
@@ -422,8 +556,8 @@ function widget(r, bots) {
         $('#notice').textContent = clientStep('messages', { event: 'clipboard', ok: false }).value
       }
     }
-    text.append(copy)
-    if (page === 'chat') {
+    actions.append(copy)
+    if (page === 'chat' || page === 'inbox') {
       for (const [event, label] of [['quote', 'Quote'], ['edit', 'Edit as new']]) {
         const button = el('button', 'copyMessage', label)
         button.onclick = () => {
@@ -432,7 +566,7 @@ function widget(r, bots) {
           input.dispatchEvent(new Event('input', { bubbles: true }))
           input.focus()
         }
-        text.append(button)
+        actions.append(button)
       }
       if (navigator.share) {
         const share = el('button', 'copyMessage', 'Share')
@@ -443,9 +577,10 @@ function widget(r, bots) {
             if (error.name !== 'AbortError') $('#notice').textContent = 'Sharing unavailable. Copy the message instead.'
           }
         }
-        text.append(share)
+        actions.append(share)
       }
     }
+    text.append(actions)
   }
   node.append(text)
   return node
@@ -456,8 +591,8 @@ function sync(parent, rows, bots) {
   const active = document.activeElement
   const focusKey = parent.contains(active) && active.dataset.focusKey
   rows.forEach((row, i) => {
-    const needsBots = row.kind === 'group' || (row.field && row.recipients.length > 1)
-    const token = JSON.stringify([row, needsBots ? bots.map(({ id, name }) => [id, name]) : null])
+    const needsBots = row.kind === 'group' || row.kind === 'botPicker' || (row.field && row.recipients.length > 1)
+    const token = JSON.stringify([row, needsBots ? bots.map(({ id, name, avatar }) => [id, name, avatar]) : null])
     const old = parent.children[i]
     if (old?.token === token) return
     old?.cancelMedia?.('leave')
@@ -481,13 +616,12 @@ function sync(parent, rows, bots) {
 
 function filter() {
   if (!view) return
-  const tiles = [...document.querySelectorAll('.tile,.manage')]
+  const tiles = [...document.querySelectorAll('.toolEntry')]
   const entries = [...$('#inbox').children]
   const query = $('#search').value.normalize()
   const { show, visible, snippets } = clientStep('navigation', {
     event: 'search', current: { page }, query, find: $('#find').value,
-    items: tiles.map(tile => ({ kind: tile.className,
-      title: Array.from(tile.querySelector('.copy').children, part => part.textContent).join(' ').normalize() })),
+    items: tiles.map(tile => ({ kind: 'toolEntry', title: tile.textContent.normalize() })),
     rooms: entries.map(entry => ({
       key: entry.threadId, title: entry.querySelector('b').textContent.normalize(),
       draft: drafts.get(`compose:${entry.threadId}`)?.text?.normalize(),
@@ -506,65 +640,116 @@ function filter() {
   }
 }
 
+// Group adjacent controls from the projection without changing which actions are offered.
+function presentation(rows, bots) {
+  if (page === 'memory' && rows[0]?.field) {
+    const list = [{ kind: 'botPicker', key: rows[0].action.botId }, rows[0]]
+    if (rows.length > 1) list.push({ kind: 'heading', title: 'Memories' })
+    for (const row of rows.slice(1)) {
+      if (row.kind === 'message') list.push({ ...row, kind: 'memoryEntry', controls: [] })
+      else list.at(-1).controls.push(row)
+    }
+    return list
+  }
+  if (page === 'inspect') {
+    const info = rows.find(r => r.kind === 'info' && r.summary)
+    if (!info) return rows
+    const items = [{ ...info, summary: '' }, ...rows.filter(r => r.kind === 'code')]
+    return rows.filter(r => r.kind !== 'code').map(r => r === info ? { kind: 'details', title: info.summary, items } : r)
+  }
+  const list = []
+  for (const row of rows) {
+    if (row.kind === 'mcp' && row.action.requestId) {
+      if (list.at(-1)?.kind !== 'decisions' || list.at(-1).key !== row.key)
+        list.push({ kind: 'decisions', key: row.key, items: [] })
+      list.at(-1).items.push(row)
+    } else if (row.kind === 'button' && ['run.cancel', 'run.retry'].includes(row.action.type) &&
+      list.at(-1)?.kind === 'message' && row.action.runId === list.at(-1).key) {
+      list.at(-1).inline = row
+    } else list.push(row)
+  }
+  if (page === 'chat' || page === 'inbox') {
+    const authors = new Map(state.messages.map(m => [m.id, m.author]))
+    const runs = new Map(state.runs.map(run => [run.id, run]))
+    for (const row of list) {
+      if (row.kind !== 'message') continue
+      const run = runs.get(row.key)
+      const bot = bots.get(run?.botId ?? authors.get(row.key))
+      row.author = bot?.name ?? row.title
+      row.picture = bot?.avatar
+      row.showAuthor = !bots.has(thread) || bot?.id !== thread
+      if (run) row.status = ({ queued: 'Thinking…', running: 'Thinking…', waiting: 'Waiting for approval',
+        failed: 'Couldn’t reply.', cancelled: 'Stopped' })[run.status] ?? run.status
+    }
+  }
+  return list
+}
+
 function render(trace) {
   if (!state) return
   const hash = location.hash.slice(1)
   const nav = clientStep('navigation', { event: 'hash', target: hash, previous: lastRoute, thread })
   page = nav.route.page
   thread = nav.thread
-  const chat = nav.section === 'chat'
-  const library = nav.section === 'apps'
+  if (nav.changed) editing = ''
+  if (requesting !== location.hash) requesting = ''
+  const chat = page === 'chat' || page === 'inbox'
   const start = performance.now()
   let screen
   idle = false
   try {
-    screen = view({ state, thread, chatGPTConnected, ...nav.route })
+    screen = view({ state, thread, chatGPTConnected, botId: memoryBot, ...nav.route })
     thread = screen.inbox.find(room => room.selected)?.key ?? ''
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
   const scroll = $('#scroll')
-  const changed = nav.changed
-  const follow = chat && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
+  const bots = new Map(screen.bots.map(bot => [bot.id, bot]))
+  const profile = bots.get(editing)
+  const split = chat && !profile && screen.bots.length > 0
+  const editor = profile || page === 'new' || page === 'group'
+  const changed = nav.changed || !!profile !== $('main').classList.contains('editing')
+  const follow = split && (changed || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48)
   if (nav.clearFind) $('#find').value = ''
-  if (changed) scroll.scrollTop = 0
-  lastRoute = hash
-  const chatHref = thread === nav.thread ? nav.href : clientStep('navigation', { event: 'open', target: 'chat', thread }).href
-  if (nav.showSettings) {
-    history.replaceState(null, '', chatHref)
-    lastRoute = location.hash.slice(1)
-    preferences.showModal()
+  if (changed) {
+    scroll.scrollTop = $('section').scrollTop = 0
+    $('#choices').hidePopover()
+    $('dialog[aria-labelledby="diagnosticTitle"]').close()
   }
+  lastRoute = hash
   $('main').hidden = false
-  $('main').className = (library ? 'library ' : '') + page
-  $('main').classList.toggle('firstBot', !screen.bots.length)
-  $('#apps').ariaCurrent = String(library)
-  $('#messages').ariaCurrent = String(chat)
-  $('#messages').href = chatHref
-  $('#approvals').textContent = 'Approvals' + (screen.pending ? ` (${screen.pending})` : '')
-  $('#settings').textContent = screen.pending ? `Settings (${screen.pending})` : 'Settings'
-  $('#back').href = nav.back
-  $('h1').textContent = screen.title
-  $('#find').hidden = page !== 'apps'
-  $('#profiles').hidden = page !== 'new' || !screen.bots.length
-  if (page === 'new')
-    sync(
-      $('#profiles div'),
-      screen.bots.map((bot) => ({ kind: 'profile', bot })),
-    )
+  $('main').className = page
+  $('main').classList.toggle('split', split)
+  $('main').classList.toggle('editing', !!profile)
+  $('main').classList.toggle('editorPage', !!editor)
+  $('main').classList.toggle('requesting', !!requesting)
+  $('#apps').ariaCurrent = String(nav.section === 'apps')
+  $('#messages').ariaCurrent = String(nav.section === 'chat')
+  $('#settings').ariaCurrent = String(nav.section === 'settings')
+  $('#settings').ariaLabel = screen.pending ? `Settings (${screen.pending} pending)` : 'Settings'
+  $('#back').href = requesting ? '#apps' : nav.back
+  $('#back').hidden = page === 'settings' || page === 'apps' || (chat && !split && !profile)
+  const parent = nav.route.tool ? state.mcp?.connections?.find(c => c.id === nav.route.connection)?.name ?? 'Tools' : 'Connections'
+  $('#back span').textContent = editor ? 'Messages' : chat ? '' : page === 'inspect' ? parent : 'Settings'
+  $('#back').ariaLabel = $('#back span').textContent || 'Back'
+  $('#edit').hidden = !split
+  $('#edit').onclick = () => {
+    editing = $('.compose select')?.value ?? screen.inbox.find(r => r.selected)?.recipients[0]
+    render()
+  }
+  $('h1').textContent = profile ? 'Edit bot' : screen.title
+  $('#find').hidden = page !== 'inspect' || !!nav.route.tool
+  for (const room of screen.inbox) room.picture = bots.get(room.key)?.avatar
   sync($('#inbox'), screen.inbox, screen.bots)
-  sync(
-    $('#rows'),
-    screen.rows.filter((r) => r.kind !== 'compose'),
-    screen.bots,
-  )
-  sync(
-    $('#composer'),
-    screen.rows.filter((r) => r.kind === 'compose'),
-    screen.bots,
-  )
-  $('#rows').role = chat ? 'log' : 'region'
+  const rows = profile ? [{ kind: 'profile', title: 'Bot name', field: 'name', bot: profile,
+    action: { type: 'bot.update', botId: profile.id }, editorKey: `profile:${profile.id}`, recipients: [] }] : screen.rows
+  const compose = rows.filter(r => r.kind === 'compose')
+  if (compose.length) compose[0].requesting = !!requesting
+  sync($('#rows'), presentation(rows.filter(r => r.kind !== 'compose'), bots), screen.bots)
+  sync($('#composer'), compose, screen.bots)
+  $('#rows').role = split ? 'log' : 'region'
   renderOutbox()
+  if (changed && requesting) $('.compose textarea')?.focus()
   if (follow) scroll.scrollTop = scroll.scrollHeight
   idle = screen.idle
 }
@@ -712,7 +897,7 @@ async function request(command, mcp = false, trace = {}) {
       outbox.clear()
       // Expiry is not a discard. The same tab can recover after owner sign-in.
       $('main').hidden = true
-      for (const id of ['inbox', 'rows', 'composer', 'tools', 'outbox', 'profiles'])
+      for (const id of ['inbox', 'rows', 'composer', 'outbox'])
         $('#' + id).replaceChildren()
       $('#syncError').textContent = ''
       $('#notice').textContent = plan.notice
@@ -809,28 +994,51 @@ function subscribe() {
 }
 
 $('#search').oninput = $('#find').oninput = filter
+$('#toggleSearch').onclick = () => {
+  const search = $('#search')
+  search.hidden = !search.hidden
+  $('#toggleSearch').ariaExpanded = String(!search.hidden)
+  if (search.hidden) {
+    search.value = ''
+    filter()
+    $('#toggleSearch').focus()
+  } else search.focus()
+}
+$('#search').onkeydown = event => {
+  if (event.key === 'Escape' && !event.isComposing) $('#toggleSearch').click()
+}
+$('#back').onclick = event => {
+  if (!editing) return
+  event.preventDefault()
+  editing = ''
+  render()
+  $('#edit').focus()
+}
+$('#messages').onclick = () => {
+  if (editing) { editing = ''; render() }
+}
 onhashchange = () => render()
-const preferences = $('#preferences')
 const alerts = $('#completionAlerts')
-const alertHint = 'While this tab is open in the background. No task or reply text.'
+const alertStatus = $('#alertStatus')
+const alertHint = 'Keep this tab open for notifications.'
 function alertStep(event, facts) {
   const plan = clientStep('media', { event, tab: true, enabled: alerts.checked, expired: signedOut, ...facts })
-  if (plan.effect === 'enable' || plan.effect === 'disconnect') setAlerts(plan.effect === 'enable', plan.message || alertHint)
+  if (plan.effect === 'enable' || plan.effect === 'disconnect') setAlerts(plan.effect === 'enable', plan.message)
   return plan
 }
-function setAlerts(enabled, hint = alertHint) {
+function setAlerts(enabled, hint) {
   alerts.checked = enabled
-  $('#alertStatus').textContent = hint
+  alertStatus.textContent = hint || (enabled ? alertHint : '')
   try { sessionStorage.setItem('relay.completionAlerts', String(enabled)) } catch { /* This page only. */ }
 }
 function restoreAlerts() {
   if (!window.isSecureContext || typeof window.Notification?.requestPermission !== 'function') return
   $('#alertSetting').hidden = false
-  $('#alertStatus').textContent = alertHint
   try {
     const plan = clientStep('media', { event: 'restore', tab: true, allowed: Notification.permission === 'granted',
       enabled: sessionStorage.getItem('relay.completionAlerts') === 'true' })
     alerts.checked = plan.effect === 'enable'
+    if (alerts.checked) alertStatus.textContent = alertHint
   } catch { alerts.checked = false }
   alerts.onchange = async () => {
     if (alertStep(alerts.checked ? 'enable' : 'disable').effect !== 'authorize') return
@@ -845,16 +1053,8 @@ function restoreAlerts() {
 }
 $('#settings').onclick = () => {
   if (alerts.checked) alertStep('settings', { allowed: Notification.permission === 'granted' })
-  preferences.showModal()
+  if (!signedOut && special.accounts.hidden) checkAccounts()
 }
-$('#closeSettings').onclick = () => preferences.close()
-preferences.onclick = event => {
-  if (event.target.closest('a')) preferences.close()
-}
-preferences.onclose = () => { preferences.querySelector('details').open = false }
-preferences.addEventListener('toggle', () => {
-  if (preferences.open && !signedOut && $('#connection').hidden) checkAccounts()
-})
 // Cloudflare Access sessions require HTTPS.
 $('#signOut').hidden = location.protocol !== 'https:'
 $('#signOut').onclick = () => {
@@ -880,7 +1080,7 @@ async function checkAccounts() {
     const plan = clientStep('accounts', { event: 'settings', status: response.status, connected, zen, anthropic,
       present: typeof connected === 'boolean', previous: chatGPTConnected, signedOut })
     record('Provider account', authStart, plan.outcome)
-    $('#connection').hidden = plan.effect !== 'show'
+    special.accounts.hidden = plan.effect !== 'show'
     if (plan.render) {
       chatGPTConnected = plan.connected
       render()

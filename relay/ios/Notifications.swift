@@ -141,18 +141,20 @@ import UIKit
 
 struct NotificationSettings: View {
   let model: Model
+  let title: String
   @EnvironmentObject private var notifications: RelayAppDelegate
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Toggle("Task completion alerts", isOn: Binding(get: { notifications.enabled }, set: { on in
+      NotificationSwitch(title: title, enabled: Binding(get: { notifications.enabled }, set: { on in
         Task {
           if on { await notifications.enable(model: model) }
           else { await notifications.signOut(model: model) }
         }
-      }))
-      Text(notifications.message.isEmpty ? "Alerts don’t include task or reply text." : notifications.message)
-        .font(.footnote).foregroundStyle(.secondary)
+      })).accessibilityHint("Alerts don’t include task or reply text.")
+      if !notifications.message.isEmpty {
+        Text(notifications.message).font(RelayTokens.font(.metadata)).foregroundStyle(RelayTokens.secondary)
+      }
     }
   }
 }

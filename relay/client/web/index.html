@@ -10,45 +10,26 @@
   <meta name="relay-release" content="RELEASE" />
   <style>/* relay.css */</style>
   <script type="module">/* host.mjs */</script>
-  <header>
-    <strong
-      ><svg width="26" height="26" aria-hidden="true">
-        <path fill="white" d="M0 8h5V3h20v6h-5v5h-5v4h6v5h-9v-5H7v5H1V12h11V8Z" /></svg
-      ><span>Relay</span></strong
-    >
-    <nav><a href="#chat" id="messages">Messages</a><a href="#apps" id="apps">Apps</a></nav>
-    <div id="actions">
-      <button id="settings" aria-haspopup="dialog">Settings</button>
-    </div>
-  </header>
-  <dialog id="preferences" aria-labelledby="settingsTitle">
-    <div class="bar">
-      <h2 id="settingsTitle">Settings</h2>
-      <button id="closeSettings" aria-label="Close settings">✕</button>
-    </div>
-    <a href="/connect" id="connection" hidden>Workspace accounts</a>
-    <a href="#approvals" id="approvals">Approvals</a>
-    <a href="#connections">Connections</a>
-    <a href="#memory">Saved facts</a>
-    <label id="alertSetting" hidden>
-      <input id="completionAlerts" type="checkbox" aria-describedby="alertStatus" />
-      <span>Task completion alerts<small id="alertStatus" role="status"></small></span>
+  <header></header>
+  <div hidden>
+    <a href="/connect" class="item" id="connection" hidden>Accounts</a>
+    <label class="item" id="alertSetting" hidden>
+      <span>Task notifications<small id="alertStatus" role="status"></small></span>
+      <input id="completionAlerts" type="checkbox" role="switch" aria-label="Task notifications" aria-describedby="alertStatus" />
     </label>
-    <details>
-      <summary>Debug</summary>
-      <button id="diagnostics" aria-haspopup="dialog">Message diagnostics</button>
-    </details>
-    <button id="signOut" hidden>Sign out</button>
-  </dialog>
+    <button class="item" id="diagnostics" aria-haspopup="dialog">Diagnostics</button>
+    <button id="signOut" class="action danger" hidden>Sign out</button>
+  </div>
   <dialog aria-labelledby="diagnosticTitle">
+    <button id="closeDiagnostics" class="back" aria-label="Close diagnostics">Settings</button>
     <div class="bar">
       <h2 id="diagnosticTitle">Diagnostics</h2>
       <button id="refreshDiagnostics">Refresh</button>
-      <button id="closeDiagnostics" aria-label="Close diagnostics">✕</button>
     </div>
-    <p>Last 24 hours, newest first. Browser events stay in this tab.</p>
-    <select id="diagnosticRun" aria-label="Filter by run" hidden></select>
+    <label class="item">Last 24 hours<select id="diagnosticRun" aria-label="Filter by run"></select></label>
+    <small>Newest first. Browser events stay in this tab.</small>
     <p role="status" id="diagnosticStatus"></p>
+    <h3>Activity</h3>
     <div id="events"></div>
   </dialog>
   <div role="alert" id="notice"></div>
@@ -57,68 +38,70 @@
     <aside>
       <div class="bar">
         <h2>Messages</h2>
-        <a href="#new" aria-label="New conversation">＋</a>
+        <button id="toggleSearch" aria-label="Search conversations" aria-controls="search" aria-expanded="false"></button>
+        <button id="openCreate" aria-label="New conversation" popovertarget="choices"></button>
+        <div id="choices" popover>
+          <a href="#new">New bot</a>
+          <a href="#group">New group</a>
+        </div>
       </div>
       <input
         type="search"
         id="search"
+        hidden
         aria-label="Search conversations"
         placeholder="Search conversations"
       />
       <div id="inbox"></div>
-      <a href="#new">Manage bots</a>
     </aside>
     <section>
-      <div class="bar">
-        <a id="back" href="#inbox" aria-label="Back">←</a>
-        <h1></h1>
-        <input type="search" id="find" aria-label="Find an app" placeholder="Find an app" />
+      <div class="bar" id="pageTitle">
+        <a id="back" class="back" href="#inbox" aria-label="Back"><span></span></a>
+        <h1 tabindex="-1"></h1>
+        <button id="edit" aria-label="Edit bot" hidden></button>
       </div>
       <div id="scroll">
+        <input type="search" id="find" aria-label="Search tools" placeholder="Search tools" hidden />
         <div id="rows"></div>
         <div id="outbox" role="status"></div>
-        <div id="profiles" hidden>
-          <h2>Bot profiles</h2>
-          <div></div>
-        </div>
       </div>
       <div id="composer"></div>
     </section>
   </main>
   <template id="modelSettings">
-    <label>Provider and billing
-      <select name="provider">
-        <option value="">ChatGPT · Subscription</option>
-        <option value="zen:">OpenCode Zen · API billing</option>
-        <option value="anthropic:">Claude · Anthropic API billing</option>
-      </select>
-    </label>
     <input name="model" type="hidden" />
     <button type="button" class="modelRow" aria-haspopup="dialog">Model <span></span></button>
     <dialog class="modelPicker" aria-label="Choose model">
-      <div class="bar"><strong></strong><button type="button">Cancel</button></div>
+      <div class="bar"><strong>Model</strong><button type="button">Cancel</button></div>
+      <label class="item">Provider
+        <select name="provider">
+          <option value="" data-billing="Uses your ChatGPT subscription.">ChatGPT</option>
+          <option value="zen:" data-billing="OpenCode Zen bills API usage separately.">OpenCode Zen</option>
+          <option value="anthropic:" data-billing="Anthropic bills API usage separately.">Claude</option>
+        </select>
+      </label>
+      <small role="status"></small>
       <input type="search" autofocus aria-label="Search or enter a model ID" placeholder="Search or enter a model ID" autocomplete="off" autocapitalize="off" spellcheck="false" />
       <div class="choices"></div>
     </dialog>
   </template>
   <template id="setup">
     <form class="setup" autocomplete="off">
-      <h2>Connect a server</h2>
-      <label>Name<input name="label" required /></label>
-      <label
+      <label><input name="label" placeholder="Name" aria-label="Name" required /></label>
+      <label class="item"
         >Transport<select name="transport">
           <option value="http">HTTP</option>
         </select></label
       >
       <fieldset>
         <label
-          >Server URL<input
+          ><input placeholder="Server URL" aria-label="Server URL"
             name="endpoint"
             type="url"
             required
             pattern="https://.+"
         /></label>
-        <label
+        <label class="item"
           >Authentication<select name="auth">
             <option value="none">None</option>
             <option value="oauth">OAuth</option>
@@ -128,7 +111,7 @@
         >
         <label hidden><span></span><input name="credential" type="password" autocomplete="off" /></label>
       </fieldset>
-      <label hidden>Local server<select name="server"></select></label>
+      <label class="item" hidden>Local server<select name="server"></select></label>
       <button class="primary">Connect and discover tools</button>
     </form>
   </template>

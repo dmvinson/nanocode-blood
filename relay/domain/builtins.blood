@@ -3,6 +3,7 @@ namespace relay.domain
 @derive(std.Json)
 pub struct Bot {
     id: str, name: str,
+    @std.Json(omit_empty: true) avatar: str = "",
     @std.Json(omit_empty: true) instructions: str = "",
     @std.Json(omit_empty: true) model: str = "",
 }
@@ -55,7 +56,7 @@ pub struct Command {
     @std.Json(rename: "type") kind: str, name: str = "", botIds: Vec<str> = [], itemId: str = "", done: Option<bool>,
     campId: str = "", text: str = "", botId: str = "", memoryId: str = "", approvalId: str = "", approve: Option<bool>,
     label: str = "", cost: f64 = 0.0, expenseId: str = "", uid: str = "",
-    instructions: str = "", model: str = "", items: Option<Vec<str>>,
+    instructions: str = "", model: str = "", avatar: Option<str> = .None, items: Option<Vec<str>>,
 }
 
 pub fn known(records: Records, id: str) -> bool {
@@ -122,6 +123,7 @@ pub fn apply(mut r: Records, c: Command) -> str {
         if c.kind != "group.create" {
             let model = c.model.trim()
             if name.len() > 80 || !single_line(name) { return "Invalid bot name" }
+            if !relay.protocol.valid_avatar(c.avatar) { return "Invalid avatar" }
             if c.instructions.len() > 8000 { return "Instructions too long" }
             if model.len() > 128 || !single_line(model) || model.contains(" ") || model.contains("\t") { return "Invalid model" }
             if c.kind == "bot.update" {
@@ -129,6 +131,7 @@ pub fn apply(mut r: Records, c: Command) -> str {
                 for bot in mut r.bots {
                     if bot.id == c.botId {
                         bot.name = name.clone()
+                        if c.avatar is .Some(id) { bot.avatar = id.clone() }
                         bot.instructions = c.instructions.clone()
                         bot.model = model.clone()
                     }
@@ -139,7 +142,7 @@ pub fn apply(mut r: Records, c: Command) -> str {
                 return ""
             }
             id = "bot-${r.bots.len()}"
-            r.bots.push(Bot { id: id.clone(), name: name.clone(), instructions: c.instructions.clone(), model: move model })
+            r.bots.push(Bot { id: id.clone(), name: name.clone(), avatar: c.avatar.clone() ?? "", instructions: c.instructions.clone(), model: move model })
             members.push(id.clone())
         } else {
             for bot in c.botIds {

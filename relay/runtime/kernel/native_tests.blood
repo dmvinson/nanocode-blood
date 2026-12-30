@@ -117,7 +117,7 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     let row = change.patch.clone()
     row.status = native_status(actor, 2)
     let running = native_snapshot(2, row, sent)
-    let cancel = std.json.decode<DeviceReply>(tap(running, "chat", "Cancel"))?
+    let cancel = std.json.decode<DeviceReply>(tap(running, "chat", "Stop"))?
     let .Some(cancelKind) = relay.protocol.run_kind(cancel.command.tag) else { std.test.fail_msg("missing cancellation"); return }
     assert cancelKind == .Cancel && cancel.command.runId == change.assignment.id
     facts.status = .Some(native_status(actor, 2))
@@ -139,7 +139,7 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     row.status = native_status(actor, 3)
     let requests = "[{\"id\":\"${call.id}\",\"connectionId\":\"notes\",\"botId\":\"scout\",\"tool\":\"${call.tool}\",\"args\":${call.args},\"status\":\"pending\"}]"
     let waiting = native_snapshot(3, row, sent, requests)
-    let consent = std.json.decode<DeviceReply>(tap(waiting, "approvals", "Approve and run"))?
+    let consent = std.json.decode<DeviceReply>(tap(waiting, "approvals", "Approve once"))?
     assert consent.command.tag == .Decide && consent.command.approve && consent.command.requestId == call.id
     let access = McpAccess { knownBot: true, tool: .Writable, current: .Some(.Ask) }
     let revoke = McpAccess { knownBot: true, tool: .Writable, current: .None }

@@ -109,7 +109,7 @@ export async function transcript(view, trace, seed) {
   assert.equal(c.screen('writer').rows[2].kind, 'connectChatGPT')
   upstream.assertDone()
 
-  const create = (type, fields) => c.act(c.screen('scout', 'new').rows.find(r => r.action.type === type), fields)
+  const create = (type, fields) => c.act(c.screen('scout', type === 'group.create' ? 'group' : 'new').rows.find(r => r.action.type === type), fields)
   await create('bot.create', { text: 'Outsider' })
   const groups = []
   for (const members of [['scout'], ['scout', 'writer']]) {
@@ -196,7 +196,7 @@ async function approvals(view, trace, seed) {
   if (seed & 1) await world.restart()
   const later = await c.send('Later')
   const right = c.state.mcp.requests[1].id
-  const decisions = requestId => [true, false].map(approve => ({ type: 'decide', requestId, approve }))
+  const decisions = requestId => [false, true].map(approve => ({ type: 'decide', requestId, approve }))
   const rows = c.screen().rows
   assert.equal(rows[0].key, run.messageId)
   assert.equal(rows[1].key, run.id)

@@ -24,6 +24,33 @@ function fingerprint(value) {
   return new Bun.CryptoHasher('sha256').update(json).digest('hex')
 }
 
+// Translate only the intentional presentation changes on the frozen side.
+// Compare full rows, including command payloads and their display order.
+function redesigned(input) {
+  const screen = oldClient(input)
+  for (const bot of screen.bots) bot.avatar = ''
+  for (const thread of screen.inbox) if (!thread.activity) thread.detail = ''
+  const rows = screen.rows
+  if (input.page === 'chat' && rows[0]?.kind === 'heading' && rows[0].title === `Start a conversation with ${screen.title}`) rows.shift()
+  if (input.page === 'connections') {
+    if (input.state.mcp.connections.length) Object.assign(rows[0], { title: 'Connected', detail: '' })
+    else rows.shift()
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (row.kind === 'manage') row.detail = row.detail.split(' · ')[0]
+    if (row.kind === 'setup') row.title = 'Add connection'
+    if (row.action.type === 'run.cancel') row.title = 'Stop'
+    if (row.kind === 'mcp' && row.action.approve === true) {
+      row.title = 'Approve once'
+      assert.equal(rows[i + 1].action.approve, false)
+      rows.splice(i, 2, rows[i + 1], row)
+      i++
+    }
+  }
+  return screen
+}
+
 async function schedule() {
   const upstream = syntheticUpstream('chatgpt', [
     { hold: 'model', prompt: 'Trip', tool: 'Notes / post_note', id: 'post', args: '{"text":"Trip"}' },
@@ -39,7 +66,7 @@ async function schedule() {
     if (oldClient) {
       for (const page of ['chat', 'approvals', 'connections']) {
         const input = { state, page, thread: send.threadId }
-        assert.deepEqual(oldClient(input), client(input), `${name}: ${page}`)
+        assert.deepEqual(client(input), redesigned(input), `${name}: ${page}`)
       }
     }
     if (!local && status === 200 && path === 'command') assert.deepEqual(reply, state, name)

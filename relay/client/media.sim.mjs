@@ -23,10 +23,12 @@ async function compose(seed) {
     setTimeout(fn, ms) { return timer = { fn, ms } },
     clearTimeout(id) { if (id === timer) timer = undefined },
     createImageBitmap() { open++; return { width: 3200, height: 1600, close() { open-- } } },
-    document: { createElement: tag => tag === 'canvas' ? {
+    document: { createElementNS: namespaceURI => ({ namespaceURI, setAttribute() {}, append() {} }),
+      createElement: tag => tag === 'canvas' ? {
       getContext: () => ({ drawImage() {} }),
       toBlob(done, type, quality) { encodes.push({ done, type, quality, width: this.width, height: this.height }) },
-    } : { dataset: {}, append(...nodes) { controls.push(...nodes) }, toggleAttribute() {} } },
+    } : { dataset: {}, append(...nodes) { controls.push(...nodes) }, toggleAttribute() {},
+      replaceChildren(content) { this.textContent = typeof content === 'string' ? content : '' } } },
   }
   const saved = new Map(Object.keys(platform).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   try {

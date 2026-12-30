@@ -18,28 +18,36 @@ priv fn arrange(mut tiles: Vec<Row>, raw: str) {
         let title = tile.title.trim()
         if title.is_empty() || title.len() > 80 || title.contains("\n") || title.contains("\r") { return }
         let row = tiles[i].clone()
-        row.title = title.clone()
+        // Older Workers still send the previous default label.
+        if tile.target != "memory" || title != "Saved facts" { row.title = title.clone() }
         ordered.push(move row)
     }
     tiles = move ordered
 }
 
-priv fn apps(mut v: Screen, s: State) {
-    v.title = "Apps"
+priv fn settings(mut v: Screen, s: State) {
+    v.title = "Settings"
     let tiles = Vec.new<Row>()
-    tiles.push(component(.Tile { title: "Connections", detail: if s.mcp.connections.is_empty() { "Connect a service" } else { "${s.mcp.connections.len()} connected" }, target: .Connections }))
-    tiles.push(component(.Tile { title: "Saved facts", detail: if s.memories.is_empty() { "Add a fact" } else { plural(s.memories.len(), "fact") }, target: .Memory }))
-    tiles.push(component(.Tile { title: "Approvals", detail: if v.pending == 0 { "All caught up" } else { "${v.pending} waiting" }, target: .Approvals }))
+    tiles.push(component(.Tile { title: "Connections", detail: "", target: .Connections }))
+    tiles.push(component(.Tile { title: "Memory", detail: "", target: .Memory }))
+    tiles.push(component(.Tile { title: "Approvals", detail: if v.pending == 0 { "" } else { "${v.pending}" }, target: .Approvals }))
     arrange(mut tiles, s.launcher)
-    v.rows = move tiles
+    v.rows.push(component(.Heading { title: "Workspace" }))
+    v.rows.push(component(.Link { title: "Accounts", target: .Accounts }))
+    for tile in move tiles { v.rows.push(move tile) }
+    v.rows.push(component(.Heading { title: "App" }))
+    v.rows.push(component(.Link { title: "Task notifications", target: .Notifications }))
+    v.rows.push(component(.Link { title: "Diagnostics", target: .Diagnostics }))
+    v.rows.push(component(.Link { title: "Sign out", target: .Signout }))
 }
 
-priv fn memories(mut v: Screen, s: State) {
-    v.title = "Saved facts"
+priv fn memories(mut v: Screen, s: State, botId: str) {
+    v.title = "Memory"
+    let selected = if s.bots.any({ b => b.id == botId }) { botId } else { s.bots[0].id }
     for i in 0..s.bots.len() {
         let b = s.bots[i]
-        v.rows.push(component(.Heading { title: b.name.clone() }))
-        v.rows.push(component(.Input { title: "Remember for ${b.name}", field: .Text, action: Action { op: .Some(relay.protocol.ClientCommand.Remember), botId: b.id.clone() } }))
+        if b.id != selected { continue }
+        v.rows.push(component(.Input { title: "Remember something…", field: .Text, action: Action { op: .Some(relay.protocol.ClientCommand.Remember), botId: b.id.clone() } }))
         for j in 0..s.memories.len() {
             let m = s.memories[j]
             if m.botId != b.id { continue }

@@ -31,17 +31,15 @@ priv struct NavRequest {
 priv struct NavResult {
     route: NavRoute = NavRoute {}, trail: Vec<NavRoute> = [], thread: str = "", section: str = "",
     href: str = "", back: str = "", changed: bool = false, clearNotice: bool = false,
-    clearFind: bool = false, clearSearch: bool = false, showSettings: bool = false,
+    clearFind: bool = false, clearSearch: bool = false,
     visible: Vec<bool> = [], snippets: Vec<str> = [], show: Vec<bool> = [],
 }
 
-priv fn nav_section(page: str, trail: Vec<NavRoute>, phone: bool) -> str {
+priv fn nav_section(page: str) -> str {
     match page {
-        "chat" | "inbox" => "chat",
-        "new" => if phone { "chat" } else { "" },
-        "settings" => if phone { "settings" } else { "" },
+        "chat" | "inbox" | "new" | "group" => "chat",
         "apps" => "apps",
-        _ => if !phone || (!trail.is_empty() && trail[0].page == "apps") { "apps" } else { "settings" },
+        _ => "settings",
     }
 }
 
@@ -143,21 +141,21 @@ priv fn nav_search(req: NavRequest) -> NavResult {
     }
     let find = std.text.lower(req.find)
     for item in req.items {
-        result.show.push(req.current.page != "apps" || find == "" ||
-            ((item.kind == "tile" || item.kind == "manage") && std.text.lower(item.title).contains(find)))
+        result.show.push(req.current.page != "inspect" || item.kind != "toolEntry" || find == "" || std.text.lower(item.title).contains(find))
     }
     result
 }
 
 priv fn navigate(req: NavRequest) -> NavResult {
     let phone = req.platform == "ios"
-    let section = nav_section(req.current.page, req.trail, phone)
+    let section = nav_section(req.current.page)
     let next = NavRoute { page: req.target.clone() }
     let key = req.key.clone()
     let changed = true
     match req.event {
         .Search => { return nav_search(req) },
         .Open | .Link => {
+            if req.target == "request" { next.page = if key == "" { "new" } else { "chat" } }
             if req.kind == "thread" { next.page = "chat" }
             if req.kind == "toolEntry" { next.tool = req.title.clone() }
         },
@@ -166,7 +164,9 @@ priv fn navigate(req: NavRequest) -> NavResult {
             if !req.trail.is_empty() { next = req.trail[req.trail.len() - 1].clone() }
             else if phone && req.current.page == "chat" { next.page = "inbox" }
             else if phone && (req.current.page == "inbox" || req.current.page == "apps" || req.current.page == "settings") { return NavResult {} }
-            else { next.page = if req.current.page == "new" { "inbox" } else { section.clone() } }
+            else if req.current.page == "inspect" && req.current.tool != "" { next = NavRoute { page: "inspect", connection: req.current.connection.clone() } }
+            else if req.current.page == "inspect" { next.page = "connections" }
+            else { next.page = if section == "chat" { "inbox" } else { section.clone() } }
             key = next.connection.clone()
         },
         .Hash => {
@@ -185,11 +185,9 @@ priv fn navigate(req: NavRequest) -> NavResult {
     }
     match next.page {
         "inspect" => { next.connection = key.clone() },
-        "chat" | "inbox" | "apps" | "new" | "memory" | "connections" | "approvals" | "settings" => {},
+        "chat" | "inbox" | "apps" | "new" | "group" | "memory" | "connections" | "approvals" | "settings" => {},
         _ => { next = NavRoute {}; key = "" },
     }
-    let settings = req.event == .Hash && next.page == "settings"
-    if settings { next = NavRoute {}; key = "" }
     let thread = if next.page == "chat" && key != "" { key.clone() } else { req.thread.clone() }
     let trail = Vec.new<NavRoute>()
     if phone && next.page != "chat" && next.page != "inbox" && next.page != "apps" && next.page != "settings" {
@@ -199,11 +197,13 @@ priv fn navigate(req: NavRequest) -> NavResult {
         }
         if trail.len() == req.trail.len() && req.current != next { trail.push(req.current.clone()) }
     }
-    let active = nav_section(next.page, trail, phone)
+    let active = nav_section(next.page)
+    let back = if next.page == "inspect" && next.tool != "" { nav_href(NavRoute { page: "inspect", connection: next.connection.clone() }, thread) }
+        else if next.page == "inspect" { "#connections" } else if active == "settings" { "#settings" } else { "#inbox" }
     let href = if req.event == .Hash { nav_href(NavRoute {}, thread) } else { nav_href(next, thread) }
     NavResult { route: move next, thread: move thread, trail: move trail, href: move href,
-        back: if active == "apps" { "#apps" } else { "#inbox" }, section: move active,
-        changed: changed, clearNotice: phone, clearSearch: req.platform != "web", showSettings: settings && changed,
+        back: move back, section: move active,
+        changed: changed, clearNotice: phone, clearSearch: req.platform != "web",
         clearFind: (req.event == .Hash && changed) || (req.event == .Tab && req.target == "apps") }
 }
 

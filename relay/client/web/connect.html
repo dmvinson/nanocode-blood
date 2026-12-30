@@ -3,53 +3,51 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Workspace accounts · Relay</title>
-<style>
-  /* relay.css */
-  article{width:min(100% - 40px,520px);margin:24px auto 48px}
-  h1{margin:12px 0;font-size:30px;letter-spacing:-1px}
-  h2{border-top:var(--line);padding-top:18px;margin-top:24px}
-  p{color:#bbb;margin:6px 0 12px}a{display:inline-block;padding-left:0}
-  #login{flex-direction:column;align-items:stretch}
-  article form{flex-wrap:wrap}article form:not(.compose){margin:10px 0}
-  .key input{min-width:150px}
-  .key [role=status]{width:100%;color:var(--muted)}
-  article button:disabled{opacity:.5;cursor:default}
-</style>
+<title>Accounts · Relay</title>
+<style>/* relay.css */</style>
+<header></header>
 <article>
-  <a href="/">← Relay</a>
-  <h1>Workspace accounts</h1>
-  <p>Choose an account for each bot in <a href="/#new">Manage bots ↗</a><br>Relay sends keys to this workspace and doesn’t save them in your browser.</p>
-  <h2>ChatGPT</h2>
-  <p>Uses your subscription, never API billing. <span id="retention"></span></p>
+  <a class="back" href="/#settings">Settings</a>
+  <h1>Accounts</h1>
+  <h2>Subscription</h2>
+  <button class="item" id="begin" hidden aria-label="Sign in with ChatGPT"><span class="caption">ChatGPT</span><span class="value">Sign in</span></button>
   <p id="status" role="status">Checking connection…</p>
-  <button class="primary" id="retry" hidden>Try again</button>
-  <button class="primary" id="begin" hidden>Sign in with ChatGPT</button>
-  <button id="native" hidden>Connect from iPhone or Mac</button>
-  <button id="cancel" hidden>Cancel</button>
+  <button class="action primary" id="retry" hidden>Try again</button>
+  <details id="nativeOptions" hidden>
+    <summary>Other ways to connect</summary>
+    <button class="action" id="native" hidden>Connect from iPhone or Mac</button>
+  </details>
+  <button class="action" id="cancel" hidden>Cancel</button>
   <form id="login" hidden autocomplete="off">
     <a id="authorize" target="_blank" rel="noopener noreferrer">Reopen OpenAI ↗</a>
     <label for="callback">After sign-in, copy the full callback URL from the address bar, even if the local page fails to load. Paste it here within ten minutes.</label>
     <input required type="password" autocomplete="off" id="callback" placeholder="Callback URL">
     <button class="primary">Connect account</button>
   </form>
-  <button id="disconnect" hidden>Disconnect ChatGPT</button>
+  <button id="disconnect" class="action danger" hidden>Disconnect ChatGPT</button>
+  <p id="retention"></p>
+  <h2 id="apiKeys" hidden>API keys</h2>
   <template id="keyForm">
-    <h2></h2>
     <form class="key" autocomplete="off">
-      <span role="status"></span>
-      <button type="button" class="primary"></button>
+      <button class="item" type="button"><span class="caption"></span><span class="value"></span></button>
+      <small role="status"></small>
       <input required type="password" autocomplete="off" placeholder="API key">
       <button class="primary">Save key</button>
-      <button type="button">Cancel</button>
-      <button type="button"></button>
+      <button class="action" type="button">Cancel</button>
+      <button class="action danger" type="button"></button>
     </form>
   </template>
+  <small id="privacy" hidden>Relay sends keys to this workspace and doesn’t save them in your browser.</small>
 </article>
 <script type="module">
   import { load, clientStep } from './view.mjs'
+  import { header, icon } from './chrome.mjs'
   import wasm from 'relay:view'
   const $ = id => document.getElementById(id)
+  header('/')
+  document.querySelector('.back').prepend(icon('back'))
+  $('begin').prepend(icon('accounts'))
+  $('begin').append(icon('external'))
   try { await load(wasm) } catch (error) {
     $('status').textContent = 'Can’t load Relay. Reload to try again.'
     throw error
@@ -66,19 +64,23 @@
   }
   function keyForm(provider, name, connected) {
     const fragment = $('keyForm').content.cloneNode(true)
-    fragment.querySelector('h2').textContent = name
+    $('apiKeys').hidden = $('privacy').hidden = false
     const node = fragment.querySelector('form')
     const [edit, input, save, cancel, remove] = node.elements
-    const status = node.querySelector('span')
+    const status = node.querySelector('small')
+    edit.prepend(icon('key'))
+    edit.querySelector('.caption').textContent = name
+    edit.append(icon('go'))
     let editing = false
     input.ariaLabel = name + ' API key'
     remove.textContent = 'Disconnect ' + name
-    function render(message) {
+    function render(message, changed = false) {
       const plan = clientStep('accounts', { event: 'account', provider, connected, editing,
         present: !!input.value.trim() })
-      status.textContent = message || `${plan.message} ${name} bills API usage separately.`
-      edit.textContent = plan.label
-      edit.hidden = plan.edit
+      status.textContent = message || (plan.edit ? `${name} bills API usage separately.` : plan.message)
+      status.hidden = !plan.edit && !message && !changed
+      edit.querySelector('.value').textContent = plan.label
+      edit.ariaExpanded = String(plan.edit)
       input.hidden = save.hidden = cancel.hidden = !plan.edit
       save.disabled = !plan.save
       remove.hidden = !plan.showDisconnect
@@ -94,9 +96,10 @@
       for (const control of node.elements) control.disabled = false
       const result = clientStep('accounts', { event: 'changed', action, provider, status: code })
       if (result.effect !== 'failed') connected = result.connected
-      render(result.message)
+      render(result.message, true)
     }
     edit.onclick = () => {
+      if (editing) return cancel.click()
       editing = true
       render()
       input.focus()
@@ -121,7 +124,7 @@
   let poll
   function render(plan) {
     $('status').textContent = plan.message
-    $('native').hidden = $('begin').hidden = !plan.showLogin
+    $('nativeOptions').hidden = $('native').hidden = $('begin').hidden = !plan.showLogin
     $('disconnect').hidden = !plan.showDisconnect
     $('cancel').hidden = !plan.showCancel
     form.hidden = plan.effect !== 'authorize'
@@ -156,7 +159,7 @@
   async function update(action = 'check', body, tab) {
     try {
       const pending = credential(action, body)
-      $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = $('retry').hidden =
+      $('nativeOptions').hidden = $('native').hidden = $('cancel').hidden = $('begin').hidden = $('disconnect').hidden = $('retry').hidden =
         form.hidden = true
       $('status').textContent = action === 'remove' ? 'Updating…' : 'Checking connection…'
       const response = await pending
@@ -164,7 +167,7 @@
       const result = response.ok ? await response.json() : {}
       if (response.ok && action === 'check') {
         $('retention').textContent = clientStep('accounts', { event: 'settings', status: response.status, local: !!result.local }).retention
-        keyForm('anthropic', 'Claude (Anthropic)', result.anthropic)
+        keyForm('anthropic', 'Claude', result.anthropic)
         keyForm('zen', 'OpenCode Zen', result.zen)
       }
       const url = result.url && new URL(result.url)

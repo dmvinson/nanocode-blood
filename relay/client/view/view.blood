@@ -3,7 +3,7 @@ namespace relay.view
 @derive(std.Json)
 priv struct Request {
     state: State, page: str, thread: str, connection: str = "", tool: str = "",
-    chatGPTConnected: bool = false,
+    chatGPTConnected: bool = false, botId: str = "",
 }
 
 // No language means prose; an empty language means an unlabelled code block.
@@ -43,23 +43,29 @@ priv fn render(req: Request) -> Screen {
     for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
     inbox(mut v, s, tid)
     if page == "apps" {
-        apps(mut v, s)
+        v.title = "Apps"
+        let recipient = if s.bots.is_empty() { "" } else { s.bots[0].id.clone() }
+        if s.bots.any({ bot => bot.id == tid }) { recipient = tid.clone() }
+        v.rows.push(component(.Link { title: "Request an app", detail: "No apps yet", target: .Request, key: move recipient }))
+    } else if page == "settings" {
+        settings(mut v, s)
     } else if page == "connections" {
         connections(mut v, s)
     } else if page == "inspect" {
         inspect(mut v, req)
     } else if page == "approvals" {
         approvals(mut v, s)
-    } else if page == "new" {
-        v.title = if s.bots.is_empty() { "Create your first bot" } else { "New conversation" }
+    } else if page == "new" || (page == "group" && s.bots.is_empty()) {
+        v.title = "New bot"
         v.rows.push(component(.Input { title: "Bot name", field: .Name, action: Action { op: .Some(relay.protocol.ClientCommand.CreateBot) } }))
-        if !s.bots.is_empty() {
-            v.rows.push(component(.Group { title: "Group name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateGroup) } }))
-        }
-    } else if page == "memory" {
-        memories(mut v, s)
+    } else if page == "group" {
+        v.title = "New group"
+        v.rows.push(component(.Group { title: "Group name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateGroup) } }))
     } else if s.bots.is_empty() {
-        v.rows.push(component(.Link { title: "Create your first bot", detail: "Choose a name and model to start chatting.", target: .New }))
+        if page == "memory" { v.title = "Memory" }
+        v.rows.push(component(.Link { title: "Create your first bot", target: .New }))
+    } else if page == "memory" {
+        memories(mut v, s, req.botId)
     } else {
         chat(mut v, s, tid, req.chatGPTConnected)
     }

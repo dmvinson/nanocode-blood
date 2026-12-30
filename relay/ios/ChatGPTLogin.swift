@@ -33,36 +33,33 @@ extension Model {
 
 struct WorkspaceAccounts: View {
   let model: Model
-  @Environment(\.dismiss) private var dismiss
   @State private var loading = true
   @State private var saving = false
 
   var body: some View {
-    NavigationStack {
-      Form {
-        if let status = model.credentials {
-          AccountSection(model: model, provider: .chatGPT, connected: status.connected, saving: $saving)
-          AccountSection(model: model, provider: .zen, connected: status.zen, saving: $saving)
-          AccountSection(model: model, provider: .anthropic, connected: status.anthropic, saving: $saving)
+    VStack(alignment: .leading, spacing: 22) {
+      if let status = model.credentials {
+        VStack(spacing: 8) {
+          Text("Subscription").relayCaption()
+          AccountSection(model: model, provider: .chatGPT, connected: status.connected, saving: $saving).relaySurface()
+        }
+        VStack(spacing: 8) {
+          Text("API keys").relayCaption()
+          VStack(spacing: 0) {
+            AccountSection(model: model, provider: .zen, connected: status.zen, saving: $saving)
+            Divider().padding(.leading, 50)
+            AccountSection(model: model, provider: .anthropic, connected: status.anthropic, saving: $saving)
+          }.relaySurface()
           Text("API keys are stored in this workspace, not on this device. Changes affect all workspace devices.")
-            .font(.footnote).foregroundStyle(.secondary)
-        } else if loading {
-          ProgressView("Checking accounts…")
-        } else {
-          Text("Couldn’t check workspace accounts.")
-          Button("Try again") { Task { await refresh() } }
+            .font(RelayTokens.font(.metadata)).foregroundStyle(RelayTokens.secondary)
         }
-      }.formStyle(.grouped).disabled(saving).navigationTitle("Workspace accounts")
-        #if os(iOS)
-          .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-          ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(saving) }
-        }
-    }.buttonStyle(.automatic).interactiveDismissDisabled(saving).task { await refresh() }
-    #if os(macOS)
-      .frame(width: 480, height: 650)
-    #endif
+      } else if loading {
+        ProgressView("Checking accounts…")
+      } else {
+        Text("Couldn’t check workspace accounts.")
+        Button("Try again") { Task { await refresh() } }.buttonStyle(RelayAction())
+      }
+    }.disabled(saving).task { await refresh() }
   }
 
   private func refresh() async {
@@ -92,35 +89,47 @@ private struct AccountSection: View {
       "connected": connected, "editing": editingKey, "local": model.credentials?.local == true,
       "recover": model.credentials?.recover == true,
       "present": !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty])
-    Section {
-      LabeledContent(provider.rawValue, value: plan?["message"] as? String ?? "Unavailable")
+    let status = plan?["message"] as? String ?? "Unavailable"
+    VStack(alignment: .leading, spacing: 0) {
       if plan?["showLogin"] as? Bool == true {
-        Button("Connect ChatGPT") { login = true }
-          .sheet(isPresented: $login) { ChatGPTLogin(model: model) }
+        Button { login = true } label: {
+          RelayLabel(title: provider.rawValue, symbol: "person", value: "Sign in", chevron: "arrow.up.right").relayRow()
+        }.accessibilityLabel("Connect ChatGPT")
       } else if plan?["edit"] as? Bool == true {
-        SecureField("\(provider.rawValue) API key", text: $key).autocorrectionDisabled()
-          .focused($focused).onAppear { focused = true }
-          #if os(iOS)
-            .textInputAutocapitalization(.never)
-          #endif
-        Button("Save key") {
-          update(key.trimmingCharacters(in: .whitespacesAndNewlines))
-        }.disabled(plan?["save"] as? Bool != true)
-        Button("Cancel") { key = ""; editingKey = false }
+        VStack(alignment: .leading, spacing: 12) {
+          Text(provider.rawValue).font(RelayTokens.font(.row))
+          SecureField("\(provider.rawValue) API key", text: $key).textFieldStyle(.plain).autocorrectionDisabled()
+            .focused($focused).onAppear { focused = true }.frame(minHeight: 44).padding(.horizontal, 12).relaySurface()
+            #if os(iOS)
+              .textInputAutocapitalization(.never)
+            #endif
+          Text(provider.billing).font(RelayTokens.font(.metadata)).foregroundStyle(RelayTokens.secondary)
+          HStack {
+            Button("Cancel") { key = ""; editingKey = false }.buttonStyle(RelayAction())
+            Button("Save key") { update(key.trimmingCharacters(in: .whitespacesAndNewlines)) }
+              .buttonStyle(RelayAction(primary: true)).disabled(plan?["save"] as? Bool != true)
+          }
+        }.padding(RelayTokens.gutter)
       } else if let label = plan?["label"] as? String, !label.isEmpty {
-        Button(label) { editingKey = true }
+        Button { editingKey = true } label: {
+          RelayLabel(title: provider.rawValue, symbol: "key", value: label).relayRow()
+        }.accessibilityIdentifier(label).accessibilityValue(status)
+      } else {
+        RelayLabel(title: provider.rawValue, symbol: "person", value: status, chevron: nil).relayRow()
+      }
+      if let retention = plan?["retention"] as? String, !retention.isEmpty {
+        Text("\(provider.billing) \(retention)").font(RelayTokens.font(.metadata)).foregroundStyle(RelayTokens.secondary)
+          .padding(.horizontal, 16).padding(.bottom, 12)
       }
       if plan?["showDisconnect"] as? Bool == true {
         Button("Disconnect \(provider.rawValue)", role: .destructive) { confirming = true }
+          .foregroundStyle(RelayTokens.danger).relayRow()
           .confirmationDialog("Disconnect \(provider.rawValue) for all workspace devices?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { update(nil) }
           }
       }
-    } footer: {
-      if let retention = plan?["retention"] as? String, !retention.isEmpty {
-        Text("\(provider.billing) \(retention)")
-      } else { Text(provider.billing) }
-    }.alert("Couldn’t confirm the account change", isPresented: $failed) {
+    }.sheet(isPresented: $login) { ChatGPTLogin(model: model) }
+    .alert("Couldn’t confirm the account change", isPresented: $failed) {
       Button("Check again") { Task { await model.refreshCredential() } }
     }.alert("Disconnected from Relay", isPresented: $unconfirmed) {
       Button("OK") {}

@@ -75,8 +75,8 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
   const order = before.launcher.tiles.map(t => t.target).reverse()
   const launcher = { version: 1, tiles: order.map(target => ({ target, title: `Updated ${target}` })) }
   const web = peer('web', [])
-  const tiles = () => web.screen('apps').rows.filter(r => r.kind === 'tile')
-  const defaults = before.launcher.tiles
+  const tiles = () => web.screen('settings').rows.filter(r => r.kind === 'tile')
+  const defaults = before.launcher.tiles.map(tile => tile.target === 'memory' ? { ...tile, title: 'Memory' } : tile)
   // A client still has the previous release's manifest and revision. Compose
   // a command there, then roll back the server before it is submitted.
   for (const layout of [launcher, undefined, { version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
@@ -88,7 +88,7 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
     assert.deepEqual(tiles().map(({ target, title }) => ({ target, title })), layout === launcher ? launcher.tiles : defaults)
     const memory = tiles().find(r => r.target === 'memory')
     const count = previous.memories.length
-    assert.equal(memory.detail, count ? `${count} fact${count === 1 ? '' : 's'}` : 'Add a fact')
+    assert.equal(memory.detail, '')
     const screen = web.screen(memory.target)
     const row = screen.rows.find(r => r.action.type === 'memory.add')
     const text = `Fact ${count}`

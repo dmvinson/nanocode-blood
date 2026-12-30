@@ -435,17 +435,15 @@ struct WorkspaceSetup: View {
       } else {
         ScrollView {
           VStack(alignment: .leading, spacing: 20) {
-            Image("coast").resizable().interpolation(.none).scaledToFit()
-              .clipShape(RoundedRectangle(cornerRadius: 16))
-            Text("Relay").font(.largeTitle.bold())
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            HStack(spacing: 10) { RelayMark(); Text("Relay").font(RelayTokens.font(.title)) }
+            if !error.isEmpty { Text(error).foregroundStyle(RelayTokens.danger) }
             Button {
               if retry { restoring = true } else { transition("start") }
             } label: {
               Label(retry ? "Try again" : "Sign in", systemImage: "lock.fill")
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
-            }.buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
-          }.padding(24)
+            }.buttonStyle(RelayAction(primary: true))
+          }.frame(maxWidth: 520).padding(RelayTokens.desktopInset).frame(maxWidth: .infinity)
         }.onAppear {
           if model?.access.expired == true {
             model = nil
@@ -453,7 +451,7 @@ struct WorkspaceSetup: View {
           }
         }
       }
-    }.preferredColorScheme(.dark)
+    }.font(RelayTokens.font(16)).foregroundStyle(RelayTokens.foreground).background(RelayTokens.background)
     #if os(iOS)
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
         if retry { restoring = true }

@@ -4,7 +4,7 @@ import SwiftUI
 
 struct Bot: Decodable, Identifiable {
   let id, name: String
-  let instructions, model: String?
+  let instructions, model, avatar: String?
 }
 
 // An intent lives until the server acknowledges it, not until the editor disappears.
@@ -51,11 +51,14 @@ struct Row: Decodable {
   let recipients: [String]
   var command: [String: Any] { action.mapValues(\.value) }
   var controlID: String { command["type"] as? String ?? kind }
-  var appIcon: String {
-    ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield"][target] ?? "square"
-  }
   let editorKey: String?
   var draftKey: String { editorKey ?? (kind + ":" + key + ":" + title) }
+  var symbol: String? {
+    if kind == "manage" { return "link" }
+    if kind == "toolEntry" { return "wrench" }
+    return ["accounts": "person", "connections": "link", "memory": "bookmark", "approvals": "checkmark.shield",
+            "diagnostics": "waveform.path.ecg", "new": "plus"][target]
+  }
 }
 struct Screen: Decodable {
   let title: String
@@ -256,10 +259,24 @@ private struct Diagnostic: Decodable {
     if plan["render"] as? Bool == true { try? render() }
   }
   private var state: [String: Any] = [:]
+  func sender(of row: Row) -> (Bot?, String?) {
+    let messages = state["messages"] as? [[String: Any]]
+    let runs = state["runs"] as? [[String: Any]]
+    let run = runs?.first { $0["id"] as? String == row.key }
+    let id = run?["botId"] as? String ?? messages?.first { $0["id"] as? String == row.key }?["author"] as? String
+    return (screen?.bots.first { $0.id == id }, run?["status"] as? String)
+  }
+
+  func follow(_ row: Row) {
+    navigate(["event": "link", "kind": row.kind, "target": row.target, "key": row.key, "title": row.title])
+  }
   private(set) var busy = false
   var screen: Screen?
   var page = "chat"
   var thread = ""
+  var memoryBot = ""
+  var requestingApp = false
+  var back = ""
   var connection = ""
   var tool = ""
   var drafts: [String: String] = [:] { didSet { saveDrafts() } }
@@ -353,7 +370,7 @@ private struct Diagnostic: Decodable {
     let alerts = CompletionAlerts()
   #endif
   func filtered(_ screen: Screen) -> (rooms: [Row], matches: [String: String], rows: [Row]) {
-    guard !search.isEmpty || !appSearch.isEmpty else { return (screen.inbox, [:], screen.rows) }
+    guard !search.isEmpty || !toolSearch.isEmpty else { return (screen.inbox, [:], screen.rows) }
     // Supply native collation keys alongside original spelling for snippets.
     func index(_ text: String) -> String {
       let folded = text.folding(options: .diacriticInsensitive, locale: .current)
@@ -375,10 +392,9 @@ private struct Diagnostic: Decodable {
     guard let result = try? clientStep("navigation", [
       "event": "search", "platform": platform, "current": ["page": page],
       "query": search.precomposedStringWithCanonicalMapping, "queryIndex": index(search),
-      "rooms": rooms, "messages": messages, "find": appSearch.precomposedStringWithCanonicalMapping,
+      "rooms": rooms, "messages": messages, "find": toolSearch.precomposedStringWithCanonicalMapping,
       "items": screen.rows.map { row in
-        let label = page == "apps" ? "\(row.title) \(row.detail)" : row.title
-        return ["kind": row.kind, "title": label.precomposedStringWithCanonicalMapping]
+        ["kind": row.kind, "title": row.title.precomposedStringWithCanonicalMapping]
       },
     ]), let visible = result["visible"] as? [Bool], let snippets = result["snippets"] as? [String],
       let show = result["show"] as? [Bool] else { return (screen.inbox, [:], screen.rows) }
@@ -389,7 +405,7 @@ private struct Diagnostic: Decodable {
   }
   var notice = ""
   var search = ""
-  var appSearch = ""
+  var toolSearch = ""
   // Marks a notice from background polling, which the next successful poll clears.
   private var pollFailed = false
   @ObservationIgnored private var trail: [[String: String]] = []
@@ -411,7 +427,9 @@ private struct Diagnostic: Decodable {
         let trail = result["trail"] as? [[String: String]] else { return }
       if result["clearNotice"] as? Bool == true { notice = "" }
       if result["clearSearch"] as? Bool == true { search = "" }
-      if result["clearFind"] as? Bool == true { appSearch = "" }
+      if result["clearFind"] as? Bool == true || connection != self.connection { toolSearch = "" }
+      back = result["back"] as? String ?? ""
+      requestingApp = action["target"] as? String == "request"
       self.page = page
       self.connection = connection
       self.tool = tool
@@ -439,7 +457,7 @@ private struct Diagnostic: Decodable {
     defer { record(.blood, start, rendered, run: run) }
     let data = try JSONSerialization.data(withJSONObject: [
       "state": state, "page": page, "thread": thread, "connection": connection, "tool": tool,
-      "chatGPTConnected": credentials?.connected == true,
+      "chatGPTConnected": credentials?.connected == true, "botId": memoryBot,
     ])
     #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
       let relay_view = preview?.view ?? relay_view
@@ -654,19 +672,129 @@ private struct Diagnostic: Decodable {
 
 struct Avatar: View {
   let name: String
+  var avatar: String? = nil
+  var size: CGFloat = RelayTokens.avatar
+  private static let faces = ["Scout", "Ranger", "Camp", "Orbit", "Moss", "Vector"]
   var body: some View {
-    Canvas { ctx, _ in
-      let seed = name.utf8.reduce(0) { $0 &* 31 &+ Int($1) }
+    Canvas { ctx, bounds in
+      let index = Int(avatar ?? "") ?? 0
+      let face = (1...6).contains(index) ? Self.faces[index - 1] : name
+      let seed = face.unicodeScalars.reduce(0) { $0 &* 31 &+ Int($1.value) }
+      let unit = bounds.width / 12
       for y in 1...10 {
         for x in 1...5 {
           if (y < 3 || y > 9 || x < 3) && ((seed >> (y * x % 24)) & 1 == 0) { continue }
           if (y == 5 && x == 4) || (y == 8 && x == 5) { continue }
           for i in [x, 11 - x] {
-            ctx.fill(Path(CGRect(x: i * 3, y: y * 3, width: 3, height: 3)), with: .color(.white))
+            let rect = CGRect(x: CGFloat(i) * unit, y: CGFloat(y) * unit, width: unit, height: unit)
+            ctx.fill(Path(rect), with: .color(RelayTokens.foreground), style: FillStyle(antialiased: false))
           }
         }
       }
-    }.frame(width: 36, height: 36).accessibilityHidden(true)
+    }.frame(width: size, height: size).accessibilityHidden(true)
+  }
+}
+
+struct RelayMark: View {
+  var body: some View {
+    Path { path in
+      path.move(to: CGPoint(x: 0, y: 8))
+      for (x, y) in [(5,8),(5,3),(25,3),(25,9),(20,9),(20,14),(15,14),(15,18),
+                     (21,18),(21,23),(12,23),(12,18),(7,18),(7,23),(1,23),(1,12),(12,12),(12,8)] {
+        path.addLine(to: CGPoint(x: x, y: y))
+      }
+      path.closeSubpath()
+    }.fill(RelayTokens.foreground).frame(width: 26, height: 26).accessibilityHidden(true)
+  }
+}
+
+extension View {
+  func relaySurface(_ radius: CGFloat = RelayTokens.radius) -> some View {
+    let shape = RoundedRectangle(cornerRadius: radius)
+    return background(RelayTokens.surface, in: shape)
+      .overlay(shape.strokeBorder(RelayTokens.border).allowsHitTesting(false))
+  }
+
+  func relayRow() -> some View {
+    padding(.horizontal, 16).padding(.vertical, 6)
+      .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading).contentShape(Rectangle())
+  }
+
+  func relayMenu() -> some View {
+    #if os(macOS)
+      menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    #else
+      menuIndicator(.hidden)
+    #endif
+  }
+
+  func relayCaption() -> some View {
+    font(RelayTokens.font(14, weight: .medium)).foregroundStyle(RelayTokens.secondary)
+      .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
+  }
+}
+
+struct RelayAction: ButtonStyle {
+  var primary = false
+  var danger = false
+  @Environment(\.isEnabled) private var enabled
+  func makeBody(configuration: Configuration) -> some View {
+    let shape = RoundedRectangle(cornerRadius: RelayTokens.radius)
+    let color = danger ? RelayTokens.danger : RelayTokens.foreground
+    return configuration.label.font(RelayTokens.font(16, weight: .semibold))
+      .foregroundStyle(primary && enabled ? RelayTokens.background : color)
+      .frame(maxWidth: .infinity, minHeight: RelayTokens.controlHeight)
+      .background(primary && enabled ? RelayTokens.accent : RelayTokens.surface, in: shape)
+      .overlay(shape.strokeBorder(danger ? color.opacity(0.35) : RelayTokens.border))
+      .opacity(!enabled ? 0.55 : configuration.isPressed ? 0.75 : 1).contentShape(shape)
+  }
+}
+
+struct RelayLabel: View {
+  let title: String
+  var symbol: String? = nil
+  var value = ""
+  var chevron: String? = "chevron.right"
+  var count = 0
+  var body: some View {
+    HStack(spacing: 12) {
+      if let symbol { Image(systemName: symbol).font(.system(size: 18)).frame(width: 22) }
+      Text(title).font(RelayTokens.font(.row)).multilineTextAlignment(.leading)
+      Spacer(minLength: 0)
+      if count > 0 {
+        Text("\(count)").font(RelayTokens.font(13, weight: .bold)).foregroundStyle(RelayTokens.background)
+          .padding(.horizontal, 7).frame(minWidth: 23, minHeight: 23).background(RelayTokens.accent, in: Capsule())
+      }
+      if !value.isEmpty { Text(value).font(RelayTokens.font(15)).multilineTextAlignment(.trailing).foregroundStyle(RelayTokens.secondary) }
+      if let chevron { Image(systemName: chevron).font(.system(size: 13, weight: .medium)).foregroundStyle(RelayTokens.secondary) }
+    }
+  }
+}
+
+private struct RelayChoice: View {
+  let title: String
+  var symbol: String? = nil
+  let id: String
+  @Binding var selection: String
+  let options: [(String, String)]
+
+  var body: some View {
+    let value = options.first { $0.0 == selection }?.1 ?? selection
+    HStack(spacing: 8) {
+      RelayLabel(title: title, symbol: symbol, chevron: nil)
+      Menu {
+        Picker(title, selection: $selection) {
+          ForEach(options.indices, id: \.self) { index in
+            Text(options[index].1).tag(options[index].0)
+          }
+        }
+      } label: {
+        HStack(spacing: 6) {
+          Text(value).font(RelayTokens.font(15)).lineLimit(2)
+          Image(systemName: "chevron.down").font(.system(size: 13, weight: .medium))
+        }.foregroundStyle(RelayTokens.secondary).frame(minHeight: RelayTokens.controlHeight)
+      }.relayMenu().accessibilityIdentifier(id).accessibilityLabel(title).accessibilityValue(value)
+    }.relayRow()
   }
 }
 
@@ -731,6 +859,7 @@ struct BotModel {
 private struct ModelFields: View {
   let model: Model
   @Binding var selection: BotModel
+  @State private var candidate = BotModel()
   @State private var choosing = false
   @State private var query = ""
   @State private var listing: String? = ""
@@ -744,12 +873,14 @@ private struct ModelFields: View {
   }
 
   private var catalog: Catalog? {
-    let request: [String: Any] = ["event": "model", "provider": selection.provider.prefix, "model": selection.id,
+    let current = choosing ? candidate : selection
+    let request: [String: Any] = ["event": "model", "provider": current.provider.prefix, "model": current.id,
       "query": query, "listing": listing ?? "", "loading": listing == nil]
     return try? project(JSONSerialization.data(withJSONObject: request), using: relay_forms)
   }
 
   private func choose(_ id: String) {
+    selection = candidate
     selection.id = id
     choosing = false
   }
@@ -760,42 +891,46 @@ private struct ModelFields: View {
         Text(title)
         Spacer()
         if let detail { Text(detail).foregroundStyle(.secondary) }
-        if id == selection.id { Image(systemName: "checkmark").foregroundStyle(.tint) }
+        if id == candidate.id { Image(systemName: "checkmark").foregroundStyle(.tint) }
       }.contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityAddTraits(id == selection.id ? .isSelected : [])
+    }.buttonStyle(.plain).accessibilityAddTraits(id == candidate.id ? .isSelected : [])
   }
 
   var body: some View {
     let models = catalog
-    Picker("Provider", selection: $selection.provider) {
-      ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-    }.onChange(of: selection.provider) { selection.id = ""; listing = "" }
-    Button { query = ""; listing = nil; choosing = true } label: {
-      HStack {
-        Text("Model")
-        Spacer()
-        Text(models?.title ?? selection.id).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-        Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
-      }.contentShape(Rectangle())
-    }.buttonStyle(.plain).task(id: choosing) {
+    let provider = choosing ? candidate.provider : selection.provider
+    Button { candidate = selection; query = ""; listing = nil; choosing = true } label: {
+      RelayLabel(title: "Model", value: "\(selection.provider.rawValue) · \(models?.title ?? selection.id)", chevron: "chevron.down")
+        .relayRow().relaySurface()
+    }.accessibilityLabel("Model").accessibilityValue(selection.provider.rawValue + " " + (models?.title ?? selection.id))
+    .task(id: choosing ? provider.rawValue : "") {
       guard let models, choosing || models.resolveTitle == true else { return }
-      let provider = selection.provider
       if provider == .chatGPT { await model.refreshCredential() }
-      guard !Task.isCancelled, provider == selection.provider else { return }
+      guard !Task.isCancelled else { return }
       let reply = try? await model.request(models.modelsPath)
-      guard !Task.isCancelled, provider == selection.provider else { return }
+      guard !Task.isCancelled else { return }
       if let (data, status) = reply, status == 200 { listing = String(decoding: data, as: UTF8.self) }
       else { listing = "" }
-    }.sheet(isPresented: $choosing) {
+    }.sheet(isPresented: $choosing, onDismiss: {
+      if candidate.provider != selection.provider { listing = "" }
+      query = ""
+    }) {
       NavigationStack {
         List {
+          Picker("Provider", selection: $candidate.provider) {
+            ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }.pickerStyle(.menu).onChange(of: candidate.provider) {
+            candidate.id = candidate.provider == selection.provider ? selection.id : ""
+            listing = nil
+            query = ""
+          }
           if let follow = models?.follow { Section { choice("", "Follow default", detail: follow) } }
           Section(models?.source ?? "") {
             ForEach(models?.choices ?? []) { item in choice(item.id, item.title) }
             if let notice = models?.notice, !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
           }
-          Text(selection.provider.billing).font(.footnote).foregroundStyle(.secondary)
-        }.navigationTitle(selection.provider.rawValue)
+          Text(candidate.provider.billing).font(.footnote).foregroundStyle(.secondary)
+        }.navigationTitle("Model")
           .searchable(text: $query, prompt: "Search or enter ID")
           .onSubmit(of: .search) {
             if let id = catalog?.submitID { choose(id) }
@@ -810,7 +945,88 @@ private struct ModelFields: View {
         .frame(minWidth: 480, minHeight: 320)
       #endif
     }
-    Text(selection.provider.billing).font(.footnote).foregroundStyle(.secondary)
+  }
+}
+
+private struct IdentityFields: View {
+  let id: String
+  @Binding var name: String
+  @Binding var avatar: String
+  var members: [Bot]? = nil
+
+  private var preview: some View {
+    ZStack {
+      Canvas { context, size in
+        for x in stride(from: 4, to: size.width, by: 9) {
+          for y in stride(from: 4, to: size.height, by: 9) {
+            context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 2, height: 2)), with: .color(RelayTokens.border))
+          }
+        }
+      }
+      if let members {
+        if members.isEmpty { Image(systemName: "person.2").font(.largeTitle) }
+        HStack(spacing: -14) {
+          ForEach(members.prefix(3)) { bot in
+            Avatar(name: bot.name, avatar: bot.avatar, size: 48).background(RelayTokens.surface, in: Circle())
+          }
+        }
+      } else {
+        Avatar(name: name, avatar: avatar, size: 96)
+      }
+    }.frame(width: 124, height: 124).background(RelayTokens.surface, in: RoundedRectangle(cornerRadius: 16))
+      .accessibilityHidden(true)
+  }
+
+  private var fields: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      TextField(members == nil ? "Name your bot" : "Group name", text: $name)
+        .font(RelayTokens.font(30, weight: .bold)).textFieldStyle(.plain)
+        .accessibilityLabel(members == nil ? "Bot name" : "Group name").accessibilityIdentifier(id + ".text")
+        .frame(minHeight: 44).overlay(alignment: .bottom) { Divider() }
+      if members == nil {
+        HStack(spacing: 6) {
+          ForEach(1...6, id: \.self) { index in
+            let selected = avatar == String(index)
+            Button { avatar = String(index) } label: {
+              Avatar(name: name, avatar: String(index), size: 32)
+                .frame(maxWidth: .infinity, minHeight: 46).relaySurface(10)
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? RelayTokens.foreground : Color.clear))
+            }.accessibilityLabel("Avatar \(index)").accessibilityIdentifier("avatar.\(index)")
+              .accessibilityAddTraits(selected ? .isSelected : [])
+          }
+        }
+      }
+    }
+  }
+
+  var body: some View {
+    #if os(iOS)
+      VStack(spacing: 16) { preview; fields }
+    #else
+      HStack(spacing: 22) { preview; fields }
+    #endif
+  }
+}
+
+private struct BotFields: View {
+  let model: Model
+  let id: String
+  @Binding var name: String
+  @Binding var avatar: String
+  @Binding var selection: BotModel
+  @Binding var instructions: String
+
+  var body: some View {
+    IdentityFields(id: id, name: $name, avatar: $avatar)
+    ModelFields(model: model, selection: $selection)
+    ZStack(alignment: .topLeading) {
+      if instructions.isEmpty {
+        Text("What should this bot do?").foregroundStyle(RelayTokens.secondary)
+          .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
+      }
+      TextEditor(text: $instructions).scrollContentBackground(.hidden).frame(height: 110)
+        .accessibilityLabel("Instructions").accessibilityIdentifier("bot.instructions")
+    }.padding(10).relaySurface()
   }
 }
 
@@ -818,6 +1034,8 @@ struct Editor: View {
   let model: Model
   let row: Row
   @State private var selection = BotModel()
+  @State private var avatar = "1"
+  @State private var instructions = ""
   private var creatingBot: Bool { row.command["type"] as? String == "bot.create" }
   private var recipient: Binding<String> {
     let key = "recipient:" + row.key
@@ -845,7 +1063,7 @@ struct Editor: View {
        let ids = result["members"] as? [String] { members = ids }
   }
   private var fields: [String: Any] {
-    ["text": text.wrappedValue, "members": members,
+    ["text": text.wrappedValue, "members": members, "avatar": creatingBot ? avatar : "", "instructions": instructions,
      "provider": selection.provider.prefix, "model": selection.id]
   }
   private var input: [String: Any] {
@@ -866,7 +1084,8 @@ struct Editor: View {
       model.enqueue(cmd, composing: true)
       return
     }
-    let known = model.page == "new" ? model.screen?.inbox.map(\.key) ?? [] : []
+    let page = model.page
+    let known = model.screen?.inbox.map(\.key) ?? []
     let submitted = fields
     sending = true
     Task {
@@ -874,7 +1093,7 @@ struct Editor: View {
       sending = false
       var completion: [String: Any] = ["event": "complete", "kind": row.kind, "action": row.command,
         "accepted": sent, "submitted": submitted, "current": fields]
-      if model.page == "new" {
+      if model.page == page && (page == "new" || page == "group") {
         completion["page"] = model.page
         completion["known"] = known
         completion["rooms"] = model.screen?.inbox.map(\.key) ?? []
@@ -883,152 +1102,115 @@ struct Editor: View {
       if done["clear"] as? Bool == true {
         model.drafts[row.draftKey] = nil
         members = []
+        instructions = ""
+        avatar = "1"
         selection = BotModel()
       }
       if let room = done["open"] as? String, !room.isEmpty { model.open("chat", room) }
     }
   }
-  var body: some View {
-    #if os(iOS)
-      phone
-    #else
-      desktop
-    #endif
+
+  private var group: some View {
+    let all = model.screen?.bots ?? []
+    return IdentityFields(id: row.controlID, name: text, avatar: $avatar, members: all.filter { members.contains($0.id) })
   }
-  #if os(iOS)
-    private func botName(_ id: String) -> String {
-      model.screen?.bots.first { $0.id == id }?.name ?? id
-    }
-    private var phone: some View {
-      VStack(alignment: .leading, spacing: 10) {
-        if row.kind == "group" {
-          Text("New group").font(.headline).padding(.top, 16)
-          ForEach(model.screen?.bots ?? []) { bot in
-            let on = members.contains(bot.id)
-            Button {
-              toggle(bot.id)
-            } label: {
-              HStack(spacing: 12) {
-                Portrait(name: bot.name, size: 40)
-                Text(bot.name)
-                Spacer()
-                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title3)
-                  .foregroundStyle(.white.opacity(on ? 1 : 0.35))
-              }.frame(minHeight: 48).contentShape(Rectangle())
-            }.accessibilityAddTraits(on ? .isSelected : []).accessibilityIdentifier("member." + bot.id)
+
+  @ViewBuilder var body: some View {
+    if creatingBot || row.kind == "group" {
+      VStack(spacing: 20) {
+        if creatingBot {
+          BotFields(model: model, id: row.controlID, name: text, avatar: $avatar, selection: $selection, instructions: $instructions)
+        } else {
+          group
+          VStack(spacing: 0) {
+            ForEach(model.screen?.bots ?? []) { bot in
+              let on = members.contains(bot.id)
+              Divider()
+              Button { toggle(bot.id) } label: {
+                HStack(spacing: 14) {
+                  Avatar(name: bot.name, avatar: bot.avatar)
+                  Text(bot.name).font(RelayTokens.font(.row))
+                  Spacer()
+                  Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title2)
+                    .foregroundStyle(on ? RelayTokens.foreground : RelayTokens.secondary)
+                }.frame(minHeight: 60).contentShape(Rectangle())
+              }.accessibilityAddTraits(on ? .isSelected : []).accessibilityIdentifier("member." + bot.id)
+            }
           }
-        } else if creatingBot {
-          Text("New bot").font(.headline)
-          ModelFields(model: model, selection: $selection).disabled(sending)
         }
+        Button(creatingBot ? "Create bot" : "Create group", action: submit)
+          .buttonStyle(RelayAction(primary: true)).disabled(!ready).accessibilityIdentifier(row.controlID)
+      }.disabled(sending)
+    } else if row.kind == "call" {
+      VStack(alignment: .trailing) {
+        TextEditor(text: text).font(.body.monospaced()).scrollContentBackground(.hidden).frame(height: 88)
+          .autocorrectionDisabled().focused($focused).accessibilityIdentifier(row.controlID + ".text")
+          .accessibilityLabel("JSON arguments · " + row.title)
+          #if os(macOS)
+          .onChange(of: focused) {
+            guard focused, let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
+            editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false
+          }
+          #else
+          .textInputAutocapitalization(.never)
+          #endif
+        Button(row.title, action: submit).buttonStyle(RelayAction(primary: true))
+          .disabled(!ready).accessibilityIdentifier(row.controlID)
+      }.padding(12).relaySurface()
+    } else {
+      composer
+    }
+  }
+
+  private func botName(_ id: String) -> String { model.screen?.bots.first { $0.id == id }?.name ?? id }
+
+  private var composer: some View {
+    let composing = row.kind == "compose"
+    let prompt = composing ? (model.requestingApp ? "Describe your app…" : "Message") : "Remember something…"
+    let stacked = composing && (model.attachments[row.key] != nil || voice.active)
+    let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                         : AnyLayout(HStackLayout(alignment: .bottom, spacing: 2))
+    return layout {
+      if composing { extras }
+      HStack(alignment: .bottom, spacing: 2) {
         if row.recipients.count > 1 {
           Menu {
             Picker("Reply from", selection: recipient) {
               ForEach(row.recipients, id: \.self) { Text(botName($0)).tag($0) }
             }
           } label: {
-            HStack(spacing: 5) {
-              Text("Reply from").foregroundStyle(.secondary)
-              Text(botName(recipient.wrappedValue)).fontWeight(.semibold)
-              Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
-            }.font(.footnote).padding(.horizontal, 14).frame(minHeight: 34).floating(Capsule())
-              .frame(minHeight: 44).contentShape(Rectangle())
-          }.accessibilityIdentifier("recipient")
+            HStack(spacing: 4) {
+              Text("To " + botName(recipient.wrappedValue)).lineLimit(1).frame(maxWidth: 88)
+              Image(systemName: "chevron.down").font(.caption)
+            }.font(RelayTokens.font(14, weight: .medium)).padding(7)
+              .background(RelayTokens.border, in: RoundedRectangle(cornerRadius: 8)).frame(minHeight: 44)
+          }.relayMenu().accessibilityIdentifier("recipient")
         }
-        if row.kind == "call" {
-          VStack(alignment: .trailing, spacing: 8) {
-            TextEditor(text: text).focused($focused).scrollContentBackground(.hidden)
-              .font(.callout.monospaced()).frame(minHeight: 88)
-              .autocorrectionDisabled().textInputAutocapitalization(.never)
-              .accessibilityLabel("JSON arguments · " + row.title)
-              .accessibilityIdentifier(row.controlID + ".text")
-            HStack(spacing: 10) {
-              if focused {
-                Button("Done") { focused = false }.padding(.horizontal, 14).frame(minHeight: 44)
-              }
-              Button(action: submit) {
-                Text(row.title).fontWeight(.semibold)
-                  .padding(.horizontal, 18).frame(minHeight: 44).foregroundStyle(.black)
-                  .background(.white.opacity(ready ? 1 : 0.35), in: Capsule())
-              }.disabled(!ready).accessibilityIdentifier(row.controlID)
-            }
-          }.padding(12).background(
-            .white.opacity(0.07), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        } else {
-          HStack(alignment: .bottom, spacing: 6) {
-            if row.kind == "compose" { extras }
-            TextField(row.title, text: text, prompt: Text(row.title).foregroundColor(.white.opacity(0.62)),
-                      axis: row.kind == "compose" ? .vertical : .horizontal)
-              .accessibilityIdentifier(row.controlID + ".text")
-              .lineLimit(row.kind == "compose" ? 1...6 : 1...1).focused($focused)
-              .submitLabel(.done).onSubmit { if ready { submit() } }
-              .frame(minHeight: 44)
-            Button(action: submit) {
-              Group {
-                if sending {
-                  ProgressView().tint(.black)
-                } else {
-                  Image(systemName: row.kind == "compose" ? "arrow.up" : "plus")
-                    .font(.system(size: 17, weight: .bold))
-                }
-              }.foregroundStyle(.black).frame(width: 36, height: 36)
-                .background(.white.opacity(ready || sending ? 1 : 0.3), in: Circle())
-                .frame(width: 44, height: 44).contentShape(Circle())
-            }.disabled(!ready).accessibilityLabel(row.kind == "compose" ? "Send" : "Add")
-              .accessibilityIdentifier(row.controlID)
-          }.padding(.leading, 18).padding([.vertical, .trailing], 4)
-            .floating(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        }
-      }
-    }
-  #else
-  private var desktop: some View {
-    VStack(alignment: .leading) {
-      if creatingBot { ModelFields(model: model, selection: $selection).disabled(sending) }
-      if row.kind == "group" {
-        ForEach(model.screen?.bots ?? []) { bot in
-          Toggle(
-            bot.name,
-            isOn: Binding(
-              get: { members.contains(bot.id) },
-              set: { _ in toggle(bot.id) })).accessibilityIdentifier("member." + bot.id)
-        }
-      }
-      if row.recipients.count > 1 {
-        Picker("Reply from", selection: recipient) {
-          ForEach(row.recipients, id: \.self) { id in
-            Text(model.screen?.bots.first { $0.id == id }?.name ?? id).tag(id)
+        TextField(prompt, text: text, axis: .vertical).textFieldStyle(.plain).lineLimit(1...6)
+          .accessibilityIdentifier(row.controlID + ".text").focused($focused).frame(minWidth: 56, minHeight: 44)
+          .padding(.horizontal, 6).submitLabel(.send).onSubmit { if ready { submit() } }
+          #if os(macOS)
+          .onKeyPress(keys: [.return], phases: .down) { press in
+            guard press.modifiers.isEmpty else { return .ignored }
+            if ready { submit() }
+            return .handled
           }
-        }.accessibilityIdentifier("recipient")
-      }
-      HStack {
-        if row.kind == "compose" { extras }
-        if row.kind == "call" {
-          TextEditor(text: text).font(.body.monospaced()).frame(height: 72)
-            .autocorrectionDisabled().focused($focused)
-            .onChange(of: focused) {
-              // Smart quotes turn valid JSON into invalid tool arguments.
-              guard focused, let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
-              editor.isAutomaticQuoteSubstitutionEnabled = false
-              editor.isAutomaticDashSubstitutionEnabled = false
-            }
-            .accessibilityIdentifier(row.controlID + ".text")
-            .accessibilityLabel("JSON arguments · " + row.title)
-        } else {
-          TextField(row.title, text: text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain)
-            .accessibilityIdentifier(row.controlID + ".text")
+          #endif
+        if composing && !voice.active && photo == nil && file == nil {
+          Button { voice.start(model: model, thread: row.key) } label: {
+            Image(systemName: "mic").font(.system(size: 19)).frame(width: 44, height: 44).contentShape(Circle())
+          }.accessibilityLabel("Dictate").help("Dictate")
         }
-        Button(
-          row.kind == "call" ? row.title : row.kind == "compose" ? "Send" : "Add",
-          action: submit
-        ).padding(.horizontal, 12).padding(.vertical, 6).foregroundStyle(.black)
-          .background(.white, in: RoundedRectangle(cornerRadius: 8))
-          .opacity(ready ? 1 : 0.55)
-          .disabled(!ready).accessibilityIdentifier(row.controlID)
+        Button(action: submit) {
+          Image(systemName: composing ? "arrow.up" : "plus").font(.system(size: 17, weight: .bold))
+            .foregroundStyle(RelayTokens.background).frame(width: 36, height: 36)
+            .background(RelayTokens.accent.opacity(ready ? 1 : 0.45), in: Circle())
+            .frame(width: 44, height: 44).contentShape(Circle())
+        }.disabled(!ready).accessibilityLabel(composing ? "Send" : "Add").accessibilityIdentifier(row.controlID)
       }
-    }.padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+    }.padding(5).relaySurface(27)
   }
-  #endif
 }
 
 private struct MessageText: View {
@@ -1049,7 +1231,7 @@ private struct MessageText: View {
   @ViewBuilder private var formatted: some View {
     if mine {
       Text(verbatim: text).padding(.horizontal, 16).padding(.vertical, 11)
-        .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 21))
+        .background(RelayTokens.selected, in: RoundedRectangle(cornerRadius: RelayTokens.messageRadius))
     } else {
       let parts = blocks ?? [Row.Block(text: text, language: nil)]
       VStack(alignment: .leading, spacing: 4) {
@@ -1061,7 +1243,7 @@ private struct MessageText: View {
               ScrollView(.horizontal) {
                 Text(verbatim: part.text).font(.footnote.monospaced()).fixedSize()
               }
-            }.padding(10).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            }.padding(10).relaySurface()
           } else if !part.text.isEmpty {
             let parsed = try? AttributedString(markdown: part.text,
               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
@@ -1139,6 +1321,7 @@ private struct Outbox: View {
 private struct MCPSetup: View {
   let model: Model
   let row: Row
+  let connected: () -> Void
   @Environment(\.webAuthenticationSession) private var session
   @State private var name = ""
   @State private var transport = "http"
@@ -1160,55 +1343,39 @@ private struct MCPSetup: View {
     let local = plan["local"] as? Bool == true
     let url = URL(string: address, encodingInvalidCharacters: false)
     VStack(alignment: .leading, spacing: 12) {
-      Text(row.title).font(.headline)
-      Text("Name").font(.subheadline).accessibilityHidden(true)
       TextField("Name", text: $name)
-        .accessibilityIdentifier("mcp.name")
+        .accessibilityIdentifier("mcp.name").relayRow().relaySurface()
       if !row.recipients.isEmpty {
-        LabeledContent("Transport") {
-          Picker("Transport", selection: $transport) {
-            Text("HTTP").tag("http")
-            Text("Local process (stdio)").tag("stdio")
-          }.labelsHidden()
-        }
+        RelayChoice(title: "Transport", symbol: "link", id: "mcp.transport", selection: $transport,
+                    options: [("http", "HTTP"), ("stdio", "Local process (stdio)")]).relaySurface()
       }
       if local {
-        LabeledContent("Local server") {
-          Picker("Local server", selection: $server) {
-            ForEach(row.recipients, id: \.self) { Text($0).tag($0) }
-          }.labelsHidden()
-        }
+        RelayChoice(title: "Local server", id: "mcp.server", selection: $server,
+                    options: row.recipients.map { ($0, $0) }).relaySurface()
       } else {
-        Text("Server URL").font(.subheadline).accessibilityHidden(true)
         TextField("Server URL", text: $endpoint)
-          .accessibilityIdentifier("mcp.endpoint")
+          .accessibilityIdentifier("mcp.endpoint").relayRow().relaySurface()
           .autocorrectionDisabled()
           #if os(iOS)
             .keyboardType(.URL).textInputAutocapitalization(.never)
           #endif
-        LabeledContent("Authentication") {
-          Picker("Authentication", selection: $auth) {
-            Text("None").tag("none")
-            Text("OAuth").tag("oauth")
-            Text("Bearer token").tag("bearer")
-            Text("Custom headers").tag("headers")
-          }.labelsHidden().accessibilityIdentifier("mcp.authentication")
-        }
+        RelayChoice(title: "Authentication", symbol: "key", id: "mcp.authentication", selection: $auth,
+                    options: [("none", "None"), ("oauth", "OAuth"), ("bearer", "Bearer token"),
+                              ("headers", "Custom headers")]).relaySurface()
         if let label = plan["label"] as? String, !label.isEmpty {
-          Text(label).font(.subheadline).accessibilityHidden(true)
-          SecureField(label, text: $credential).autocorrectionDisabled()
+          SecureField(label, text: $credential).autocorrectionDisabled().relayRow().relaySurface()
             #if os(iOS)
               .textInputAutocapitalization(.never)
             #endif
         }
       }
-      Button(connecting ? "Connecting…" : "Connect and discover tools") { Task { await connect() } }
+      Button(connecting ? "Connecting…" : "Connect") { Task { await connect() } }
         .accessibilityIdentifier("mcp.setup")
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(RelayAction(primary: true))
         .disabled(model.busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
           || (local ? !row.recipients.contains(server) : url?.scheme != "https" || url?.host?.isEmpty != false)
           || (plan["required"] as? Bool == true && credential.isEmpty))
-    }.textFieldStyle(.roundedBorder).pickerStyle(.menu).disabled(connecting)
+    }.textFieldStyle(.plain).pickerStyle(.menu).disabled(connecting)
       .onChange(of: row.recipients, initial: true) {
         if !row.recipients.contains(server) { server = row.recipients.first ?? "" }
         if row.recipients.isEmpty { transport = "http" }
@@ -1264,19 +1431,16 @@ private struct MCPSetup: View {
       guard !Task.isCancelled else { return }
       await model.sync()
     } else if !(await model.sync(command, mcp: true)) { return }
-    name = ""
-    endpoint = ""
-    transport = "http"
-    auth = "none"
-    server = row.recipients.first ?? ""
+    connected()
   }
 }
 
 struct Widget: View {
   let model: Model
   let row: Row
-  var preview: String? = nil
+  var inline: Row? = nil
   @State private var disconnect = false
+  @State private var showingCall = false
   private func submitAction(mode: String = "", confirmed: Bool = false) {
     guard let (effect, command) = model.submitForm(["kind": row.kind, "action": row.command,
       "selected": row.selected, "mode": mode, "confirmed": confirmed]) else { return }
@@ -1287,114 +1451,84 @@ struct Widget: View {
     default: break
     }
   }
-  var body: some View {
-    if row.kind == "connectChatGPT" {
-      Button(row.title) { model.connectChatGPT() }
-    } else if row.kind == "call" {
-      #if os(macOS)
-      Editor(model: model, row: row).id(row.draftKey)
-      #else
-      DisclosureGroup(row.title) {
-        Editor(model: model, row: row).id(row.draftKey)
-      }.font(.subheadline)
-      #endif
-    } else if !row.field.isEmpty {
-      Editor(model: model, row: row).id(row.draftKey)
-    } else if row.kind == "setup" {
-      MCPSetup(model: model, row: row)
-    } else if row.kind == "grant" {
-      HStack {
-        Text(row.title).fontWeight(.medium)
-        Spacer()
-        Picker(row.title, selection: Binding(get: { row.detail }, set: { mode in
-          submitAction(mode: mode)
-        })) {
-          Text("Off").tag("off")
-          Text("Ask every time").tag("ask")
-          if row.selected { Text("Run automatically").tag("auto") }
-        }.pickerStyle(.menu).labelsHidden().accessibilityIdentifier(row.controlID)
-      }.frame(minHeight: 44)
-    } else if row.kind == "code" && model.page == "inspect" {
-      DisclosureGroup(row.title) {
-        Text(verbatim: row.detail).font(.footnote.monospaced()).textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-      }.font(.subheadline)
-    } else if let summary = row.summary {
-      VStack(alignment: .leading, spacing: 10) {
-        Divider()
-        Text(row.title).font(.headline)
-        DisclosureGroup(summary) {
-          Text(verbatim: row.detail).font(.footnote.monospaced()).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-        }.font(.subheadline)
+
+  private var action: some View {
+    Button { submitAction() } label: {
+      if row.controlID == "disconnect" { Label(row.title, systemImage: "rectangle.portrait.and.arrow.right") }
+      else if row.controlID == "refresh" { Label(row.title, systemImage: "arrow.clockwise") }
+      else { Text(row.title) }
+    }.accessibilityIdentifier(row.controlID)
+      .confirmationDialog("Disconnect this server and remove bot access?", isPresented: $disconnect) {
+        Button("Disconnect", role: .destructive) { submitAction(confirmed: true) }
       }
-    } else if row.kind == "info" || row.kind == "code" {
-      VStack(alignment: .leading, spacing: 6) {
-        Text(row.title).font(.headline)
-        Text(verbatim: row.detail).font(row.kind == "code" ? .callout.monospaced() : .subheadline)
-          .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-      }.frame(maxWidth: .infinity, alignment: .leading)
-    } else if row.kind == "mine" {
-      MessageText(model: model, text: row.detail, mine: true)
-    } else if row.kind == "message" && model.page == "memory" {
-      VStack(alignment: .leading, spacing: 6) {
-        Text(row.title.capitalized).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-        Text(row.detail).textSelection(.enabled)
-      }.frame(maxWidth: .infinity, alignment: .leading)
-    } else if row.kind == "message" {
-      HStack(alignment: .top, spacing: 12) {
-        Avatar(name: row.title)
-        VStack(alignment: .leading, spacing: 6) {
-          Text(row.title).bold()
-          MessageText(model: model, text: row.detail, blocks: row.blocks)
+  }
+
+  private var reply: some View {
+    let (bot, status) = model.sender(of: row)
+    let statuses = ["queued": "Thinking…", "running": "Thinking…", "waiting": "Waiting for approval",
+                    "failed": "Couldn’t reply.", "cancelled": "Stopped"]
+    return HStack(alignment: .top, spacing: 10) {
+      Avatar(name: bot?.name ?? row.title, avatar: bot?.avatar, size: 32)
+      VStack(alignment: .leading, spacing: 5) {
+        if model.thread != bot?.id {
+          Text(bot?.name ?? row.title).font(RelayTokens.font(.row))
+        }
+        if !row.detail.isEmpty { MessageText(model: model, text: row.detail, blocks: row.blocks) }
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          if let status { Text(statuses[status] ?? status).foregroundStyle(RelayTokens.secondary) }
+          if let inline { Widget(model: model, row: inline).fixedSize() }
         }
       }
-    } else if let approve = row.command["approve"] as? Bool {
-      Button {
-        submitAction()
-      } label: {
-        Text(row.title).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 46)
-          .foregroundStyle(approve ? Color.black : Color.white)
-          .background(approve ? Color.white : Color.white.opacity(0.09), in: Capsule())
-      }.buttonStyle(.plain).id(row.draftKey).accessibilityIdentifier(row.controlID)
-    } else if row.kind == "heading" {
-      HStack {
-        Text(row.title).font(.headline)
-        Spacer()
-        Text(row.detail).foregroundStyle(.secondary)
-      }
-    } else {
-      Button {
-        if row.kind == "thread" || !row.target.isEmpty {
-          model.navigate(["event": "link", "kind": row.kind, "target": row.target, "key": row.key, "title": row.title])
+    }
+  }
+
+  private var grant: some View {
+    let modes = [("off", "Off"), ("ask", "Ask first")] + (row.selected ? [("auto", "Allow where safe")] : [])
+    return RelayChoice(title: row.title, id: row.controlID,
+                       selection: Binding(get: { row.detail }, set: { submitAction(mode: $0) }), options: modes)
+  }
+
+  @ViewBuilder var body: some View {
+    switch row.kind {
+    case "mine": MessageText(model: model, text: row.detail, mine: true)
+    case "message": reply
+    case "connectChatGPT": Button(row.title) { model.connectChatGPT() }.buttonStyle(RelayAction())
+    case "call":
+      VStack {
+        Button { showingCall.toggle() } label: {
+          RelayLabel(title: row.title, chevron: showingCall ? "chevron.up" : "chevron.down").relayRow()
+        }.accessibilityIdentifier("expand." + row.controlID)
+        if showingCall { Editor(model: model, row: row).id(row.draftKey) }
+      }.relaySurface()
+    case "grant": grant
+    case "button": action.font(RelayTokens.font(15, weight: .semibold)).frame(minHeight: 32)
+    case "mcp":
+      action.buttonStyle(RelayAction(primary: row.command["approve"] as? Bool == true, danger: row.controlID == "disconnect"))
+    case "heading": Text(row.title).relayCaption()
+    case "info", "code":
+      let detail = Text(verbatim: row.detail).font(row.kind == "code" ? .callout.monospaced() : RelayTokens.font(15))
+        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+      VStack(alignment: .leading, spacing: 8) {
+        if let summary = row.summary {
+          if model.page != "inspect" { Text(row.title).font(RelayTokens.font(.row)) }
+          DisclosureGroup(summary) {
+            if model.page == "inspect" { Text(row.title).relayCaption() }
+            detail
+          }
+        } else if model.page == "inspect" && row.kind == "code" {
+          DisclosureGroup(row.title) { detail }
         } else {
-          submitAction()
+          Text(row.title).relayCaption()
+          detail
         }
-      } label: {
-        HStack(spacing: 10) {
-          if row.kind == "thread" { Avatar(name: row.title) }
-          if row.kind == "tile" {
-            Image(systemName: row.appIcon).font(.title2)
-          }
-          VStack(alignment: .leading, spacing: 4) {
-            Text(row.title).fontWeight(.medium)
-            if let preview { Text(preview).foregroundStyle(.secondary).lineLimit(2) }
-            else if !row.detail.isEmpty {
-              Text(row.detail).foregroundStyle(.secondary).lineLimit(row.kind == "manage" || row.target == "new" ? 2 : 1)
-            }
-          }
-          if !row.target.isEmpty {
-            Spacer()
-            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-          }
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-          .background(
-            .white.opacity(row.selected ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 9))
-      }.accessibilityAddTraits(row.selected ? .isSelected : [])
-        .accessibilityIdentifier(row.controlID)
-        .confirmationDialog("Disconnect this server and remove bot access?", isPresented: $disconnect) {
-          Button("Disconnect", role: .destructive) { submitAction(confirmed: true) }
-        }
+      }.relayRow().padding(.vertical, 6).relaySurface()
+    case "link", "manage", "toolEntry", "tile":
+      Button { model.follow(row) } label: {
+        RelayLabel(title: row.title, symbol: row.symbol, value: row.target == "approvals" ? "" : row.detail,
+                   count: row.target == "approvals" ? model.screen?.pending ?? 0 : 0).relayRow()
+      }.accessibilityIdentifier(row.target).accessibilityLabel(row.title).accessibilityValue(row.detail)
+    default:
+      if !row.field.isEmpty { Editor(model: model, row: row).id(row.draftKey) }
     }
   }
 }
@@ -1402,22 +1536,25 @@ struct Widget: View {
 private struct BotProfile: View {
   let model: Model
   let bot: Bot
-  @Environment(\.dismiss) private var dismiss
+  let dismiss: () -> Void
   @State private var name: String
+  @State private var avatar: String
   @State private var instructions: String
   @State private var selection: BotModel
   @State private var saving = false
 
-  init(model: Model, bot: Bot) {
+  init(model: Model, bot: Bot, dismiss: @escaping () -> Void) {
     self.model = model
     self.bot = bot
+    self.dismiss = dismiss
+    _avatar = State(initialValue: bot.avatar ?? "")
     _name = State(initialValue: bot.name)
     _instructions = State(initialValue: bot.instructions ?? "")
     _selection = State(initialValue: BotModel(bot.model ?? ""))
   }
 
   private var fields: [String: Any] {
-    ["kind": "profile", "action": ["botId": bot.id], "busy": saving,
+    ["kind": "profile", "action": ["botId": bot.id], "busy": saving, "avatar": avatar,
       "text": name, "instructions": instructions, "provider": selection.provider.prefix, "model": selection.id]
   }
 
@@ -1435,525 +1572,128 @@ private struct BotProfile: View {
   }
 
   var body: some View {
-    NavigationStack {
-      Form {
-        Section("Name") { TextField("Bot name", text: $name).accessibilityIdentifier("bot.update.text") }
-        Section("Instructions") {
-          TextEditor(text: $instructions).frame(minHeight: 140).accessibilityLabel("Instructions")
-            .accessibilityIdentifier("bot.instructions")
-        }
-        Section("Model") { ModelFields(model: model, selection: $selection) }
-        if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
-      }.formStyle(.grouped).navigationTitle("Edit bot")
-        .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-          ToolbarItem(placement: .confirmationAction) {
-            Button("Save", action: save).disabled(!model.formReady(fields)).accessibilityIdentifier("bot.update")
-          }
-        }
+    VStack(spacing: 20) {
+      BotFields(model: model, id: "bot.update", name: $name, avatar: $avatar, selection: $selection, instructions: $instructions)
+      Button("Save changes", action: save).buttonStyle(RelayAction(primary: true))
+        .disabled(!model.formReady(fields)).accessibilityIdentifier("bot.update")
+    }.disabled(saving)
+  }
+}
+
+private struct Rows: View {
+  private struct Entry: Identifiable {
+    let id: String
+    let row: Row
+    var adjacent: Row?
+  }
+  let model: Model
+  let rows: [Row]
+  private var entries: [Entry] {
+    // Stable IDs keep a row's dialogs and disclosure with it when polling inserts rows above.
+    var seen: [String: Int] = [:]
+    var entries: [Entry] = []
+    for row in rows {
+      if let previous = entries.last, previous.adjacent == nil,
+         (previous.row.kind == "message" && ["run.retry", "run.cancel"].contains(row.controlID)
+          && row.command["runId"] as? String == previous.row.key) ||
+         (previous.row.controlID == "decide" && row.controlID == "decide" && previous.row.key == row.key) {
+        entries[entries.count - 1].adjacent = row
+        continue
+      }
+      let count = seen[row.draftKey, default: 0]
+      seen[row.draftKey] = count + 1
+      entries.append(Entry(id: row.draftKey + "#\(count)", row: row))
     }
-    #if os(macOS)
-      .frame(minWidth: 420, minHeight: 420)
-    #endif
+    return entries
+  }
+  var body: some View {
+    ForEach(entries) { entry in
+      if entry.row.controlID == "decide", let other = entry.adjacent {
+        HStack(spacing: 12) {
+          Widget(model: model, row: entry.row)
+          Widget(model: model, row: other)
+        }
+      } else {
+        Widget(model: model, row: entry.row, inline: entry.adjacent)
+      }
+    }
+  }
+}
+
+private struct Chat: View {
+  // Scroll measurements change every frame, so they stay out of observed state.
+  private final class Reading {
+    var remaining: CGFloat = 0
+    var moving = false
+  }
+  let model: Model
+  let rows: [Row]
+  let floor: CGFloat
+  @State private var reading = Reading()
+  @State private var following = true
+  private var sentCount: Int {
+    rows.filter { $0.kind == "mine" }.count + model.outbox.filter { $0.thread == model.thread }.count
+  }
+  private func follow(_ proxy: ScrollViewProxy) {
+    if following && !reading.moving { proxy.scrollTo("end", anchor: .bottom) }
+  }
+  var body: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 14) {
+          Rows(model: model, rows: rows)
+          Outbox(model: model)
+          Color.clear.frame(height: 1).id("end")
+        }.font(RelayTokens.font(.reply)).padding(.horizontal, pageInset).padding(.top, 20)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in follow(proxy) }
+      }
+      .defaultScrollAnchor(.bottom, for: .initialOffset)
+      #if os(iOS)
+      .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+      .scrollDismissesKeyboard(.interactively)
+      #endif
+      .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height - $0.visibleRect.maxY } action: {
+        _, distance in reading.remaining = distance
+      }
+      .onScrollPhaseChange { old, phase in
+        reading.moving = phase != .idle
+        guard phase == .idle else { return }
+        following = old == .animating || reading.remaining < 80
+        if old == .animating { follow(proxy) }
+      }
+      .onChange(of: floor) { follow(proxy) }
+      .onChange(of: sentCount) { before, after in
+        guard after > before else { return }
+        following = true
+        proxy.scrollTo("end", anchor: .bottom)
+      }
+      .overlay(alignment: .bottom) {
+        if !following {
+          Button {
+            withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+          } label: {
+            Image(systemName: "arrow.down").font(.system(size: 15, weight: .semibold))
+              .frame(width: 44, height: 44).relaySurface(22).contentShape(Circle())
+          }.accessibilityLabel("Latest message").padding(.bottom, 6).transition(.opacity)
+        }
+      }
+      .animation(.easeOut(duration: 0.2), value: following)
+    }
   }
 }
 
 #if os(iOS)
-  extension View {
-    fileprivate func floating<S: Shape>(_ shape: S) -> some View {
-      background(.ultraThinMaterial, in: shape)
-        .overlay(shape.stroke(Color.white.opacity(0.12), lineWidth: 1).allowsHitTesting(false))
-    }
-  }
-
-  private struct Portrait: View {
-    let name: String
-    let size: CGFloat
-    var body: some View {
-      Avatar(name: name).scaleEffect(size / 58).frame(width: size, height: size)
-        .background(Color(white: 0.15), in: Circle())
-    }
-  }
-
-  private struct Rows: View {
-    private struct Entry: Identifiable {
-      let id: String
-      let row: Row
-    }
-    let model: Model
-    let rows: [Row]
-    private var entries: [Entry] {
-      // Stable IDs keep a row's dialogs and disclosure with it when polling inserts rows above.
-      var seen: [String: Int] = [:]
-      return rows.map { row in
-        let count = seen[row.draftKey, default: 0]
-        seen[row.draftKey] = count + 1
-        return Entry(id: row.draftKey + "#\(count)", row: row)
-      }
-    }
-    var body: some View {
-      ForEach(entries) { entry in
-        if model.page == "chat", entry.row.kind == "message",
-           model.screen?.rows.last?.recipients.count == 1, entry.row.title == model.screen?.title {
-          MessageText(model: model, text: entry.row.detail, blocks: entry.row.blocks)
-        } else {
-          Widget(model: model, row: entry.row)
-        }
-      }
-    }
-  }
-
-  private struct Chat: View {
-    // Scroll measurements change every frame, so they stay out of observed state.
-    private final class Reading {
-      var remaining: CGFloat = 0
-      var moving = false
-    }
-    let model: Model
-    let rows: [Row]
-    let floor: CGFloat
-    @State private var reading = Reading()
-    @State private var following = true
-    private var sentCount: Int {
-      rows.filter { $0.kind == "mine" }.count + model.outbox.filter { $0.thread == model.thread }.count
-    }
-    private func follow(_ proxy: ScrollViewProxy) {
-      if following && !reading.moving { proxy.scrollTo("end", anchor: .bottom) }
-    }
-    var body: some View {
-      ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 14) {
-            Rows(model: model, rows: rows)
-            Outbox(model: model)
-            Color.clear.frame(height: 1).id("end")
-          }.padding(.horizontal, 16).padding(.top, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in follow(proxy) }
-        }
-        .defaultScrollAnchor(.bottom, for: .initialOffset)
-        .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
-        .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height - $0.visibleRect.maxY } action: {
-          _, distance in reading.remaining = distance
-        }
-        .onScrollPhaseChange { old, phase in
-          reading.moving = phase != .idle
-          guard phase == .idle else { return }
-          following = old == .animating || reading.remaining < 80
-          if old == .animating { follow(proxy) }
-        }
-        .onChange(of: floor) { follow(proxy) }
-        .onChange(of: sentCount) { before, after in
-          guard after > before else { return }
-          following = true
-          proxy.scrollTo("end", anchor: .bottom)
-        }
-        .overlay(alignment: .bottom) {
-          if !following {
-            Button {
-              withAnimation { proxy.scrollTo("end", anchor: .bottom) }
-            } label: {
-              Image(systemName: "arrow.down").font(.system(size: 15, weight: .semibold))
-                .frame(width: 44, height: 44).floating(Circle()).contentShape(Circle())
-            }.accessibilityLabel("Latest message").padding(.bottom, 6).transition(.opacity)
-          }
-        }
-        .animation(.easeOut(duration: 0.2), value: following)
-      }
-    }
-  }
-
+  private let pageInset = RelayTokens.gutter
   @MainActor private func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
   }
-
-  private struct Phone: View {
-    @Bindable var model: Model
-    var signOut: (() -> Void)?
-    @State private var keyboard = false
-    @State private var floor: CGFloat = 0
-    @State private var confirming = false
-    @State private var profile: Bot?
-    @Namespace private var selection
-    private let canvas = Color(white: 0.045)
-    private var pending: Int { model.screen?.pending ?? 0 }
-    private var waiting: String { pending == 1 ? "1 approval waiting" : "\(pending) approvals waiting" }
-    private var title: String {
-      switch model.page {
-      case "inbox": "Messages"
-      case "apps": "Apps"
-      case "settings": "Settings"
-      default: model.screen?.title ?? ""
-      }
-    }
-
-    var body: some View {
-      content
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) { header }
-        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
-        .contentShape(Rectangle())
-        .simultaneousGesture(
-          DragGesture().onEnded { drag in
-            let delta = drag.translation
-            guard drag.startLocation.x <= 24, delta.width >= 80, delta.width > abs(delta.height) * 2 else { return }
-            model.navigate(["event": "back"])
-          })
-        .tint(.white)
-        .sheet(item: $profile) { BotProfile(model: model, bot: $0) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-          withAnimation(.easeOut(duration: 0.2)) { keyboard = true }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-          withAnimation(.easeOut(duration: 0.2)) { keyboard = false }
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-      if model.page == "settings" {
-        // Settings needs no workspace data, so sign-out works even when loading fails.
-        page { settings }
-      } else if let screen = model.screen {
-        switch model.page {
-        case "chat":
-          Chat(
-            model: model, rows: screen.rows.filter { $0.kind != "compose" }, floor: floor
-          ).id(model.thread)
-        case "inbox": page { inbox(screen) }
-        case "apps": page { launcher(screen) }
-        case "new":
-          page {
-            Rows(model: model, rows: screen.rows)
-            if !screen.bots.isEmpty { Text("Bot profiles").font(.headline) }
-            ForEach(screen.bots) { bot in
-              Button { profile = bot } label: {
-                Label("Edit \(bot.name)", systemImage: "pencil").frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-              }
-            }
-          }
-        default:
-          page {
-            // The header already goes back, so drop the parent links inside a connection.
-            Rows(
-              model: model,
-              rows: screen.rows.filter {
-                !(model.page == "inspect" && $0.kind == "link"
-                  && ["connections", "inspect"].contains($0.target))
-              })
-          }
-        }
-      } else {
-        ProgressView().accessibilityLabel("Loading")
-      }
-    }
-
-    private func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) { content() }
-          .padding(.horizontal, 16).padding(.vertical, 8)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background { Color.clear.contentShape(Rectangle()).onTapGesture { dismissKeyboard() } }
-      }.scrollDismissesKeyboard(.interactively).id(model.page + model.connection + model.tool)
-    }
-
-    private func circle(_ symbol: String) -> some View {
-      Image(systemName: symbol).font(.system(size: 18, weight: .medium))
-        .frame(width: 46, height: 46).floating(Circle()).contentShape(Circle())
-    }
-
-    private var header: some View {
-      VStack(spacing: 12) {
-        switch model.page {
-        case "chat" where !model.thread.isEmpty: identity
-        case "chat", "inbox", "apps", "settings":
-          HStack {
-            Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            if model.page == "inbox" && !model.thread.isEmpty {
-              Button { model.open("new") } label: { circle("square.and.pencil") }
-                .accessibilityLabel("New conversation")
-            }
-          }.frame(minHeight: 46)
-        default:
-          ZStack {
-            Text(title).font(.headline).lineLimit(1).padding(.horizontal, 56)
-              .accessibilityAddTraits(.isHeader)
-            HStack {
-              Button { model.navigate(["event": "back"]) } label: { circle("chevron.left") }.accessibilityLabel("Back")
-              Spacer()
-            }
-          }
-        }
-        if model.page == "inbox" && !model.thread.isEmpty {
-          HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search chats and messages", text: $model.search,
-                      prompt: Text("Search chats and messages").foregroundColor(.white.opacity(0.62)))
-              .accessibilityIdentifier("chat.search")
-              .autocorrectionDisabled()
-              .submitLabel(.search).frame(minHeight: 46)
-            if !model.search.isEmpty {
-              Button { model.search = "" } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                  .frame(width: 44, height: 44).contentShape(Rectangle())
-              }.accessibilityLabel("Clear search")
-            }
-          }.padding(.leading, 16).padding(.trailing, 4).floating(Capsule())
-        }
-        if !model.notice.isEmpty {
-          Button { model.notice = "" } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-              Text(model.notice).multilineTextAlignment(.leading)
-              Spacer(minLength: 0)
-              Image(systemName: "xmark").foregroundStyle(.secondary)
-            }.font(.footnote).padding(14)
-              .floating(RoundedRectangle(cornerRadius: 18, style: .continuous))
-          }.accessibilityHint("Dismisses this message")
-        }
-      }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 14)
-        .background { fade(from: .top) }
-    }
-
-    private var identity: some View {
-      ZStack(alignment: .top) {
-        HStack {
-          Button { model.open("inbox") } label: { circle("line.3.horizontal") }
-            .accessibilityLabel("All conversations")
-          Spacer()
-          Menu {
-            Button("New conversation", systemImage: "square.and.pencil") { model.open("new") }
-            if let screen = model.screen, let room = screen.inbox.first(where: { $0.key == model.thread }) {
-              ForEach(screen.bots.filter { room.recipients.contains($0.id) }) { bot in
-                Button("Edit \(bot.name)", systemImage: "pencil") { profile = bot }
-              }
-            }
-          } label: { circle("ellipsis") }.accessibilityLabel("More")
-        }
-        if model.screen != nil {
-          Button { model.open("inbox") } label: {
-            VStack(spacing: -8) {
-              Portrait(name: title, size: 48)
-              Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                .padding(.horizontal, 12).padding(.vertical, 5).floating(Capsule())
-            }
-          }.padding(.horizontal, 60).accessibilityLabel(title)
-            .accessibilityHint("Switches conversation").accessibilityAddTraits(.isHeader)
-        }
-      }
-    }
-
-    private func fade(from edge: UnitPoint) -> some View {
-      LinearGradient(
-        stops: [
-          .init(color: canvas, location: 0), .init(color: canvas, location: 0.9),
-          .init(color: canvas.opacity(0), location: 1),
-        ], startPoint: edge, endPoint: edge == .top ? .bottom : .top
-      ).ignoresSafeArea().allowsHitTesting(false)
-    }
-
-    private var footer: some View {
-      VStack(spacing: 10) {
-        if model.page == "chat", let screen = model.screen {
-          if let credentials = model.credentials,
-            let bot = screen.bots.first(where: { $0.id == model.thread }),
-            let account = try? clientStep("accounts", ["event": "account", "apple": true,
-              "provider": String(BotModel(bot.model ?? "").provider.prefix.dropLast()),
-              "connected": credentials.connected, "listed": screen.rows.contains(where: { $0.kind == "connectChatGPT" })]),
-            account["showLogin"] as? Bool == true {
-            Button { model.connectChatGPT() } label: {
-              Label("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus")
-                .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44).floating(Capsule())
-            }
-          }
-          if pending > 0 && !keyboard {
-            Button { model.open("approvals") } label: {
-              HStack(spacing: 8) {
-                Image(systemName: "checkmark.shield")
-                Text(waiting).fontWeight(.medium)
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                  .foregroundStyle(.secondary)
-              }.font(.footnote).padding(.horizontal, 14).frame(minHeight: 36).floating(Capsule())
-                .frame(minHeight: 44).contentShape(Rectangle())
-            }
-          }
-          if let composer = screen.rows.last, composer.kind == "compose" {
-            Editor(model: model, row: composer).id(composer.key)
-          }
-        }
-        if !keyboard { dock.transition(.opacity) }
-      }.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, keyboard ? 8 : 2)
-        .frame(maxWidth: .infinity)
-        .background { fade(from: .bottom) }
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { floor = $0 }
-    }
-
-    private var dock: some View {
-      HStack(spacing: 0) {
-        tab("chat", "Messages", "message")
-        tab("apps", "Apps", "square.grid.2x2")
-        tab("settings", "Settings", "gearshape")
-      }.padding(5).floating(Capsule()).frame(maxWidth: 310)
-        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-        .animation(.snappy(duration: 0.25), value: model.section)
-    }
-
-    private func tab(_ section: String, _ name: String, _ symbol: String) -> some View {
-      let on = model.section == section
-      let badge = section == "settings" && pending > 0
-      return Button {
-        model.navigate(["event": "tab", "target": section])
-      } label: {
-        VStack(spacing: 3) {
-          Image(systemName: symbol).symbolVariant(on ? .fill : .none)
-            .font(.system(size: 19, weight: .medium)).frame(height: 23)
-            .overlay(alignment: .topTrailing) {
-              if badge { Circle().fill(.white).frame(width: 7, height: 7).offset(x: 5, y: -1) }
-            }
-          Text(name).font(.caption2.weight(.medium)).lineLimit(1)
-        }.foregroundStyle(.white.opacity(on ? 1 : 0.6))
-          .frame(maxWidth: .infinity, minHeight: 50)
-          .background {
-            if on {
-              Capsule().fill(.white.opacity(0.16)).matchedGeometryEffect(id: "tab", in: selection)
-            }
-          }.contentShape(Capsule())
-      }.accessibilityLabel(name).accessibilityValue(badge ? waiting : "")
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-
-    @ViewBuilder private func inbox(_ screen: Screen) -> some View {
-      let (rooms, matches, _) = model.filtered(screen)
-      if screen.inbox.isEmpty { Rows(model: model, rows: screen.rows) }
-      else if rooms.isEmpty && !model.search.isEmpty { ContentUnavailableView.search(text: model.search) }
-      LazyVStack(spacing: 2) {
-        ForEach(rooms, id: \.key) { room in
-          let members = room.recipients.compactMap { id in screen.bots.first { $0.id == id }?.name }
-          let group = room.recipients != [room.key]
-          Button { model.open("chat", room.key) } label: {
-            HStack(spacing: 14) {
-              if group {
-                Image(systemName: "person.2.fill").font(.title3).frame(width: 50, height: 50)
-                  .background(Color(white: 0.15), in: Circle()).accessibilityLabel("Group")
-              } else {
-                Portrait(name: room.title, size: 50)
-              }
-              VStack(alignment: .leading, spacing: 3) {
-                Text(room.title).font(.headline).lineLimit(1)
-                Group {
-                  if let match = matches[room.key] {
-                    Text(match).lineLimit(2).multilineTextAlignment(.leading)
-                  } else if let draft = model.drafts[room.draftKey], !draft.isEmpty {
-                    HStack(spacing: 5) {
-                      Text("Draft").fontWeight(.semibold).foregroundStyle(.white).fixedSize()
-                      Text(draft).lineLimit(1)
-                    }
-                  } else if let item = model.outbox.last(where: { $0.thread == room.key }) {
-                    Text(model.sending.contains(item.id) ? "Sending…" : "Not confirmed · Tap to retry").lineLimit(1)
-                  } else if room.activity != nil {
-                    Text(room.detail).lineLimit(2).multilineTextAlignment(.leading)
-                  } else if group {
-                    Text(members.joined(separator: ", ")).lineLimit(1)
-                  }
-                }.font(.subheadline).foregroundStyle(.secondary)
-              }
-              Spacer(minLength: 0)
-            }.padding(10).contentShape(Rectangle())
-              .background(
-                .white.opacity(room.selected ? 0.08 : 0),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-          }.accessibilityAddTraits(room.selected ? .isSelected : [])
-        }
-      }
-    }
-
-    @ViewBuilder private func launcher(_ screen: Screen) -> some View {
-      let apps = model.filtered(screen).rows
-      TextField("Find an app", text: $model.appSearch).autocorrectionDisabled()
-        .accessibilityIdentifier("app.search")
-        .padding(.horizontal, 16).frame(minHeight: 46).floating(Capsule())
-      if apps.isEmpty && !model.appSearch.isEmpty { ContentUnavailableView.search(text: model.appSearch) }
-      LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 12)], spacing: 12) {
-        ForEach(apps.filter { $0.kind == "tile" }, id: \.target) { app in
-          Button { model.open(app.target) } label: {
-            VStack(alignment: .leading, spacing: 3) {
-              Image(systemName: app.appIcon).font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44)
-                .background(
-                  .white.opacity(0.1), in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-                ).padding(.bottom, 10)
-              Text(app.title).font(.headline).lineLimit(1)
-              Text(app.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-            }.padding(16).frame(maxWidth: .infinity, minHeight: 150, alignment: .bottomLeading)
-              .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-              .contentShape(Rectangle())
-          }
-        }
-      }
-    }
-
-    @ViewBuilder private var settings: some View {
-      group {
-        Button { model.open("approvals") } label: {
-          setting("checkmark.shield", "Approvals", count: pending)
-        }.accessibilityLabel("Approvals").accessibilityValue(pending > 0 ? waiting : "")
-        Button { model.open("connections") } label: { setting("link", "Connections") }
-        Button { model.open("memory") } label: { setting("bookmark", "Saved facts") }
-      }
-      group {
-        Button { model.showingAccounts = true } label: {
-          setting("person.crop.circle", "Workspace accounts")
-        }
-        #if RELAY_ACCESS
-          NotificationSettings(model: model).padding(.horizontal, 16).padding(.bottom, 16)
-        #endif
-      }
-      group {
-        DisclosureGroup {
-          Button { model.showingDiagnostics = true } label: { setting("waveform.path.ecg", "Message diagnostics") }
-        } label: {
-          Label("Debug", systemImage: "wrench.and.screwdriver").frame(minHeight: 54)
-        }.padding(.horizontal, 16).tint(.secondary)
-      }
-      if let signOut {
-        group {
-          Button { confirming = true } label: {
-            setting("rectangle.portrait.and.arrow.right", "Sign out", trailing: nil)
-          }.confirmationDialog("Sign out of Relay?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive, action: signOut)
-          } message: {
-            Text("Unsent drafts on this iPhone will be lost.")
-          }
-        }
-      }
-    }
-
-    private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-      VStack(spacing: 0) { content() }.background(
-        .white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private func setting(
-      _ symbol: String, _ name: String, count: Int = 0, trailing: String? = "chevron.right"
-    ) -> some View {
-      HStack(spacing: 14) {
-        Image(systemName: symbol).font(.system(size: 18)).frame(width: 26)
-        Text(name)
-        Spacer()
-        if count > 0 {
-          Text("\(count)").font(.footnote.bold().monospacedDigit()).foregroundStyle(.black)
-            .padding(.horizontal, 8).padding(.vertical, 3).background(.white, in: Capsule())
-        }
-        if let trailing {
-          Image(systemName: trailing).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-        }
-      }.padding(.horizontal, 16).frame(minHeight: 54).contentShape(Rectangle())
-    }
-  }
+#else
+  private let pageInset = RelayTokens.desktopInset
 #endif
 
 private struct Diagnostics: View {
   let model: Model
-  @Environment(\.dismiss) private var dismiss
   @State private var server: [Diagnostic] = []
   @State private var refreshing = false
   @State private var failure: String?
@@ -1962,17 +1702,15 @@ private struct Diagnostics: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 18) {
-        Text("Diagnostics").font(.title2.bold())
+      HStack {
+        Text("Last 24 hours").font(RelayTokens.font(.row))
         Spacer()
         Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
           .labelStyle(.iconOnly).disabled(refreshing).help("Refresh server events")
-        Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-      }
-      Text("Last 24 hours, newest first. Device events stay on this device.")
-        .font(.callout).foregroundStyle(.secondary)
+      }.relayRow().relaySurface()
+      Text("Newest first. Device events stay on this device.").relayCaption()
       if refreshing { ProgressView("Refreshing server events…") }
-      if let failure { Text(failure).foregroundStyle(.orange) }
+      if let failure { Text(failure).foregroundStyle(RelayTokens.danger) }
       let feed = model.localEvents.map { ("Device", $0) } + server.map { ("Server", $0) }
       let order = try? clientStep("debug", ["event": "display", "dates": feed.map { $0.1.at },
         "now": Int(Date.now.timeIntervalSince1970 * 1000)])["indices"] as? [Int]
@@ -1981,63 +1719,495 @@ private struct Diagnostics: View {
       let choices = Set(runs).subtracting([""]).sorted()
       let active = choices.contains(selected) ? selected : ""
       if !choices.isEmpty {
-        Picker("Run", selection: Binding(get: { active }, set: { selected = $0 })) {
-          Text("All runs").tag("")
-          ForEach(choices, id: \.self) { run in Text(String(run.prefix(8))).tag(run) }
-        }.pickerStyle(.menu).accessibilityIdentifier("diagnostics.run")
+        RelayChoice(title: "Run", id: "diagnostics.run", selection: Binding(get: { active }, set: { selected = $0 }),
+                    options: [("", "All runs")] + choices.map { ($0, String($0.prefix(8))) }).relaySurface()
       }
       let visible = try? clientStep("debug", ["event": "filter", "runs": runs, "selected": active])["indices"] as? [Int]
       let events = (visible ?? []).map { recent[$0] }
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 10) {
-          if events.isEmpty && !refreshing { Text("No recent events.").foregroundStyle(.secondary) }
-          ForEach(events.indices, id: \.self) { index in
-            let (source, event) = events[index]
-            Divider()
-            HStack {
-              Text(source)
-              Text(Date(timeIntervalSince1970: Double(event.at) / 1000), format: .dateTime.hour().minute().second())
-              Spacer()
-              if let ms = event.ms { Text("\(ms) ms") }
-            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            Text("\(event.stage.rawValue) · \(event.outcome.rawValue)").font(.headline)
-            if let hint = event.hint(using: model.diagnosticHint) { Text(hint).foregroundStyle(.orange).font(.callout) }
-            if let run = event.run {
-              Text("Run \(run.uuidString.prefix(8))").font(.caption.monospaced())
-            }
-            if let attempt = event.attempt {
-              Text("Attempt \(attempt.uuidString.prefix(8))").font(.caption.monospaced())
-            }
+      LazyVStack(alignment: .leading, spacing: 10) {
+        if events.isEmpty && !refreshing { Text("No recent events.").foregroundStyle(.secondary) }
+        ForEach(events.indices, id: \.self) { index in
+          let (source, event) = events[index]
+          Divider()
+          HStack {
+            Text(source)
+            Text(Date(timeIntervalSince1970: Double(event.at) / 1000), format: .dateTime.hour().minute().second())
+            Spacer()
+            if let ms = event.ms { Text("\(ms) ms") }
+          }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          Text("\(event.stage.rawValue) · \(event.outcome.rawValue)").font(.headline)
+          if let hint = event.hint(using: model.diagnosticHint) { Text(hint).foregroundStyle(RelayTokens.danger).font(.callout) }
+          if let run = event.run {
+            Text("Run \(run.uuidString.prefix(8))").font(.caption.monospaced())
           }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+          if let attempt = event.attempt {
+            Text("Attempt \(attempt.uuidString.prefix(8))").font(.caption.monospaced())
+          }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading)
+    }.task(id: refresh) {
+      refreshing = true
+      defer { refreshing = false }
+      do {
+        server = try await model.diagnostics()
+        failure = nil
+      } catch URLError.userAuthenticationRequired {
+        server = []
+        failure = "Sign in again to see diagnostics."
+      } catch {
+        server = []
+        failure = "Server events unavailable. Check your connection and refresh."
       }
-    }.padding(20)
-      #if os(macOS)
-        .frame(width: 480, height: 500)
+    }
+  }
+}
+
+private struct MessageRail: View {
+  @Bindable var model: Model
+  let screen: Screen
+  @State private var searching = false
+  @FocusState private var focused: Bool
+
+  private func snippet(_ row: Row, match: String?) -> String {
+    if let match { return match }
+    if let draft = model.drafts[row.draftKey], !draft.isEmpty { return "Draft: " + draft }
+    if let item = model.outbox.last(where: { $0.thread == row.key }) {
+      return model.sending.contains(item.id) ? "Sending…" : "Not confirmed · Tap to retry"
+    }
+    if row.activity != nil { return row.detail }
+    if row.recipients != [row.key] {
+      return screen.bots.filter { row.recipients.contains($0.id) }.map(\.name).joined(separator: ", ")
+    }
+    return ""
+  }
+
+  private func room(_ row: Row, match: String?) -> some View {
+    let detail = snippet(row, match: match)
+    let bot = screen.bots.first { $0.id == row.key }
+    return Button { model.follow(row) } label: {
+      HStack(spacing: RelayTokens.control) {
+        Avatar(name: row.title, avatar: bot?.avatar, size: 36)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(row.title).font(RelayTokens.font(.row))
+          if !detail.isEmpty { Text(detail).font(RelayTokens.font(14)).foregroundStyle(RelayTokens.secondary) }
+        }.lineLimit(1)
+        Spacer(minLength: 0)
+      }.padding(12).contentShape(Rectangle())
+        #if os(macOS)
+        .background(row.selected ? RelayTokens.selected : Color.clear, in: RoundedRectangle(cornerRadius: RelayTokens.radius))
+        #endif
+    }.accessibilityAddTraits(row.selected ? .isSelected : [])
+      .accessibilityLabel(row.title + (detail.isEmpty ? "" : ", " + detail))
+  }
+
+  var body: some View {
+    let result = model.filtered(screen)
+    VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        Text("Messages").font(RelayTokens.font(.section)).accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 0)
+        Button {
+          searching.toggle()
+          if !searching { model.search = "" }
+        } label: {
+          Image(systemName: searching ? "xmark" : "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel(searching ? "Close search" : "Search messages").keyboardShortcut("f").help("Search messages")
+        Menu {
+          Button("New bot", systemImage: "person.badge.plus") { model.open("new") }.keyboardShortcut("n")
+          Button("New group", systemImage: "person.2") { model.open("group") }.disabled(screen.bots.isEmpty)
+        } label: {
+          Image(systemName: "plus").frame(width: 44, height: 44).contentShape(Rectangle())
+        }.relayMenu().accessibilityLabel("New conversation").help("New conversation")
+      }.font(.system(size: 19)).padding(.trailing, -10).padding(.horizontal, pageInset).frame(height: 64)
+      if searching {
+        TextField("Search messages", text: $model.search).textFieldStyle(.plain).autocorrectionDisabled()
+          .accessibilityIdentifier("chat.search").focused($focused).onAppear { focused = true }
+          .padding(.horizontal, 12).frame(minHeight: 44).relaySurface().padding(.horizontal, pageInset).padding(.bottom, 8)
+      }
+      ScrollView {
+        LazyVStack(spacing: 4) {
+          if screen.inbox.isEmpty { Rows(model: model, rows: screen.rows) }
+          else if result.rooms.isEmpty { Text("No matches").foregroundStyle(RelayTokens.secondary).padding() }
+          ForEach(result.rooms, id: \.key) { row in room(row, match: result.matches[row.key]) }
+        }.padding(.horizontal, pageInset - 12)
+      }
+    }
+  }
+}
+
+private struct Conversation: View {
+  let model: Model
+  let screen: Screen
+  @Binding var profile: Bot?
+  @State private var floor: CGFloat = 0
+
+  private var back: some View {
+    Button {
+      if model.requestingApp { model.open("apps") } else { model.navigate(["event": "back"]) }
+    } label: {
+      Image(systemName: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle())
+    }.accessibilityLabel(model.requestingApp ? "Apps" : "All conversations").padding(.leading, -12)
+  }
+
+  private var more: some View {
+    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+  }
+
+  private var bar: some View {
+    HStack(spacing: 4) {
+      #if os(iOS)
+        back
+      #else
+        if model.requestingApp { back }
       #endif
-      .task(id: refresh) {
-        refreshing = true
-        defer { refreshing = false }
-        do {
-          server = try await model.diagnostics()
-          failure = nil
-        } catch URLError.userAuthenticationRequired {
-          server = []
-          failure = "Sign in again to see diagnostics."
-        } catch {
-          server = []
-          failure = "Server events unavailable. Check your connection and refresh."
+      Text(screen.title).lineLimit(1).accessibilityAddTraits(.isHeader)
+      Spacer()
+      if let bot = screen.bots.first(where: { $0.id == model.thread }) {
+        Button { profile = bot } label: { more }.accessibilityLabel("Edit bot").help("Edit bot")
+      } else if let room = screen.inbox.first(where: { $0.key == model.thread }) {
+        Menu {
+          ForEach(screen.bots.filter { room.recipients.contains($0.id) }) { bot in
+            Button("Edit \(bot.name)") { profile = bot }
+          }
+        } label: { more }.relayMenu().accessibilityLabel("Edit bot").help("Edit bot")
+      }
+    }.font(RelayTokens.font(.section)).padding(.trailing, -10).padding(.horizontal, pageInset)
+      #if os(macOS)
+      .frame(height: 64)
+      #else
+      .frame(height: RelayTokens.header)
+      #endif
+  }
+
+  private var footer: some View {
+    VStack(spacing: 8) {
+      if let credentials = model.credentials, let bot = screen.bots.first(where: { $0.id == model.thread }),
+        let account = try? clientStep("accounts", ["event": "account", "apple": true,
+          "provider": String(BotModel(bot.model ?? "").provider.prefix.dropLast()),
+          "connected": credentials.connected, "listed": screen.rows.contains(where: { $0.kind == "connectChatGPT" })]),
+        account["showLogin"] as? Bool == true {
+        Button("Connect ChatGPT", systemImage: "person.crop.circle.badge.plus") { model.connectChatGPT() }
+          .font(RelayTokens.font(.metadata)).frame(minHeight: 44)
+      }
+      if screen.pending > 0 {
+        Button("Approvals (\(screen.pending))", systemImage: "checkmark.shield") { model.open("approvals") }
+          .font(RelayTokens.font(.metadata)).frame(minHeight: 44)
+      }
+      if let composer = screen.rows.last, composer.kind == "compose" {
+        Editor(model: model, row: composer).id(composer.key)
+      }
+    }.padding(.horizontal, pageInset).padding(.bottom, pageInset)
+      .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { floor = $0 }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      bar
+      Divider()
+      Chat(model: model, rows: screen.rows.filter { $0.kind != "compose" }, floor: floor)
+      footer
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+struct NotificationSwitch: View {
+  let title: String
+  @Binding var enabled: Bool
+
+  var body: some View {
+    HStack(spacing: 8) {
+      RelayLabel(title: title, symbol: "bell", chevron: nil).accessibilityHidden(true)
+      Toggle(title, isOn: $enabled).labelsHidden().toggleStyle(.switch)
+        .accessibilityLabel(title).accessibilityIdentifier("notification.settings")
+    }
+  }
+}
+
+private struct MenuRows: View {
+  let model: Model
+  let rows: [Row]
+
+  @ViewBuilder var body: some View {
+    if !rows.isEmpty {
+      VStack(spacing: 0) {
+        ForEach(rows.indices, id: \.self) { i in
+          let row = rows[i]
+          if i > 0 { Divider().padding(.leading, row.symbol == nil ? 16 : 50) }
+          switch row.target {
+          case "notifications":
+            #if os(macOS)
+              NotificationSwitch(title: row.title, enabled: Binding(get: { model.alerts.enabled }, set: { _ in
+                Task { await model.alerts.toggle(model: model) }
+              })).relayRow().accessibilityHint("Task completion alerts while Relay is open")
+            #elseif RELAY_ACCESS
+              NotificationSettings(model: model, title: row.title).relayRow()
+            #else
+              EmptyView()
+            #endif
+          case "accounts", "diagnostics":
+            Button {
+              if row.target == "accounts" { model.showingAccounts = true } else { model.showingDiagnostics = true }
+            } label: { RelayLabel(title: row.title, symbol: row.symbol).relayRow() }
+              .accessibilityIdentifier(row.target == "accounts" ? "account.manage" : row.target)
+          default: Widget(model: model, row: row)
+          }
+        }
+      }.relaySurface()
+    }
+  }
+}
+
+private struct MemoryPage: View {
+  let model: Model
+  let screen: Screen
+
+  private func memory(_ row: Row) -> some View {
+    let actions = screen.rows.filter { $0.command["memoryId"] as? String == row.key }
+    let readers = actions.filter { $0.controlID == "memory.revoke" }.compactMap { action in
+      screen.bots.first { $0.id == action.command["botId"] as? String }?.name
+    }
+    return HStack(spacing: 8) {
+      Text(verbatim: row.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+      if !readers.isEmpty {
+        Text(readers.joined(separator: ", ")).font(RelayTokens.font(.metadata))
+          .foregroundStyle(RelayTokens.secondary).lineLimit(1)
+      }
+      if !actions.isEmpty {
+        Menu {
+          ForEach(actions.indices, id: \.self) { i in Widget(model: model, row: actions[i]) }
+        } label: {
+          Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+        }.relayMenu().accessibilityLabel("Manage memory").accessibilityValue(row.title)
+          .accessibilityIdentifier("memory.more").padding(.trailing, -10)
+      }
+    }.relayRow()
+  }
+
+  @ViewBuilder var body: some View {
+    if let input = screen.rows.first(where: { $0.kind == "input" }), let id = input.command["botId"] as? String {
+      RelayChoice(title: "Bot", symbol: "person", id: "memory.bot", selection: Binding(get: { id }, set: { value in
+        model.memoryBot = value
+        do { try model.render() } catch { model.notice = error.localizedDescription }
+      }), options: screen.bots.map { ($0.id, $0.name) }).relaySurface()
+      Editor(model: model, row: input).id(input.draftKey)
+      let memories = screen.rows.filter { $0.kind == "message" }
+      if !memories.isEmpty {
+        VStack(spacing: 8) {
+          Text("Memories").relayCaption()
+          VStack(spacing: 0) {
+            ForEach(memories, id: \.key) { row in
+              if row.key != memories.first?.key { Divider().padding(.leading, 16) }
+              memory(row)
+            }
+          }.relaySurface()
         }
       }
+    } else { Rows(model: model, rows: screen.rows) }
   }
 }
 
 struct Root: View {
   @Environment(\.scenePhase) private var phase
-  #if os(macOS)
-    @State private var profile: Bot?
-    @State private var confirmSignOut = false
-  #endif
+  @State private var profile: Bot?
+  @State private var confirmSignOut = false
+  @State private var addingConnection = false
+
+  private func closeDetail() {
+    profile = nil
+    addingConnection = false
+    model.showingAccounts = false
+    model.showingDiagnostics = false
+  }
+
+  private func goBack() {
+    if profile != nil || addingConnection || model.showingAccounts || model.showingDiagnostics { closeDetail() }
+    else if model.requestingApp { model.open("apps") }
+    else { model.navigate(["event": "back"]) }
+  }
+
+  private func tab(_ section: String, _ name: String, _ symbol: String) -> some View {
+    let on = model.section == section
+    let pending = section == "settings" ? model.screen?.pending ?? 0 : 0
+    return Button {
+      closeDetail()
+      model.navigate(["event": "tab", "target": section])
+    } label: {
+      Image(systemName: symbol).font(.system(size: 20, weight: .medium))
+        .foregroundStyle(on ? RelayTokens.foreground : RelayTokens.secondary)
+        .frame(width: 48, height: 44)
+        .background(on ? RelayTokens.selected : Color.clear, in: Capsule())
+        .overlay(alignment: .topTrailing) {
+          if pending > 0 { Circle().fill(RelayTokens.accent).frame(width: 7, height: 7).padding(6) }
+        }.contentShape(Rectangle())
+    }.accessibilityLabel(name).help(name).accessibilityAddTraits(on ? .isSelected : [])
+      .accessibilityValue(pending > 0 ? "\(pending) pending approvals" : "")
+  }
+
+  private var header: some View {
+    ZStack {
+      HStack(spacing: 10) {
+        RelayMark()
+        #if os(macOS)
+          Text("Relay").font(RelayTokens.font(23, weight: .bold)).tracking(-0.8)
+        #endif
+        Spacer()
+        tab("settings", "Settings", "gearshape").keyboardShortcut(",").padding(.trailing, -10)
+      }
+      HStack(spacing: 6) {
+        tab("chat", "Messages", "bubble.left").keyboardShortcut("1")
+        tab("apps", "Apps", "square.grid.2x2").keyboardShortcut("2")
+      }
+    }.padding(.horizontal, pageInset).frame(height: RelayTokens.header)
+  }
+
+  private func backButton(_ caption: String) -> some View {
+    Button(action: goBack) {
+      HStack(spacing: 5) {
+        Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
+        Text(caption).font(RelayTokens.font(15, weight: .medium))
+      }.frame(minHeight: 44).contentShape(Rectangle())
+    }.foregroundStyle(RelayTokens.secondary).accessibilityIdentifier("Back").keyboardShortcut("[")
+  }
+
+  private func page<Content: View>(_ title: String, back: String? = nil, editor: Bool = false,
+                                   @ViewBuilder content: () -> Content) -> some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        if editor {
+          ZStack {
+            HStack { backButton(back ?? "Messages"); Spacer() }
+            Text(title).font(RelayTokens.font(.section)).accessibilityAddTraits(.isHeader)
+          }
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            if let back { backButton(back) }
+            Text(title).font(RelayTokens.font(.title)).tracking(-1.2).accessibilityAddTraits(.isHeader)
+          }
+        }
+        content()
+      }.frame(maxWidth: 520, alignment: .leading).padding(.horizontal, pageInset)
+        .padding(.vertical, pageInset).frame(maxWidth: .infinity)
+    }.scrollDismissesKeyboard(.interactively).id(title)
+  }
+
+  @ViewBuilder private var settings: some View {
+    let rows = model.screen?.rows ?? []
+    ForEach(rows.indices, id: \.self) { i in
+      if rows[i].kind == "heading" {
+        let items = rows.dropFirst(i + 1).prefix { $0.kind != "heading" && $0.target != "signout" }
+        VStack(spacing: 8) {
+          Text(rows[i].title).relayCaption()
+          MenuRows(model: model, rows: Array(items))
+        }
+      }
+    }
+    // Keep account recovery and sign-out reachable even before a snapshot loads.
+    if model.screen == nil {
+      Button("Accounts") { model.showingAccounts = true }.buttonStyle(RelayAction())
+      Button("Diagnostics") { model.showingDiagnostics = true }.buttonStyle(RelayAction())
+    }
+    #if RELAY_ACCESS
+      if rows.contains(where: { $0.target == "signout" }) || model.screen == nil {
+        Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") { confirmSignOut = true }
+          .buttonStyle(RelayAction(danger: true)).accessibilityIdentifier("account.logout")
+          .confirmationDialog("Sign out of Relay?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive, action: signOut)
+          } message: { Text("Unsent drafts on this device will be lost.") }
+      }
+    #endif
+  }
+
+  @ViewBuilder private func connections(_ screen: Screen) -> some View {
+    let rows = model.filtered(screen).rows
+    let list = rows.filter { ["manage", "toolEntry", "grant"].contains($0.kind) }
+    let tools = model.page == "inspect" && model.tool.isEmpty
+    if tools {
+      TextField("Search tools", text: $model.toolSearch).textFieldStyle(.plain).autocorrectionDisabled()
+        .accessibilityIdentifier("tool.search").padding(.horizontal, 16).frame(minHeight: 48).relaySurface()
+    }
+    if let heading = rows.first(where: { $0.kind == "heading" }) {
+      VStack(spacing: 8) {
+        Text(heading.title).relayCaption()
+        MenuRows(model: model, rows: list)
+        if tools && list.isEmpty { Text(model.toolSearch.isEmpty ? "No tools" : "No matches").relayCaption() }
+      }
+    }
+    Rows(model: model, rows: rows.filter { !["heading", "setup", "manage", "toolEntry", "grant"].contains($0.kind) })
+    if let setup = rows.first(where: { $0.kind == "setup" }) {
+      Button(setup.title, systemImage: "plus") { addingConnection = true }.buttonStyle(RelayAction())
+        .accessibilityIdentifier("connection.add")
+    }
+  }
+
+  private var backLabel: String {
+    if model.back.hasPrefix("#inspect/") { return "Tools" }
+    if model.back == "#connections" { return "Connections" }
+    if model.back == "#inbox" { return "Messages" }
+    return "Settings"
+  }
+
+  @ViewBuilder private func content(_ screen: Screen) -> some View {
+    switch model.page {
+    case "chat", "inbox":
+      #if os(macOS)
+        HStack(spacing: 0) {
+          MessageRail(model: model, screen: screen).frame(width: 268).background(RelayTokens.surface.opacity(0.35))
+          Divider()
+          if screen.inbox.isEmpty { Spacer() }
+          else { Conversation(model: model, screen: screen, profile: $profile).id(model.thread) }
+        }
+      #else
+        if model.page == "inbox" || screen.inbox.isEmpty { MessageRail(model: model, screen: screen) }
+        else { Conversation(model: model, screen: screen, profile: $profile).id(model.thread) }
+      #endif
+    case "apps":
+      if let request = screen.rows.first(where: { $0.target == "request" }) {
+        VStack(spacing: 16) {
+          Text(request.detail).foregroundStyle(RelayTokens.secondary)
+          Button(request.title, systemImage: "bubble.left") { model.follow(request) }
+            .buttonStyle(RelayAction()).frame(width: 200).accessibilityIdentifier("app.request")
+        }.padding(.bottom, 80)
+      }
+    case "new", "group":
+      page(screen.title, back: model.requestingApp ? "Apps" : "Messages", editor: true) {
+        Rows(model: model, rows: screen.rows)
+      }
+    case "memory": page(screen.title, back: backLabel) { MemoryPage(model: model, screen: screen) }
+    case "connections", "inspect":
+      if addingConnection, let setup = screen.rows.first(where: { $0.kind == "setup" }) {
+        page(setup.title, back: "Connections") { MCPSetup(model: model, row: setup) { addingConnection = false } }
+      } else {
+        page(screen.title, back: backLabel) { connections(screen) }
+      }
+    default: page(screen.title, back: backLabel) { Rows(model: model, rows: screen.rows) }
+    }
+  }
+
+  private var workspace: some View {
+    VStack(spacing: 0) {
+      header
+      Divider()
+      if !model.notice.isEmpty {
+        Text(model.notice).font(RelayTokens.font(.metadata)).padding(8).textSelection(.enabled)
+      }
+      Group {
+        if let profile {
+          page("Edit bot", editor: true) { BotProfile(model: model, bot: profile) { self.profile = nil } }
+        } else if model.showingAccounts {
+          page("Accounts", back: "Settings") { WorkspaceAccounts(model: model) }
+        } else if model.showingDiagnostics {
+          page("Diagnostics", back: "Settings") { Diagnostics(model: model) }
+        } else if model.page == "settings" {
+          page("Settings") { settings }
+        } else if let screen = model.screen {
+          content(screen)
+        } else { ProgressView().accessibilityLabel("Loading") }
+      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }.background(RelayTokens.background).foregroundStyle(RelayTokens.foreground)
+      .font(RelayTokens.font(16)).buttonStyle(.plain).tint(RelayTokens.accent).contentShape(Rectangle())
+  }
+
   #if RELAY_ACCESS
     @State var model: Model
     let signOut: () -> Void
@@ -2052,16 +2222,14 @@ struct Root: View {
     #endif
   }
   var body: some View {
-    Group {
-      #if os(iOS) && RELAY_ACCESS
-        Phone(model: model, signOut: signOut)
-      #elseif os(iOS)
-        Phone(model: model)
-      #else
-        desktop.sheet(item: $profile) { BotProfile(model: model, bot: $0) }
+    workspace
+      #if os(iOS)
+      .simultaneousGesture(DragGesture().onEnded { drag in
+        let delta = drag.translation
+        guard drag.startLocation.x <= 24, delta.width >= 80, delta.width > abs(delta.height) * 2 else { return }
+        goBack()
+      })
       #endif
-    }.background(Color(white: 0.045)).preferredColorScheme(.dark).buttonStyle(.plain)
-      .sheet(isPresented: $model.showingDiagnostics) { Diagnostics(model: model) }
       #if os(macOS) && RELAY_PREVIEW && !RELAY_ACCESS
         .task { await model.watchPreview() }
       #endif
@@ -2072,7 +2240,6 @@ struct Root: View {
         guard syncing else { return }
         await model.listen()
       }
-      .sheet(isPresented: $model.showingAccounts) { WorkspaceAccounts(model: model) }
       .task(id: phase) { if phase == .active { await model.refreshCredential() } }
       #if !RELAY_ACCESS
         .sheet(isPresented: $model.connecting) { ChatGPTLogin(model: model) }
@@ -2082,133 +2249,6 @@ struct Root: View {
         await model.poll()
       }
   }
-  #if os(macOS)
-  private var desktopSettings: some View {
-    Menu {
-      if model.screen != nil {
-        Button("Saved facts", systemImage: "bookmark") { model.open("memory") }
-        Button("Review history", systemImage: "clock") { model.open("approvals") }
-        Button("Connections", systemImage: "link") { model.open("connections") }
-      }
-      Toggle("Task completion alerts while open", isOn: Binding(
-        get: { model.alerts.enabled },
-        set: { _ in Task { await model.alerts.toggle(model: model) } }))
-      Menu("Debug", systemImage: "wrench.and.screwdriver") {
-        Button("Message diagnostics", systemImage: "waveform.path.ecg") { model.showingDiagnostics = true }
-      }
-      Divider()
-      Button("Workspace accounts", systemImage: "person.crop.circle") { model.showingAccounts = true }
-      #if RELAY_ACCESS
-        Button("Sign out") { confirmSignOut = true }
-      #endif
-    } label: { Label("Settings", systemImage: "gearshape") }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Settings")
-      #if RELAY_ACCESS
-      .confirmationDialog("Sign out and clear local drafts?", isPresented: $confirmSignOut) {
-        Button("Sign out", role: .destructive, action: signOut)
-      }
-      #endif
-  }
-
-  private var desktop: some View {
-    VStack(spacing: 0) {
-      if !model.notice.isEmpty { Text(model.notice).padding() }
-      if let screen = model.screen {
-        let (rooms, matches, rows) = model.filtered(screen)
-        HStack(spacing: 0) {
-          VStack(spacing: 14) {
-            HStack(spacing: 14) {
-              Text("Chats").font(.title2.bold())
-              Spacer()
-              Button("New chat", systemImage: "square.and.pencil") { model.open("new") }
-                .keyboardShortcut("n").help("New chat")
-              Button("Apps", systemImage: "square.grid.2x2") { model.navigate(["event": "tab", "target": "apps"]) }
-                .help("Apps")
-              desktopSettings
-            }.labelStyle(.iconOnly).font(.title3)
-            TextField("Search chats", text: $model.search).textFieldStyle(.roundedBorder).accessibilityIdentifier("chat.search")
-            if screen.pending > 0 {
-              Button { model.open("approvals") } label: {
-                Label("Needs review (\(screen.pending))", systemImage: "checkmark.circle")
-                  .frame(maxWidth: .infinity, alignment: .leading)
-              }
-            }
-            ScrollView {
-              ForEach(rooms, id: \.key) { row in
-                Widget(model: model, row: row, preview: matches[row.key] ?? model.drafts[row.draftKey].flatMap { $0.isEmpty ? nil : "Draft: \($0)" })
-              }
-            }
-          }.padding().frame(width: 270).background(.white.opacity(0.025))
-          Divider()
-          VStack(alignment: .leading, spacing: 16) {
-            HStack {
-              if model.section == "apps" && model.page != "apps" {
-                Button("← Apps") { model.open("apps") }
-              }
-              Text(screen.title).font(.title.bold())
-              if model.page == "chat", let bot = screen.bots.first(where: { $0.id == model.thread }) {
-                Button("Edit bot", systemImage: "slider.horizontal.3") { profile = bot }
-                  .labelStyle(.iconOnly).help("Edit bot")
-              } else if model.page == "chat", let room = screen.inbox.first(where: { $0.key == model.thread }) {
-                Menu {
-                  ForEach(screen.bots.filter { room.recipients.contains($0.id) }) { bot in
-                    Button("Edit \(bot.name)") { profile = bot }
-                  }
-                } label: { Label("Edit bot", systemImage: "slider.horizontal.3") }
-                  .labelStyle(.iconOnly).fixedSize().help("Edit bot")
-              }
-              Spacer()
-              if model.page == "apps" {
-                TextField("Find an app", text: $model.appSearch).frame(maxWidth: 170).accessibilityIdentifier("app.search")
-              }
-            }
-            ScrollView {
-              LazyVStack(alignment: .leading, spacing: 14) {
-                if model.page == "memory" {
-                  Text("Each bot uses its facts in direct chats. Other bots only see facts you share.")
-                    .foregroundStyle(.secondary)
-                }
-                ForEach(rows.indices, id: \.self) { i in
-                  let row = rows[i]
-                  if row.kind == "tile" {
-                    if i == 0 || rows[i - 1].kind != "tile" {
-                      LazyVGrid(columns: [GridItem(.adaptive(minimum: 190))]) {
-                        ForEach(rows[i...].prefix { $0.kind == "tile" }, id: \.target) { tile in
-                          Widget(model: model, row: tile)
-                        }
-                      }
-                    }
-                  } else if !["compose", "setup"].contains(row.kind) {
-                    Widget(model: model, row: row)
-                  }
-                }
-                if let setup = rows.first(where: { $0.kind == "setup" }) {
-                  Widget(model: model, row: setup)
-                }
-                if model.page == "chat" { Outbox(model: model) }
-                if model.page == "new" {
-                  Text("Bot profiles").font(.headline)
-                  ForEach(screen.bots) { bot in
-                    Button("Edit \(bot.name)", systemImage: "pencil") { profile = bot }
-                  }
-                }
-              }.frame(maxWidth: .infinity, alignment: .leading)
-            }.defaultScrollAnchor(model.page == "chat" ? .bottom : .top, for: .initialOffset).id(
-              model.page + model.thread + model.connection + model.tool)
-            if let composer = screen.rows.last, composer.kind == "compose" {
-              Editor(model: model, row: composer).id(composer.key)
-            }
-          }.padding(20).frame(maxWidth: 980)
-        }
-      } else {
-        desktopSettings.padding().frame(maxWidth: .infinity, alignment: .trailing)
-        Spacer()
-        ProgressView()
-        Spacer()
-      }
-    }
-  }
-  #endif
 }
 
 #if !OUTBOX_REPLAY && !RELAY_PARITY

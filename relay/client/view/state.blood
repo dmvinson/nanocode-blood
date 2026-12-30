@@ -2,7 +2,7 @@ namespace relay.view
 
 // The transport owns the latest State; neither host computes app data or permissions.
 @derive(std.Json)
-priv struct Bot { id: str, name: str, instructions: str = "", model: str = "" }
+priv struct Bot { id: str, name: str, avatar: str = "", instructions: str = "", model: str = "" }
 @derive(std.Json)
 priv struct Room { id: str, name: str, botIds: Vec<str> }
 @derive(std.Json)

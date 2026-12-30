@@ -3,7 +3,7 @@ import { connect } from './commands.sim.mjs'
 
 export async function journey(step, view, world, seed) {
   let state = await world.request('state'), thread = 'scout', connection = '', tool = ''
-  const screen = page => view({ state, page, thread, connection, tool })
+  const screen = page => view({ state, page, thread, connection, tool, botId: thread })
   function row(page, type, select = () => true) {
     const found = screen(page).rows.find(r => r.action.type === type && select(r))
     assert.ok(found, `${page} must offer ${type}`)
@@ -59,7 +59,7 @@ export async function journey(step, view, world, seed) {
 
   const bots = screen('new').bots.map(b => b.id)
   const rooms = () => state.threads.map(r => r.id)
-  const group = { ...row('new', 'group.create'), bots, text: `Team ${seed}` }
+  const group = { ...row('group', 'group.create'), bots, text: `Team ${seed}` }
   assert.equal(step({ event: 'ready', ...group }).ready, false)
   let members = []
   const chosen = bots[seed % (bots.length - 1)]
@@ -71,7 +71,7 @@ export async function journey(step, view, world, seed) {
   const known = rooms()
   const submitted = { ...group, members: [...members, 'gone', chosen] }
   await apply(submitted)
-  const done = step({ event: 'complete', ...group, page: 'new', known, rooms: rooms(), accepted: true,
+  const done = step({ event: 'complete', ...group, page: 'group', known, rooms: rooms(), accepted: true,
     submitted, current: submitted })
   thread = done.open
   assert.equal(thread, state.threads.at(-1).id)
@@ -97,6 +97,9 @@ export async function journey(step, view, world, seed) {
   const mine = r => r.action.botId === chosen
   await apply({ ...row('memory', 'memory.add', mine), text: `Plan ${seed}` })
   assert.equal(state.memories.at(-1).botId, chosen)
+  const other = view({ state, page: 'memory', thread, botId: created.id })
+  assert.equal(other.rows[0].action.botId, created.id)
+  assert.ok(!other.rows.some(r => r.key === state.memories.at(-1).id))
 
   state = await connect(world, view)
   connection = state.mcp.connections[0].id

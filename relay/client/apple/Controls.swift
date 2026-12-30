@@ -23,11 +23,12 @@ final class Controls: XCTestCase {
       drag(0.3, 0.9)
       XCTAssertTrue(chat.exists)
       drag(0.01, 0.8)
-      let inbox = app.textFields["chat.search"]
+      let inbox = app.buttons["Search messages"]
       guard inbox.waitForExistence(timeout: 3) else { return XCTFail(app.debugDescription) }
       drag(0.01, 0.8)
       XCTAssertTrue(inbox.exists)
       app.buttons["New conversation"].tap()
+      app.buttons["New bot"].firstMatch.tap()
       XCTAssertTrue(app.buttons["Back"].waitForExistence(timeout: 3))
       drag(0.01, 0.8)
       XCTAssertTrue(inbox.waitForExistence(timeout: 3))
@@ -72,30 +73,38 @@ final class Controls: XCTestCase {
       app.launchEnvironment["RELAY_CASE"] = op
       app.launch()
       defer { app.terminate() }
-      #if os(iOS)
-        if op == "bot.update" { app.buttons["More"].tap(); app.buttons["Edit Guide"].tap() }
-        if op == "diagnostics" { elements["Debug"].firstMatch.tap() }
-        if op == "call" { app.buttons["Request as Scout"].firstMatch.tap() }
-      #else
-        if cases[op]?["page"] as? String == "settings" { elements["Settings"].firstMatch.click() }
-        if op == "diagnostics" { app.menuItems["Debug"].hover() }
-        if op == "bot.update" { app.buttons["Edit bot"].click() }
-      #endif
-      var ids = ["account.manage": "Workspace accounts", "account.logout": "Sign out",
-        "diagnostics": "Message diagnostics", "notification.settings": "Task completion alerts",
-        "chat.media": "Composer options"]
-      #if os(macOS)
-        ids["notification.settings"] = "Task completion alerts while open"
-      #endif
+      let reveal = ["bot.update": "Edit bot", "chat.search": "Search messages", "mcp.setup": "connection.add",
+                    "call": "expand.call", "memory.share": "memory.more", "memory.revoke": "memory.more"]
+      if let id = reveal[op] {
+        let button = elements[id].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 4), app.debugDescription)
+        activate(button)
+      }
+      let ids = ["chat.media": "Composer options"]
       let input = cases[op]!
+      if op == "memory.share" || op == "memory.revoke" {
+        let command = input["command"] as! [String: Any]
+        let bots = (input["state"] as! [String: Any])["bots"] as! [[String: Any]]
+        let name = bots.first { $0["id"] as? String == command["botId"] as? String }!["name"] as! String
+        choose((op == "memory.share" ? "Share with " : "Revoke ") + name)
+        XCTAssertTrue(app.staticTexts["Dispatched"].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+        continue
+      }
       let control = elements.matching(identifier: ids[op] ?? op).element(boundBy: input["index"] as? Int ?? 0)
       XCTAssertTrue(control.waitForExistence(timeout: 4), "Missing \(op)\n\(app.debugDescription)")
-      if op == "chat.search" || op == "app.search" {
-        let title = op == "chat.search" ? "Scout" : "Connections"
+      if op == "chat.search" || op == "tool.search" {
+        let title = op == "chat.search" ? "Scout" : "post_note"
         let item = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@", title, title)).firstMatch
         XCTAssertTrue(item.exists, app.debugDescription)
         fill(control, "unmatchedxyz")
         XCTAssertTrue(item.waitForNonExistence(timeout: 3))
+      } else if op == "app.request" {
+        activate(control)
+        let field = app.textFields["message.send.text"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3), app.debugDescription)
+        XCTAssertEqual(field.placeholderValue, "Describe your app…")
+        XCTAssertFalse(app.buttons["message.send"].isEnabled)
+        XCTAssertFalse(app.staticTexts["Dispatched"].exists)
       } else if op == "account.logout" {
         activate(control)
         #if os(iOS)
@@ -113,6 +122,7 @@ final class Controls: XCTestCase {
         XCTAssertTrue(app.staticTexts[denied].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
       } else if op != "chat.media" && op != "account.manage" && op != "diagnostics" {
         let fields = input["fields"] as! [String: Any]
+        if let avatar = fields["avatar"] as? String { activate(app.buttons["avatar." + avatar]) }
         for id in fields["members"] as? [String] ?? [] { activate(elements["member." + id].firstMatch) }
         if let id = fields["recipient"] as? String {
           activate(elements["recipient"].firstMatch)
@@ -128,7 +138,7 @@ final class Controls: XCTestCase {
         if let instructions = fields["instructions"] as? String { fill(elements["bot.instructions"].firstMatch, instructions) }
         XCTAssertTrue(control.isEnabled, op)
         activate(control)
-        if op == "grant" { choose("Ask every time") }
+        if op == "grant" { choose("Ask first") }
         if op == "disconnect" {
           #if os(iOS)
             app.sheets.buttons["Disconnect"].tap()

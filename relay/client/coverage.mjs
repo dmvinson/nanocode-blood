@@ -131,7 +131,9 @@ const cases = Object.fromEntries([...commands, 'mcp.setup'].map(op => {
   using live = legacyHost({}, {}, [])
   await live.drain()
   const state = await live.request('state')
-  for (const [op, page] of Object.entries({ 'app.search': 'apps',
+  const { state: connected, connection } = cases.refresh
+  cases['tool.search'] = { state: connected, connection, page: 'inspect', thread: 'scout' }
+  for (const [op, page] of Object.entries({ 'app.request': 'apps',
     'chat.search': 'inbox', 'chat.media': 'chat', 'account.manage': 'settings', 'account.logout': 'settings',
     'notification.settings': 'settings', 'diagnostics': 'settings' })) cases[op] = { state, page, thread: 'scout' }
 }

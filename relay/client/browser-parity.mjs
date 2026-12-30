@@ -44,6 +44,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, tls, async fetch(req)
     { stage: 'provider', outcome: 'failed', at: Date.now(), run: '00000002-0000-4000-8000-000000000002' },
   ] })
   if (path === '/api/credential') return Response.json({ connected: false, zen: false, anthropic: false })
+  if (path === '/api/credential/models/zen') return Response.json([{ provider: 'zen', id: 'fixture-id', title: 'Workspace model' }])
   if (path.startsWith('/api/credential/') && req.method === 'POST') {
     credentials.push([path, await req.text()])
     if (path === '/api/credential/login') return Response.json({ url: 'https://auth.openai.com/authorize?state=parity' })
@@ -64,7 +65,7 @@ async function browser(...args) {
 
 const controls = {
   'mcp.setup': ['form.setup [name=endpoint]', 'form.setup [name=auth]', 'form.setup button.primary'],
-  'app.search': ['#find'], 'chat.search': ['#search'], 'account.manage': ['#connection'],
+  'app.request': ['.emptyApps a'], 'tool.search': ['#find'], 'chat.search': ['#search'], 'account.manage': ['#connection'],
   'account.logout': ['#signOut'], 'notification.settings': ['#completionAlerts'],
   'chat.media': ['#composer [data-command=attach]', '#composer [data-command=dictate]'],
   diagnostics: ['#diagnostics'],
@@ -80,6 +81,7 @@ async function dispatch(op, { fields, command, effect, index, thread }) {
     if (target.form) target.form.dataset.parity = 'form'
   }`)
   const form = '[data-parity=form]'
+  if (fields.avatar) await browser('click', `${form} [aria-label="Avatar ${fields.avatar}"]`)
   if (fields.text) await browser('fill', `${form} > :is(input:not([type]),textarea), ${form} [name=name]`, fields.text)
   if (fields.instructions) await browser('fill', `${form} [name=instructions]`, fields.instructions)
   if (op === 'mcp.setup') {
@@ -143,20 +145,39 @@ try {
     state = input.state
     after = structuredClone(input.after)
     applied = undefined
-    const route = op === 'bot.update' ? 'new' : input.page === 'chat' ? `chat/${input.thread}`
-      : input.page === 'inspect' ? `inspect/${input.connection}/${input.tool}` : input.page
+    const route = input.page === 'chat' ? `chat/${input.thread}`
+      : input.page === 'inspect' ? `inspect/${input.connection}/${input.tool ?? ''}` : input.page
     await browser('open', `${server.url}?case=${op}#${route}`)
     await browser('wait', 'main:not([hidden])')
-    if (op === 'bot.update') await browser('click', `[id="profile:${input.thread}"] summary`)
-    if (op === 'diagnostics') await browser('click', '#preferences summary')
+    if (op === 'bot.create') {
+      await browser('click', '.modelRow')
+      await browser('select', '.modelPicker select', 'zen:')
+      await browser('find', 'role', 'button', 'click', '--name', 'Workspace model')
+      assert.equal(await browser('eval', 'document.querySelector("[name=model]").value'), '"fixture-id"')
+      await browser('click', '.modelRow')
+      await browser('select', '.modelPicker select', '')
+      await browser('click', '.modelPicker .follow')
+    }
+    if (op === 'bot.update') await browser('click', '#edit')
+    if (op === 'chat.search') await browser('click', '#toggleSearch')
+    if (op === 'mcp.setup') await browser('click', '.connections .disclosure summary')
+    if (op === 'memory.share' || op === 'memory.revoke') await browser('click', '.memoryEntry .more')
     for (const selector of controls[op] ?? [`[data-command="${op}"]`]) {
       const visible = await browser('eval', `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).some(el =>
         el.matches('button, a[href], select, input') && el.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0)`)
       assert.equal(visible, 'true', `Web missing ${op}: ${selector}`)
     }
     if (!controls[op] || op === 'mcp.setup') await dispatch(op, input)
-    if (op === 'chat.search' || op === 'app.search') {
-      const rows = op === 'chat.search' ? '#inbox > *' : '.tile, .manage'
+    if (op === 'app.request') {
+      await browser('click', '.emptyApps a')
+      await browser('wait', '.compose textarea[placeholder="Describe your app…"]')
+      assert.equal(await browser('eval', 'location.hash'), '"#chat/scout"')
+      assert.equal(posts.length, 0)
+      await browser('click', '#back')
+      await browser('wait', '.emptyApps a')
+    }
+    if (op === 'chat.search' || op === 'tool.search') {
+      const rows = op === 'chat.search' ? '#inbox > *' : '.toolEntry'
       const count = `Array.from(document.querySelectorAll('${rows}')).filter(el => !el.hidden).length`
       assert.ok(Number(await browser('eval', count)) > 0, op)
       await browser('fill', controls[op][0], 'unmatchedxyz')
@@ -214,7 +235,7 @@ try {
       await browser('wait', '#begin')
       assert.equal(await browser('eval', `document.querySelectorAll('form.key').length`), '2')
       for (const status of ['Couldn’t confirm the change.', 'Key saved.']) {
-        await browser('click', 'form.key button[type=button].primary')
+        await browser('click', 'form.key button.item')
         await browser('fill', 'form.key input[type=password]:not([hidden])', 'parityonly')
         await browser('click', 'form.key button.primary:not([type]):not([hidden])')
         await browser('wait', '--text', status)
