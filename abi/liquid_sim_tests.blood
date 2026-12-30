@@ -1,0 +1,207 @@
+namespace nanocode.abi
+
+priv fn frame_length(frame: [u8], offset: u64) -> u64 {
+    let n = 0u64
+    for i in 0..4 { n += frame[offset + i].to_u64() << (8 * i) }
+    n
+}
+
+// The Blood command contract, independent of the cf-app TypeScript dialect.
+// The host retains only packed state between requests. Keep an unbounded
+// journal of successful edits; only its last 16 entries may be restored.
+priv struct Edit {
+    revision: u64,
+    title: str,
+    value: str,
+    version: u64,
+    app: bool,
+    cleared: str,
+}
+
+test "Liquid editor survives restarts, rejected writes and branching history" (seed: u64, mut t: std.Tape) {
+    let disk = Vec.new<u8>()
+    let frame: [u8; 65536] = [0u8; 65536]
+    let interrupted = 28 + t.pick(6)
+    let revision = 0u64
+    let title = "Nanocode"
+    let value = ""
+    let journal = Vec.new<Edit>()
+    let oldest = 0u64
+    let version = 0u64
+    let cleared = ""
+    let app = false
+    let errors = Vec.new<str>()
+    let sources = Vec.new<str>()
+    let bad = ["{", "{\"kind\":\"unknown\"}", "{\"kind\":\"kv_set\",\"key\":\"\"}",
+        "{\"kind\":\"apply\",\"shell\":{\"title\":\"lost\"},\"upsert_ext\":{\"id\":\"bad\",\"slot\":\"footer\"}}",
+        "{\"kind\":\"apply\",\"upsert_ext\":{\"id\":\"\",\"slot\":\"panel\"}}",
+        "{\"kind\":\"apply\",\"shell\":{\"layout_mode\":\"floating\"}}",
+        "{\"kind\":\"apply\",\"toggle_ext\":{\"id\":\"missing\",\"enabled\":true}}"]
+    let reasons = ["invalid liquid command json", "unknown liquid command", "empty", "invalid extension slot", "empty", "invalid layout_mode", "not found"]
+    let shift = t.pick(7)
+    let width = 450 + t.pick(150)
+    let now = 0u64
+    for step in 0..95 {
+        now += 1 + t.pick(100)
+        let cmd = "{\"kind\":\"inspect\"}"
+        let reject = ""
+        let restored: Option<u64> = .None
+        let writes = false
+        let expected_found = false
+        let expected_value = ""
+        let edit = false
+        let next_title = title.clone()
+        let next_value = value.clone()
+        let before = Edit { revision, title: title.clone(), value: value.clone(), version, app, cleared: cleared.clone() }
+        if step == 1 {
+            cmd = "{\"kind\":\"apply\",\"shell\":{\"title\":\"Studio\",\"layout_mode\":\"split\",\"right_pane_width\":$width,\"sidebar_open\":true},\"upsert_ext\":{\"id\":\"notes\",\"slot\":\"sidebar\",\"name\":\"Scratchpad\",\"description\":\"Live notes\",\"html\":\"<div>Notes</div>\",\"css\":\".notes{color:red}\",\"js\":\"console.log(1)\",\"tool_name\":\"save_note\",\"tool_description\":\"Save a note\",\"tool_schema_json\":\"{\\\"type\\\":\\\"object\\\"}\",\"tool_code\":\"return {saved:true}\"},\"kv_set\":[{\"key\":\"n\",\"value_json\":\"7\"}]}"
+            next_title = "Studio"
+            next_value = "7"
+            version = 1
+            edit = true
+        } else if step == 2 {
+            cmd = "{\"kind\":\"apply\",\"shell\":{\"active_app_id\":\"board\",\"layout_mode\":\"app\"},\"upsert_ext\":{\"id\":\"board\",\"slot\":\"app\"}}"
+            app = true
+            edit = true
+        } else if step >= 3 && step <= 6 {
+            let slots = ["theme", "panel", "topbar", "overlay"]
+            let slot = slots[step - 3]
+            cmd = "{\"kind\":\"apply\",\"upsert_ext\":{\"id\":\"$slot\",\"slot\":\"$slot\"}}"
+            edit = true
+        } else if step >= 7 && step < 28 {
+            let id = if step == 26 || (step != 27 && t.pick(2) == 0) { "board" } else { "notes" }
+            cmd = "{\"kind\":\"record_error\",\"ext_id\":\"$id\",\"message\":\"fault-$step\",\"now_ms\":$now}"
+            errors.push("fault-$step")
+            sources.push(id.clone())
+            writes = true
+        } else if step == 28 {
+            cmd = "{\"kind\":\"apply\",\"upsert_ext\":{\"id\":\"notes\",\"slot\":\"sidebar\",\"js\":\"fixed()\"}}"
+            cleared = "notes"
+            version += 1
+            edit = true
+        } else if step == 30 {
+            cmd = "{\"kind\":\"clear_errors\",\"ext_id\":\"board\"}"
+            cleared = "board"
+            writes = true
+        } else if step == 31 || step == 33 {
+            cmd = "{\"kind\":\"apply\",\"remove_ext\":\"board\",\"toggle_ext\":{\"id\":\"notes\",\"enabled\":false},\"kv_delete\":[\"n\"]}"
+            next_value = ""
+            app = false
+            cleared = "all"
+            version += 1
+            edit = true
+        } else if step >= 34 && step < 41 {
+            let index = (step + shift) % 7
+            cmd = bad[index].clone()
+            reject = reasons[index].clone()
+        } else if (step >= 41 && step <= 43) || (step > 65 && t.pick(3) == 0) {
+            let op = if step <= 43 { step - 41 } else { t.pick(3) }
+            if op == 0 {
+                value = "$now"
+                cmd = "{\"kind\":\"kv_set\",\"key\":\"n\",\"value_json\":\"$value\"}"
+                writes = true
+                expected_found = true
+                expected_value = value.clone()
+            } else if op == 1 {
+                cmd = "{\"kind\":\"kv_get\",\"key\":\"n\"}"
+                expected_found = !value.is_empty()
+                expected_value = value.clone()
+            } else {
+                cmd = "{\"kind\":\"kv_delete\",\"key\":\"n\"}"
+                expected_found = !value.is_empty()
+                value = ""
+                writes = true
+            }
+        } else if step == 62 {
+            cmd = "{\"kind\":\"rollback\",\"to_revision\":0}"
+            reject = "not found"
+        } else if step == 29 || step == 32 || (step >= 63 && journal.len() > oldest && (step <= 65 || t.pick(3) == 0)) {
+            let target = if step <= 64 { journal.len() - 1 } else { oldest + t.pick(journal.len() - oldest) }
+            let rev = journal[target].revision
+            cmd = if step <= 64 { "{\"kind\":\"rollback\"}" } else { "{\"kind\":\"rollback\",\"to_revision\":$rev}" }
+            restored = .Some(rev)
+            title = journal[target].title.clone()
+            value = journal[target].value.clone()
+            app = journal[target].app
+            version = journal[target].version
+            cleared = journal[target].cleared.clone()
+            while journal.len() > target { let _ = journal.pop()? }
+            writes = true
+        } else if step > 0 {
+            next_title = "edit-$now"
+            next_value = "${t.pick(100)}"
+            cmd = "{\"kind\":\"apply\",\"shell\":{\"title\":\"$next_title\"},\"kv_set\":[{\"key\":\"n\",\"value_json\":\"$next_value\"}]}"
+            edit = true
+        }
+        if edit {
+            journal.push(move before)
+            if journal.len() > oldest + 16 { oldest += 1 }
+            title = next_title
+            value = next_value
+            writes = true
+        }
+        if writes { revision += 1 }
+        let input = std.bytes.of_str(cmd)
+        let needed = 0u64
+        if step == interrupted {
+            // Reject the torn checkpoint and retry the same command against
+            // the previous durable image. The journal advances only once.
+            assert nc_liquid(disk.view_of()[0..1], input.view_of(), mut frame, mut needed) == -4
+        }
+        let status = nc_liquid(disk.view_of(), input.view_of(), mut frame, mut needed)
+        if reject == "invalid liquid command json" { assert status == -2; continue }
+        assert status == 0 && needed >= 8 && needed <= frame.len()
+        let end = 4 + frame_length(frame, 0)
+        assert end > 4 && end + 4 <= needed && end + 4 + frame_length(frame, end) == needed
+        let json = std.text.from_utf8_slice(frame[(end + 4)..needed]) ?? ""
+        let reply = std.json.decode<nanocode.LiquidReply>(json)?
+        assert reply.revision == revision && reply.restored_from == restored
+        assert reply.found == expected_found && reply.value_json == expected_value
+        assert reply.ok == reject.is_empty()
+        if !writes && step > 0 {
+            assert disk.len() == end - 4
+            for i in 0..disk.len() { assert disk[i] == frame[4 + i] }
+        }
+        disk.clear()
+        for i in 4..end { disk.push(frame[i]) }
+        if !reply.ok {
+            assert reply.error.contains(reject) && reply.state.is_none()
+            continue
+        }
+        let .Some(view) = reply.state else { assert false }
+        assert view.revision == revision && view.shell.title == title
+        assert view.history_revisions.len() == journal.len() - oldest
+        for i in oldest..journal.len() { assert view.history_revisions[i - oldest] == journal[i].revision }
+        if step == 0 { assert view.shell.layout_mode == "chat" && view.extensions.is_empty(); continue }
+        assert view.shell.sidebar_open && view.shell.right_pane_width == width
+        let expected_count = if step < 6 { step } else if app { 6u64 } else { 5u64 }
+        assert view.extensions.len() == expected_count
+        if step == 1 { assert view.shell.layout_mode == "split" }
+        assert view.extensions[0].id == "notes" && view.extensions[0].version == version
+        assert view.extensions[0].enabled == (step == 1 || app) && view.extensions[0].tool_name == "save_note"
+        let notes = view.extensions[0]
+        assert notes.name == "Scratchpad" && notes.description == "Live notes" && notes.slot == "sidebar"
+        assert notes.html == "<div>Notes</div>" && notes.css == ".notes{color:red}"
+        let expected_js = if step == 28 { "fixed()" } else { "console.log(1)" }
+        assert notes.js == expected_js && notes.tool_description == "Save a note"
+        assert notes.tool_schema_json == "{\"type\":\"object\"}" && notes.tool_code == "return {saved:true}"
+        if app { assert view.shell.active_app_id == "board" && view.extensions[1].id == "board" }
+        else { assert view.shell.active_app_id.is_empty() }
+        if step >= 6 {
+            let base = if app { 2u64 } else { 1u64 }
+            assert view.extensions[base].id == "theme"
+            assert view.extensions[base + 1].id == "panel" && view.extensions[base + 2].id == "topbar"
+            assert view.extensions[base + 3].id == "overlay"
+        }
+        if value.is_empty() { assert view.kv.is_empty() }
+        else { assert view.kv.len() == 1 && view.kv[0].key == "n" && view.kv[0].value_json == value }
+        let count = 0u64
+        for i in 0..errors.len() {
+            if i + 20 < errors.len() || cleared == "all" || cleared == sources[i] { continue }
+            assert count < view.errors.len()
+            assert view.errors[count].message == errors[i] && view.errors[count].ext_id == sources[i]
+            count += 1
+        }
+        assert view.errors.len() == count
+    }
+}

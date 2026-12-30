@@ -21,13 +21,13 @@ const bots = () => [
   ...db.prepare("SELECT name, role FROM bots").all(),
 ];
 
-function apply(command) {
+function apply(command, now = Date.now()) {
   const snapshot = db
     .prepare("SELECT snapshot FROM board WHERE id=1")
     .get()?.snapshot;
   const { state, reply } = runtime.board(snapshot ?? new Uint8Array(), {
     ...command,
-    now_ms: Date.now(),
+    now_ms: now,
   });
   if (!reply.ok) throw Error(reply.error);
   if (command.kind !== "list")
@@ -36,6 +36,8 @@ function apply(command) {
 }
 
 // A single server owns this file. Interrupted requests must not look like live work.
+const restartedAt = Date.now();
+apply({ kind: "expire" }, restartedAt);
 for (const task of apply({ kind: "list" }).tasks) {
   if (task.status === "Running")
     apply({
@@ -44,7 +46,7 @@ for (const task of apply({ kind: "list" }).tasks) {
       owner: task.owner,
       lease_epoch: task.lease_epoch,
       text: "Server restarted. Send again.",
-    });
+    }, restartedAt);
 }
 
 async function run({ id, owner, lease_epoch, title }) {
@@ -96,11 +98,16 @@ async function run({ id, owner, lease_epoch, title }) {
   } catch (error) {
     if (db.isTransaction) db.exec("ROLLBACK");
     console.error(error.message);
+    const now = Date.now();
+    apply({ kind: "expire" }, now);
+    if (!apply({ kind: "list" }).tasks.some(
+      (t) => t.id === id && t.status === "Running" && t.lease_epoch === lease_epoch,
+    )) return;
     apply({
       ...lease,
       kind: "fail",
       text: "Model request failed. Check the server configuration.",
-    });
+    }, now);
   }
 }
 
@@ -159,4 +166,6 @@ createServer(async (req, res) => {
   } catch (error) {
     res.writeHead(400).end(JSON.stringify({ error: error.message }));
   }
-}).listen(Number(process.env.PORT || 3000), "127.0.0.1");
+}).listen(Number(process.env.PORT || 3000), "127.0.0.1", function () {
+  process.send?.(this.address().port);
+});

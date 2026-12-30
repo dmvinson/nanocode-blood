@@ -8,11 +8,14 @@ import type {
   HostTool,
   HostToolContext,
   HostToolResult,
+  SqlHost,
   VfsCommand,
   VfsEntry,
   VfsReply,
 } from "../ts/Contracts.ts";
 import { memoryCas, sha256Hex } from "./Cas.ts";
+import { queryRaw, readBlobWithSpill, runInTransactionSync, VFS_STATE_SLOT, writeBlobWithSpill } from "./Sql.ts";
+import type { NanocodeWasm } from "../ts/index.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -180,21 +183,68 @@ export function createMemoryWorkspaceFs(cas: BlobStore = memoryCas()): Workspace
   };
 }
 
-/**
- * Adapts a Blood WASM nc_vfs handler + optional CAS BlobStore to WorkspaceFsLike.
- */
+// Blood names files by BLAKE3, independently of the SHA-256 Code Mode store.
+// Reserve spill slots below -100 for immutable file bodies in this object's DB.
+export function createSqlWorkspaceFs(wasm: NanocodeWasm, sql: SqlHost) {
+  sql.exec("CREATE TABLE IF NOT EXISTS vfs_blob (id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL)");
+  const slot = (digest: string) => {
+    const row = queryRaw(sql, "SELECT id FROM vfs_blob WHERE digest = ?", digest)[0];
+    return row && -100 - Number(row[0]);
+  };
+  return workspaceFromCommand(cmd => runInTransactionSync(sql, () => {
+      const state = readBlobWithSpill(sql, VFS_STATE_SLOT);
+      const { state: next, reply } = wasm.vfs(state, cmd);
+      if (!reply.ok) return reply;
+      const digest = String(reply.digest_hex);
+      if (reply.need_cas_get && cmd.kind === "read") {
+        const id = slot(digest);
+        const bytes = id && readBlobWithSpill(sql, id);
+        if (!bytes || bytes.length !== reply.size_bytes) return { ok: false, error: "Missing VFS blob: " + digest };
+        reply.content = dec.decode(bytes);
+        reply.need_cas_get = false;
+      }
+      if (reply.need_cas_put) {
+        const content = cmd.kind === "write" ? cmd.content : reply.content;
+        if (typeof content !== "string" || !content) return { ok: false, error: "Missing VFS write content" };
+        if (!slot(digest)) {
+          sql.exec("INSERT INTO vfs_blob (digest) VALUES (?)", digest);
+          writeBlobWithSpill(sql, slot(digest)!, enc.encode(content));
+        }
+        reply.need_cas_put = false;
+        reply.content = "";
+      }
+      if (["write", "edit", "remove"].includes(cmd.kind)) {
+        writeBlobWithSpill(sql, VFS_STATE_SLOT, next);
+        // Overwrite/remove may drop the last reference to an offloaded file.
+        const old = wasm.vfs(state, { kind: "stat", path: reply.path! }).reply;
+        if (old.need_cas_get) {
+          const files = wasm.vfs(next, { kind: "manifest" }).reply.files as { digest_hex: string }[];
+          const previous = String(old.digest_hex);
+          const id = slot(previous);
+          if (id && !files.some(file => file.digest_hex === previous)) {
+            sql.exec("DELETE FROM mws_spill WHERE gate_seq = ?", id);
+            sql.exec("DELETE FROM vfs_blob WHERE digest = ?", previous);
+          }
+        }
+      }
+      return reply;
+  }));
+}
+
 export function createWasmWorkspaceFs(opts: {
   vfs: (state: Uint8Array, cmd: VfsCommand) => { state: Uint8Array; reply: VfsReply };
   getState: () => Uint8Array;
   setState: (state: Uint8Array) => void;
   cas?: BlobStore;
 }): WorkspaceFsLike {
-  const exec = (cmd: VfsCommand): VfsReply => {
+  return workspaceFromCommand(cmd => {
     const { state, reply } = opts.vfs(opts.getState(), cmd);
     opts.setState(state);
     return reply;
-  };
+  }, opts.cas);
+}
 
+function workspaceFromCommand(exec: (cmd: VfsCommand) => VfsReply, cas?: BlobStore): WorkspaceFsLike {
   return {
     async command(cmd: VfsCommand) {
       return exec(cmd);
@@ -203,9 +253,10 @@ export function createWasmWorkspaceFs(opts: {
       const r = exec({ kind: "read", path: normalizePath(path) }) as unknown as Record<string, unknown>;
       if (!r.ok) return { ok: false, error: String(r.error || "read failed") };
       const digest = String(r.digest_hex ?? r.digest ?? "");
-      if (r.need_cas_get && digest && opts.cas) {
-        const bytes = await opts.cas.get(digest);
+      if (r.need_cas_get) {
+        const bytes = await cas?.get(digest);
         if (bytes) return { ok: true, bytes, content: dec.decode(bytes), digest };
+        return { ok: false, error: "Missing VFS blob: " + digest };
       }
       const content = typeof r.content === "string" ? r.content : "";
       return { ok: true, content, bytes: enc.encode(content), digest };
@@ -219,8 +270,8 @@ export function createWasmWorkspaceFs(opts: {
         content: text,
       }) as unknown as Record<string, unknown>;
       const digest = String(r.digest_hex ?? r.digest ?? "");
-      if (r.need_cas_put && opts.cas) {
-        await opts.cas.put(bytes);
+      if (r.need_cas_put && cas) {
+        await cas.put(bytes);
       }
       return { ok: Boolean(r.ok), digest, size: bytes.byteLength, error: r.error ? String(r.error) : undefined };
     },
@@ -240,8 +291,8 @@ export function createWasmWorkspaceFs(opts: {
       };
     },
     async list(path = "/") {
-      const prefix = path === "/" ? "" : normalizePath(path).replace(/^\//, "");
-      const r = exec({ kind: "list", prefix } as unknown as VfsCommand) as unknown as Record<string, unknown>;
+      const dir = normalizePath(path).slice(1);
+      const r = exec({ kind: "list", prefix: dir ? dir + "/" : "" });
       const rawPaths = Array.isArray(r.paths) ? (r.paths as string[]) : [];
       const entries = rawPaths.map((p) => ({ path: p, kind: "file" as const, size: 0, updated_ms: 0 }));
       return { ok: Boolean(r.ok), entries, error: r.error ? String(r.error) : undefined };

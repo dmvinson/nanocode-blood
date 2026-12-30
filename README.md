@@ -1,6 +1,6 @@
 # Relay on nanocode-blood
 
-Start with [Relay](relay/README.md), the Blood client and Cloudflare runtime. Messages and Apps share one private workspace. The local fixture mode needs no model subscription.
+Start with [Relay](relay/README.md), the Blood client and Cloudflare runtime. Messages and Apps share one private workspace.
 
 ## Earlier Node prototype
 
@@ -54,11 +54,14 @@ Compiles from a single pure-Blood core to:
 
 ## Build & Verify
 
+The Linux checks use Blood 0.0.26, Clang and LLD, Python 3.9+ with `prlimit` (util-linux), Bun 1.4.4 and Node 26 for Cloudflare tooling. The CLI simulation uses a development build. The five-turn Wasm benchmark smoke check leaves the published reports untouched.
+
 ```sh
-# Typecheck, tests (25/25 including property tests), and lint
-blood check
-blood test
-blood lint core/ abi/ resume_abi/
+# Native simulations, CLI, Wasm and host integrations (as in CI)
+sh scripts/check-native.sh
+
+# Relay (core and Cloudflare)
+(cd relay && bun install --frozen-lockfile && bun run check)
 
 # Native CLI (-Oz for 4.4 MB, -O3 for max throughput)
 blood build nanocode.cli.main --opt z --lto full -o dist/nanocode-z
@@ -66,7 +69,7 @@ blood build nanocode.cli.main --opt 3 --lto full -o dist/nanocode
 
 # Freestanding 0-import WASM + Split Resume WASM
 blood build nanocode.abi --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/nanocode.wasm
-blood build nanocode.resume_abi --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/nanocode_resume.wasm
+blood build nanocode.resume --target wasm32-unknown-unknown --cdylib --opt z --lto full -o dist/nanocode_resume.wasm
 
 # TypeScript / Node 24 / Bun E2E verification & interleaved benchmarks
 node hosts/ts/verify.mjs
@@ -75,8 +78,9 @@ node bench/compare.mjs
 
 # Cloudflare Worker + nds ChatGPT UI
 cd hosts/cf-app
+mkdir -p wasm
 cp ../../dist/nanocode.wasm ../../dist/nanocode_resume.wasm wasm/
-npm install && bun scripts/build-ui.mjs
+bun install --frozen-lockfile && bun run build:ui
 node local-server.mjs     # local Node 24 + node:sqlite
 npx wrangler deploy       # deploy to Cloudflare Workers + DO SQLite
 ```

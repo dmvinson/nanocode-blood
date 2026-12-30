@@ -9,7 +9,7 @@ priv struct Room { id: str, name: str, botIds: Vec<str> }
 priv struct Attachment { name: str }
 @derive(std.Json)
 priv struct Message {
-    id: str, threadId: str, author: str, text: str, app: str = "", replyTo: str = "",
+    id: str, threadId: str, author: str, text: str, replyTo: str = "",
     attachment: Option<Attachment>, clientId: str = "",
 }
 @derive(std.Json)
@@ -18,15 +18,7 @@ priv struct Run {
     messageId: str = "", requestId: str = "", code: str = "", retryClientId: str = "",
 }
 @derive(std.Json)
-priv struct Item { id: str, label: str, done: bool }
-@derive(std.Json)
-priv struct Camp { id: str, name: str, cost: f64 }
-@derive(std.Json)
-priv struct Expense { id: str, label: str, cost: f64 }
-@derive(std.Json)
 priv struct Memory { id: str, botId: str, text: str, sharedWith: Vec<str> }
-@derive(std.Json)
-priv struct Approval { id: str, text: str, status: str }
 @derive(std.Json)
 priv struct Tool {
     name: str, description: str, readOnly: bool,
@@ -44,13 +36,12 @@ priv struct Call {
 @derive(std.Json)
 priv struct Mcp {
     connections: Vec<Connection> = Vec.new<Connection>(), requests: Vec<Call> = Vec.new<Call>(),
-    servers: Vec<str> = Vec.new<str>(), fixtures: bool = false,
+    servers: Vec<str> = Vec.new<str>(),
 }
 @derive(std.Json)
 priv struct State {
     revision: i64 = -1,
     bots: Vec<Bot>, threads: Vec<Room>, messages: Vec<Message>, runs: Vec<Run>,
-    pack: Vec<Item>, camps: Vec<Camp>, campId: str, expenses: Vec<Expense>,
-    note: str, memories: Vec<Memory>, approvals: Vec<Approval>, mcp: Mcp = Mcp {},
+    memories: Vec<Memory>, mcp: Mcp = Mcp {},
     @std.Json(raw: true) launcher: str = "null",
 }

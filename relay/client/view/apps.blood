@@ -39,7 +39,7 @@ priv fn memories(mut v: Screen, s: State) {
     for i in 0..s.bots.len() {
         let b = s.bots[i]
         v.rows.push(Row { kind: "heading", title: b.name.clone() })
-        v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: .Some(relay.protocol.RowCommand.Remember), botId: b.id.clone() } })
+        v.rows.push(Row { kind: "input", title: "Remember for ${b.name}", field: "text", action: Action { op: .Some(relay.protocol.ClientCommand.Remember), botId: b.id.clone() } })
         for j in 0..s.memories.len() {
             let m = s.memories[j]
             if m.botId != b.id { continue }
@@ -49,7 +49,7 @@ priv fn memories(mut v: Screen, s: State) {
                 let other = s.bots[k]
                 if other.id == b.id { continue }
                 let shared = readers.contains(other.id)
-                v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(relay.protocol.RowCommand.Revoke) } else { .Some(relay.protocol.RowCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } })
+                v.rows.push(Row { kind: "button", title: if shared { "Revoke ${other.name}" } else { "Share with ${other.name}" }, action: Action { op: if shared { .Some(relay.protocol.ClientCommand.Revoke) } else { .Some(relay.protocol.ClientCommand.Share) }, memoryId: m.id.clone(), botId: other.id.clone() } })
             }
         }
     }

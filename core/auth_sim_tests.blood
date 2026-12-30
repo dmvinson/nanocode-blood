@@ -1,0 +1,404 @@
+namespace nanocode
+
+// Unshipped sans-IO contracts. The scripted host supplies clock, credentials,
+// provider replies and delivery order. Never include wire data in a replay.
+priv fn received(headers: [Header], name: str) -> str {
+    for h in headers {
+        if h.name == name { return h.value.clone() }
+    }
+    ""
+}
+
+test "credential rotation across token issuers and model endpoints" (seed: u64, mut t: std.Tape) {
+    let now = t.pick(100_000)
+    let refresh = "initial"
+    let token = ""
+    let expiry = 0u64
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/="
+    let offset = t.pick(128)
+    // Each issuer response either rotates the credential or leaves the last
+    // grant intact. Sweep ASCII in a different order, then renew for dispatch.
+    for step in 0..133 {
+        now += t.pick(900)
+        let issuer = t.pick(3)
+        let req = if issuer == 0 {
+            build_federation_exchange_request(FederationExchangeParams { token_url: "", assertion: "proof-$step",
+                federation_rule_id: "rule", organization_id: "org", service_account_id: "sa", workspace_id: "ws" })
+        } else if issuer == 1 {
+            build_wif_sts_exchange_request(WifStsExchangeParams { token_url: "", audience: "//iam", subject_token: "proof+$step=",
+                subject_token_type: "jwt", scope: "", user_project: "quota" })
+        } else {
+            build_oauth_refresh_request(OAuthRefreshParams { token_url: "https://issuer.test", client_id: "client",
+                refresh_token: refresh.clone(), scope: "user:inference" })
+        }
+        assert req.method == "POST"
+        if issuer == 0 {
+            assert req.url == "https://api.anthropic.com/v1/oauth/token"
+            assert req.body.contains("\"grant_type\":\"urn:ietf:params:oauth:grant-type:jwt-bearer\"")
+            assert req.body.contains("\"assertion\":\"proof-$step\"") && req.body.contains("\"workspace_id\":\"ws\"")
+            assert req.body.contains("\"organization_id\":\"org\"") && req.body.contains("\"service_account_id\":\"sa\"")
+            assert req.body.contains("\"federation_rule_id\":\"rule\"")
+        } else if issuer == 1 {
+            assert req.url == "https://sts.googleapis.com/v1/token"
+            assert req.body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+            assert req.body.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token")
+            assert req.body.contains("subject_token=proof%2B$step%3D") && req.body.contains("options=%7B%22userProject%22%3A%22quota%22%7D")
+        } else {
+            assert req.url == "https://issuer.test"
+            assert req.body.contains("\"grant_type\":\"refresh_token\"") && req.body.contains("\"client_id\":\"client\"")
+            assert req.body.contains("\"refresh_token\":\"$refresh\"") && req.body.contains("\"scope\":\"user:inference\"")
+        }
+        let b = ((offset + step) % 128).to_u8()
+        let bytes = [b]
+        let ch = std.text.from_utf8_slice(bytes) ?? ""
+        let issued = if step == 128 { "" } else if step == 129 { "é" } else if step >= 130 { "abcHID1234" } else { "abc$ch-HID1234" }
+        let body = if step == 130 { "{" } else if step == 131 {
+            "{\"error\":{\"type\":\"denied\",\"message\":\"invalid assertion\"},\"access_token\":\"ignored\"}"
+        } else { "{\"access_token\":${std.json.encode(issued)},\"expires_in\":3600,\"refresh_token\":\"next-$step\"}" }
+        let grant = parse_token_exchange_response(body, now)
+        let valid = step == 132 || (step < 128 && alphabet.contains(ch))
+        assert grant.ok == valid
+        if valid {
+            assert grant.access_token == issued && grant.expires_in_secs == 3600 && grant.expires_at_ms == now + 3_600_000
+            assert grant.refresh_token == "next-$step"
+            token = grant.access_token.clone()
+            refresh = grant.refresh_token.clone()
+            expiry = grant.expires_at_ms
+        } else if step == 130 { assert grant.error == "invalid_json" }
+        else if step == 131 { assert grant.error == "denied" && grant.error_description == "invalid assertion" }
+        else { assert grant.error == "invalid_token" }
+    }
+
+    let pool = CredentialPool.new()
+    let methods: Vec<AuthMethod> = [
+        .ApiKey { key: "abcHI1234", header_name: "x-api-key" },
+        .ApiKey { key: token.clone(), header_name: "Authorization" },
+        .ApiKey { key: token.clone(), header_name: "x-goog-api-key" },
+        .AnthropicOAuth { access_token: token.clone(), refresh_token: refresh.clone(), expires_at_ms: expiry, beta_header: "" },
+        .AnthropicSubscription { access_token: token.clone(), refresh_token: refresh.clone(), expires_at_ms: expiry, account_uuid: "acct", org_uuid: "org" },
+        .AnthropicFederation { federation_rule_id: "rule", organization_id: "org", service_account_id: "sa", workspace_id: "ws", token_url: "", access_token: token.clone(), expires_at_ms: expiry },
+        .AnthropicVertex { project_id: "p", location: "us-east5", access_token: token.clone(), expires_at_ms: expiry },
+        .AnthropicVertex { project_id: "p", location: "global", access_token: token.clone(), expires_at_ms: expiry },
+        .AnthropicBedrock { r#region: "west", access_key_id: token.clone(), session_token: "session" },
+        .CodexChatGptOAuth { access_token: token.clone(), refresh_token: refresh.clone(), account_id: "acct", expires_at_ms: expiry },
+        .GeminiVertexAdc { project_id: "p", location: "us-east5", access_token: token.clone(), expires_at_ms: expiry, wif_audience: "//iam" },
+        .AntigravityPlan { project_id: "p", access_token: token.clone(), expires_at_ms: expiry },
+        .Gateway { base_url: "https://gw.test/v1/", auth_header: "x-gateway-token", token: token.clone() },
+        .Gateway { base_url: "https://gw.test/v1/", auth_header: "Authorization", token: token.clone() },
+    ]
+    let start = t.pick(methods.len())
+    for n in 0..methods.len() {
+        let i = (start + n) % methods.len()
+        pool.add("route-$i", 1, methods[i].clone())
+    }
+    let anthropic = "https://api.anthropic.com/v1/messages"
+    let gemini = "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse"
+    let urls = [anthropic.clone(), "https://api.openai.com/v1/responses", gemini.clone(), anthropic.clone(), anthropic.clone(), anthropic.clone(),
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models/m:streamRawPredict",
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/anthropic/models/m:streamRawPredict",
+        "https://bedrock-runtime.west.amazonaws.com/model/m/invoke-with-response-stream", "https://chatgpt.com/backend-api/codex/responses",
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/google/models/m:streamGenerateContent?alt=sse",
+        gemini, "https://gw.test/v1", "https://gw.test/v1"]
+    for n in 0..methods.len() {
+        let i = (start + n) % methods.len()
+        let .Some(slot) = pool.select(now) else { assert false }
+        assert slot.name == "route-$i"
+        let provider = if i == 2 || i == 10 || i == 11 { Provider.Gemini }
+            else if i == 1 || i == 9 { Provider.OpenAiResponses } else { Provider.Anthropic }
+        let engine = Engine.new(default_config(provider, "m"))
+        let prompt = make_command("prompt")
+        prompt.id = "model-$n"
+        prompt.text = "summarize-$n"
+        prompt.now_ms = now
+        engine.command(prompt)
+        let plan = build_auth_plan(slot.method, engine.config.model, now)
+        // The scripted provider rejects each route in turn. Regional Vertex
+        // first returns 503; only a real retry op may reach the global route.
+        let destination = plan.target_url.clone()
+        let attempts = 0u64
+        while engine.phase != Phase.Idle {
+            let ops = engine.drain_ops()
+            let progress = false
+            for op in ops {
+                if op.kind == "wait" {
+                    assert i == 10 && attempts == 1 && op.delay_ms > 0
+                    now += op.delay_ms
+                    let .Some(fallback) = pool.select(now) else { assert false }
+                    assert fallback.index == slot.index
+                    let .GeminiVertexAdc { project_id, .. } = fallback.method else { assert false }
+                    engine.config.stream = false
+                    destination = build_vertex_gemini_url(project_id, "global", engine.config.model, false)
+                } else if op.kind != "http" { continue }
+                let result = make_completion(op.kind)
+                result.op_id = op.op_id
+                if op.kind == "http" {
+                    attempts += 1
+                    assert attempts <= 2 && op.method == "POST" && op.body.contains("summarize-$n")
+                    assert !plan.needs_token_refresh && !plan.redacted_label.contains("HI")
+                    let label = if i == 0 { "<redacted>" } else { "abc***1234" }
+                    assert plan.redacted_label.contains(label)
+                    let wire = to_wire_headers(plan.headers.view_of())
+                    let hs = wire.view_of()
+                    let authorized = if i == 0 { received(hs, "x-api-key") == "abcHI1234" }
+                        else if i == 2 { received(hs, "x-goog-api-key") == token }
+                        else if i == 8 { received(hs, "x-amz-bedrock-region") == "west" && received(hs, "x-amz-security-token") == "session" }
+                        else if i == 12 { received(hs, "x-gateway-token") == token }
+                        else { received(hs, "Authorization") == "Bearer $token" }
+                    if destination == anthropic { assert received(hs, "anthropic-version") == "2023-06-01" }
+                    if i == 3 || i == 4 { assert received(hs, "anthropic-beta") == "oauth-2025-04-20" }
+                    if i == 4 { assert received(hs, "x-anthropic-account-uuid") == "acct" && received(hs, "x-anthropic-organization-uuid") == "org" }
+                    if i == 9 { assert received(hs, "ChatGPT-Account-Id") == "acct" }
+                    if i == 10 || i == 11 { assert received(hs, "x-goog-user-project") == "p" }
+                    let routed = if attempts == 1 { destination == urls[i] } else { destination == "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/m:generateContent" }
+                    result.status = if !authorized || !routed || op.stream != (attempts == 1) { 400u16 }
+                        else if i == 10 && attempts == 1 { 503u16 } else { 401u16 }
+                    result.body = "denied-$n"
+                    now += t.pick(1000)
+                    pool.record_outcome(slot.index, result.status, 0, now)
+                }
+                result.now_ms = now
+                engine.complete(result)
+                progress = true
+            }
+            assert progress
+        }
+        let expected_attempts = if i == 10 { 2u64 } else { 1u64 }
+        assert attempts == expected_attempts && engine.last_reply == "HTTP 401: denied-$n"
+        assert engine.total_gates_written == 1 && pool.entries[slot.index].health == CredentialHealth.Invalid
+        if i >= 3 && i <= 11 && i != 8 {
+            let margin = if i <= 5 { 30_000u64 } else { 300_000u64 }
+            for at in [expiry - margin - 1, expiry - margin, expiry, expiry + 1] {
+                let retry = build_auth_plan(slot.method, "m", at)
+                assert retry.needs_token_refresh == (at >= expiry - margin)
+            }
+        }
+    }
+    assert pool.select(now).is_none()
+}
+
+test "in-flight requests race revocation and cooldown" (seed: u64, mut t: std.Tape) {
+    let now = t.pick(1000)
+    let pool = CredentialPool.with_cooldowns(10_000, 60_000, 2)
+    for i in 0..3 {
+        pool.add("account-$i", 100 - i, .ApiKey { key: "canary-$i", header_name: "x-api-key" })
+    }
+    let engine = Engine.new(default_config(Provider.Anthropic, "m"))
+    for round in 0..4 {
+        let prompt = make_command("prompt")
+        prompt.id = "job-$round"
+        prompt.text = "request-$round"
+        prompt.now_ms = now
+        engine.command(prompt)
+        let ops = engine.drain_ops()
+        let result = make_completion("http")
+        for op in ops {
+            if op.kind == "http" {
+                assert op.body.contains("request-$round")
+                result.op_id = op.op_id
+            }
+        }
+        assert result.op_id != 0 && engine.phase == Phase.AwaitingModel
+        let safe = round != 0
+        let failed = round == 2
+        let race = HedgeState.start(HedgeConfig.default(), now, safe)
+        let .Some(primary) = pool.select(now) else { assert false }
+        assert primary.index == 0
+        let elapsed = t.pick(1500)
+        if failed {
+            pool.record_outcome(primary.index, 503, 0, now)
+            race.on_failure(.Primary)
+        }
+        if !safe {
+            assert race.poll(now + 2000) == HedgeAction.Wait(0)
+            now += 2000
+        } else {
+            if !failed { assert race.poll(now + elapsed) == HedgeAction.Wait(1500 - elapsed) }
+            now += if failed { elapsed } else { 1500 }
+            assert race.poll(now) == HedgeAction.LaunchHedge(1) && race.hedges_launched == 1
+            let .Some(backup) = pool.select(now) else { assert false }
+            assert backup.index == primary.index
+            now += 1500
+            assert race.poll(now) == HedgeAction.Wait(0)
+        }
+        let first = if safe && (failed || t.pick(2) == 0) { HedgeWinner.Hedge(1) } else { HedgeWinner.Primary }
+        let expected = if first == HedgeWinner.Primary { "primary-$round" } else { "hedge-$round" }
+        let delivered = 0u64
+        // Only the first transport may complete the engine op. Deliver queued
+        // duplicate bytes and the losing transport's reply after cancellation.
+        for candidate in [first, HedgeWinner.Primary, first, HedgeWinner.Hedge(1)] {
+            if !safe && candidate != HedgeWinner.Primary { continue }
+            now += t.pick(500)
+            if race.on_first_byte(candidate) is .Some(winner) {
+                let text = if winner == HedgeWinner.Primary { "primary-$round" } else { "hedge-$round" }
+                result.body = "{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}],\"stop_reason\":\"end_turn\"}"
+                result.now_ms = now
+                result.status = 200
+                pool.record_outcome(primary.index, result.status, 0, now)
+                engine.complete(result)
+                delivered += 1
+            }
+            assert delivered == 1 && engine.last_reply == expected && engine.total_gates_written == round + 1
+        }
+        assert race.poll(now + 2000) == HedgeAction.Completed(first)
+    }
+    pool.add("preferred", 101, .ApiKey { key: "spare", header_name: "x-api-key" })
+    pool.record_outcome(0, 429, 0, now)
+    let .Some(preferred) = pool.select(now) else { assert false }
+    assert preferred.name == "preferred"
+    pool.mark_exhausted(preferred.index, now)
+    assert pool.active_index == 1 && pool.entries[0].health == CredentialHealth.CooldownUntil(now + 10_000)
+    let .Some(next) = pool.select(now) else { assert false }
+    assert next.name == "account-1"
+    // Seed 0 regression: two requests select the same credential. A 401
+    // precedes an older 200 or 429; neither can make it selectable again.
+    let .Some(late) = pool.select(now) else { assert false }
+    pool.record_outcome(next.index, 401, 0, now)
+    assert pool.active_index == 2 && pool.entries[1].health == CredentialHealth.Invalid
+    let statuses = [200u16, 429u16, 503u16]
+    let offset = t.pick(3)
+    for j in 0..3 {
+        now += t.pick(100)
+        pool.record_outcome(late.index, statuses[(offset + j) % 3], 0, now)
+        assert pool.entries[1].health == CredentialHealth.Invalid && pool.active_index == 2
+    }
+    let retry = 1 + t.pick(5000)
+    pool.record_outcome(2, 529, retry, now)
+    let .Some(waiting) = pool.select(now + retry - 1) else { assert false }
+    assert waiting.index == 2 && !waiting.recovered_from_cooldown
+    now += retry
+    let .Some(ready) = pool.select(now) else { assert false }
+    assert ready.index == 2 && ready.recovered_from_cooldown && pool.entries[2].health == CredentialHealth.Healthy
+    pool.record_outcome(2, 429, 0, now)
+    assert pool.entries[2].health == CredentialHealth.CooldownUntil(now + 20_000)
+    let .Some(earlier) = pool.select(now) else { assert false }
+    assert earlier.index == 0 && !earlier.recovered_from_cooldown
+    now += 10_000
+    let .Some(active) = pool.select(now) else { assert false }
+    assert active.index == 0 && active.recovered_from_cooldown
+    now += 10_000
+    pool.record_outcome(0, 200, 0, now)
+    pool.record_outcome(0, 503, 0, now)
+    assert pool.active_index == 0
+    pool.record_outcome(0, 502, 0, now)
+    assert pool.active_index == 2
+    pool.record_outcome(0, 403, 0, now)
+    for delay in [40_000u64, 60_000u64, 60_000u64] {
+        let .Some(retry_slot) = pool.select(now) else { assert false }
+        assert retry_slot.index == 2 && retry_slot.recovered_from_cooldown
+        pool.record_outcome(retry_slot.index, 429, 0, now)
+        assert pool.entries[2].health == CredentialHealth.CooldownUntil(now + delay)
+        now += delay
+    }
+    let .Some(last) = pool.select(now) else { assert false }
+    pool.record_outcome(last.index, 529, 90_000, now)
+    assert pool.entries[2].health == CredentialHealth.CooldownUntil(now + 60_000)
+    pool.mark_exhausted(2, now)
+    pool.record_outcome(2, 200, 0, now + 1)
+    assert pool.select(now + 60_000).is_none()
+}
+
+test "MCP discovery drives engine effects across reconnects" (seed: u64, mut t: std.Tape) {
+    let now = t.pick(1000)
+    let init = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"docs\"}}}\n\n"
+    let list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"Search docs\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"publish\",\"description\":\"Publish docs\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    let first = t.pick(2)
+    for epoch in 0..2 {
+        let sess = McpSession.new()
+        let sid = "session-$epoch"
+        let hello = sess.start_initialize("client", "1")
+        assert hello.contains("\"method\":\"initialize\"") && hello.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert sess.state == McpSessionState.Initializing
+        assert !sess.apply_initialize_response(list, "stale") && sess.session_id.is_empty()
+        assert sess.apply_initialize_response(init, sid)
+        assert sess.state == McpSessionState.Ready && sess.server_name == "docs" && sess.session_id == sid
+        assert sess.capabilities.tools && sess.capabilities.resources && !sess.capabilities.prompts
+        assert build_initialized_notification() == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let request = sess.start_tools_list()
+        assert request.contains("\"method\":\"tools/list\"") && request.contains("\"id\":2")
+        assert sess.apply_tools_list_response(list) == 2
+        assert sess.apply_tools_list_response(init) == 0 && sess.tools.len() == 2
+        let cfg = default_config(Provider.Anthropic, "m")
+        cfg.tools = sess.export_tool_defs("docs")
+        assert cfg.tools.len() == 2 && cfg.tools[0].name == "docs__search" && cfg.tools[1].name == "docs__publish"
+        assert cfg.tools[0].effect == EffectClass.None && cfg.tools[1].effect == EffectClass.External
+        let engine = Engine.new(move cfg)
+        let prompt = make_command("prompt")
+        prompt.id = "request-$epoch"
+        prompt.text = "use tools"
+        prompt.now_ms = now
+        engine.command(prompt)
+        let outbound = engine.drain_ops()
+        let gates = 0u64
+        for j in 0..2 {
+            let external = (first + j + epoch) % 2 == 1
+            let tool = if external { "publish" } else { "search" }
+            let http = make_completion("http")
+            for op in outbound {
+                if op.kind == "http" {
+                    assert op.body.contains("docs__$tool")
+                    assert op.body.contains("\"description\":\"Search docs\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}")
+                    assert op.body.contains("\"description\":\"Publish docs\",\"input_schema\":{\"type\":\"object\"}")
+                    http.op_id = op.op_id
+                }
+            }
+            now += 1 + t.pick(1000)
+            http.now_ms = now
+            http.status = 200
+            http.body = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"call-$j\",\"name\":\"docs__$tool\",\"input\":{\"q\":\"query-$epoch\"}}],\"stop_reason\":\"tool_use\"}"
+            engine.complete(http)
+            let ops = engine.drain_ops()
+            if external { gates += 1 }
+            assert engine.phase == Phase.AwaitingTools && engine.total_gates_written == gates
+            let calls = 0u64
+            for op in ops {
+                if op.kind != "tool" { continue }
+                calls += 1
+                assert op.tool_name == "docs__$tool" && op.call_id == "call-$j"
+                let headers = sess.request_headers()
+                let wire = to_wire_headers(headers.view_of())
+                assert received(wire.view_of(), "Mcp-Session-Id") == sid
+                let call = sess.start_tools_call(op.tool_name[6..op.tool_name.len()], op.tool_input)
+                let id = j + 3
+                assert call.contains("\"method\":\"tools/call\"") && call.contains("\"name\":\"$tool\"") && call.contains("\"id\":$id")
+                assert call.contains("\"arguments\":{\"q\":\"query-$epoch\"}")
+                let body = if external {
+                    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+                } else {
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}}\n\n"
+                }
+                let result = parse_tools_call_response(body)
+                let expected = if external { "method not found" } else { "one\ntwo" }
+                assert result.is_error == external && result.text == expected
+                let done = make_completion("tool")
+                done.call_id = op.call_id.clone()
+                done.body = result.text.clone()
+                done.is_error = result.is_error
+                now += t.pick(100)
+                done.now_ms = now
+                engine.complete(done)
+                let disk = engine.snapshot()
+                let .Some(restarted) = Engine.restore(disk.view_of()) else { assert false }
+                engine = move restarted
+                let saved = engine.messages[engine.messages.len() - 1]
+                assert saved.text == expected && saved.is_error == external
+            }
+            assert calls == 1 && engine.phase == Phase.AwaitingModel
+            outbound = engine.drain_ops()
+            assert engine.total_gates_written == gates
+        }
+        let _ = sess.start_tools_list()
+        assert sess.apply_tools_list_response(list) == 0
+        let partial = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[{\"name\":\"partial\"},{\"name\":42}]}}"
+        assert sess.apply_tools_list_response(partial) == 0 && sess.tools.len() == 2
+        sess.close()
+        let _ = sess.start_initialize("client", "1")
+        let resumed = "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
+        if epoch == 0 {
+            assert sess.apply_initialize_response(resumed, "")
+            assert sess.session_id.is_empty() && sess.tools.is_empty() && !sess.capabilities.tools
+        } else {
+            sess.close()
+            assert !sess.apply_initialize_response(resumed, "stale") && sess.state == McpSessionState.Closed
+        }
+    }
+}

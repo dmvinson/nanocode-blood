@@ -1,0 +1,133 @@
+namespace relay.kernel
+
+// One bot and one tool. Cross catalog changes with every stored grant
+// (including legacy rows), request state and owner response. No transport.
+test "catalog and approval authority" {
+    let tools: [McpTool; 3] = [.Missing, .ReadOnly, .Writable]
+    let grants: [Option<McpMode>; 5] = [.None, .Some(.Off), .Some(.Ask), .Some(.Auto), .Some(.Invalid)]
+    let requests: [Option<relay.domain.ApprovalStatus>; 8] = [.None, .Some(.Pending), .Some(.Running), .Some(.Rejected),
+        .Some(.Invalidated), .Some(.Uncertain), .Some(.Completed), .Some(.Failed)]
+    let decisions: [Option<bool>; 3] = [.None, .Some(false), .Some(true)]
+    let changes = 0u64
+    let admissions = 0u64
+    for known in [false, true] {
+        for tool in 0..tools.len() {
+            for g in 0..grants.len() {
+                let access = McpAccess { knownBot: known, tool: tools[tool], current: grants[g] }
+                let modes = ["off", "ask", "auto", "unknown"]
+                let allowed = [true, true, tool == 1, false]
+                for m in 0..modes.len() {
+                    let valid = known && tool != 0 && allowed[m]
+                    match mcp_change(access, mcp_mode(modes[m])) {
+                        .Invalid => { assert !valid },
+                        .Unchanged => { assert valid && g == m + 1 },
+                        .Remove => { assert valid && g != 1 && m == 0 },
+                        .Set => { assert valid && g != m + 1 && m != 0 },
+                    }
+                    changes += 1
+                }
+                // Legacy non-auto modes still ask. A closed request stays
+                // closed even if the catalog or grant has since disappeared.
+                let enabled = known && tool != 0 && g != 0 && (g != 3 || tool == 1)
+                let next: [relay.domain.ApprovalStatus; 3] = [if g == 3 { .Uncertain } else { .Pending }, .Rejected, .Uncertain]
+                for r in 0..requests.len() {
+                    for d in 0..decisions.len() {
+                        match mcp_admit(access, requests[r], decisions[d]) {
+                            .NotPending => { assert r != 1 },
+                            .Denied => { assert r == 1 && !enabled },
+                            .Accept(marker) => { assert r == 1 && enabled && marker == next[d] },
+                        }
+                        admissions += 1
+                    }
+                }
+            }
+        }
+    }
+    let _ = dbg("grant changes=$changes admissions=$admissions")
+}
+
+// Generate model IDs from a small grammar. The two punctuation positions
+// differ: a suffix may contain ._- but none can begin a model ID.
+test "routing, persisted continuations and tool budgets" {
+    let prefixes = ["", "zen:", "anthropic:", "chatgpt:", "other:"]
+    let providers: [Provider; 3] = [.ChatGPT, .Zen, .Claude]
+    let alphabet = ["a", "Z", "0", ".", "_", "-", ":", " ", "é", ""]
+    let routes = 0u64
+    for p in 0..prefixes.len() {
+        for first in alphabet {
+            for last in alphabet {
+                if first.is_empty() && !last.is_empty() { continue }
+                let id = "$first$last"
+                let valid = p < providers.len() && !first.is_empty() && "aZ0".contains(first) &&
+                    (last.is_empty() || "aZ0._-".contains(last))
+                match provider_model("${prefixes[p]}$id") {
+                    .Ready { account, model } => { assert valid && account == providers[p] && model == id },
+                    .InvalidModel => { assert !valid },
+                    .InvalidResume => { assert false },
+                }
+                routes += 1
+            }
+        }
+    }
+
+    // Persist each prefix of a tool ledger, then resume after a bot edit.
+    // Legacy checkpoints have no provider and cannot switch accounts.
+    let resumes = 0u64
+    let calls = 0u64
+    for history in [false, true] {
+        let tool = ProviderGrant { key: "tool", connection_id: if history { "relay:history" } else { "notes" },
+            name: "read", connection: "", description: "", schema: "{}" }
+        let limit = if history { 12u64 } else { 6u64 }
+        let ledger = Vec.new<str>()
+        for n in 0..14 {
+            if !history {
+                for pinned in [false, true] {
+                    for qualified in [false, true] {
+                        for pending in [false, true] {
+                            for result in [false, true] {
+                                let saved = ProviderTurn { aliases: [], history: [], seen: ledger.clone(),
+                                    model: if pinned { .Some("zen:old") } else { .None }, pending: if pending { .Some("call") } else { .None } }
+                                let input = std.json.decode<ProviderInput>("{}")?
+                                input.model = if qualified { "anthropic:new" } else { "new" }
+                                input.continuation = .Some(std.json.encode(saved))
+                                if result { input.toolResult = .Some("ok") }
+                                let turn = ProviderTurn { aliases: [], history: [], seen: [] }
+                                let compatible = pinned || !qualified
+                                let ready = pending && result && n <= 6
+                                match provider_route(mut turn, input, []) {
+                                    .InvalidModel => { assert !compatible },
+                                    .InvalidResume => { assert compatible && !ready },
+                                    .Ready { account, model } => {
+                                        assert compatible && ready && turn.pending.is_none() && turn.history.len() == 1
+                                        assert account == (if pinned { Provider.Zen } else { Provider.ChatGPT })
+                                        assert model == (if pinned { "old" } else { "new" })
+                                    },
+                                }
+                                resumes += 1
+                            }
+                        }
+                    }
+                }
+            }
+            // Branch from the same ledger for a new call and a duplicate.
+            // Over-limit inputs represent longer ledgers from older workers.
+            for arg in ["$n", "0"] {
+                let seen = ledger.clone()
+                let key = "[\"tool\",\"$arg\"]"
+                let fresh = !ledger.contains(key)
+                match provider_record(mut seen, tool, .Str(arg.clone())) {
+                    .Limit => { assert n >= limit },
+                    .Duplicate => { assert n < limit && !fresh },
+                    .Allow => { assert n < limit && fresh },
+                }
+                let expected = ledger.clone()
+                if n < limit && fresh { expected.push(key.clone()) }
+                assert seen == expected
+                calls += 1
+                if n == 0 { break }
+            }
+            ledger.push("[\"tool\",\"$n\"]")
+        }
+    }
+    let _ = dbg("model routes=$routes continuations=$resumes calls=$calls")
+}

@@ -107,7 +107,7 @@ priv fn transport(req: TransportInput) -> TransportEffect {
             let path = if req.mcp { "/api/mcp" } else if req.command { "/api/command" }
                 else if req.current >= 0 { "/api/state?since=${req.current}" } else { "/api/state" }
             TransportEffect { effect: TransportCapability.Request, path: path, exclusive: exclusive, chat: chat,
-                checkCredential: req.apple && req.command && (chat || req.op == "run.reassign" || req.op == "approval.decide"),
+                checkCredential: req.apple && req.command && (chat || req.op == "run.reassign"),
                 ms: if req.mcp { 90000 } else { 20000 } }
         },
         .Response | .Failure => {

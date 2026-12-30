@@ -21,9 +21,7 @@ priv struct ProviderTiming {
 
 @derive(std.Json)
 priv struct ProviderApproval {
-    requestId: str, continuation: str,
-    @std.Json(omit_empty: true) step: Option<i32> = .None,
-    @std.Json(omit_empty: true) r#type: str = "",
+    requestId: str, continuation: str, step: i32,
 }
 
 @derive(std.Json)
@@ -34,7 +32,7 @@ priv struct ProviderOutput {
 }
 
 priv struct ProviderRun {
-    assignment: i32, signal: i32, events: i32, output: ProviderOutput,
+    assignment: i32, signal: i32, output: ProviderOutput,
     step: i32, content: str = "", updated: f64 = 0.0, stale: bool = false,
     escaped: str = "", escaped_step: str = "",
     child: bool = false,
@@ -65,18 +63,10 @@ priv fn run_cancel() -> i32 needs { Values, StorageWrite, ActorState, Schedule, 
     Schedule.wait_alarm_delete()
 }
 
-@export("relay_stream")
-pub fn relay_stream(input: i32, signal: i32, events: i32) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
-    match provider_stream(input, signal, obj(), events) {
-        .Halt { status } => status,
-        .Generated { wire } => parse(wire),
-    }
-}
+priv enum ProviderGeneration { Halt, Generated { wire: str } }
 
-priv enum ProviderGeneration { Halt { status: i32 }, Generated { wire: str } }
-
-priv fn provider_stream(raw: i32, signal: i32, a: i32, events: i32) -> ProviderGeneration needs { Values, Clock, Network, Environment, Dispatch, Streams } {
-    let run = ProviderRun { assignment: a, signal, events, output: ProviderOutput { timing: ProviderTiming { start: now() } },
+priv fn provider_stream(raw: i32, signal: i32, a: i32) -> ProviderGeneration needs { Values, Clock, Network, Environment, Dispatch, Streams } {
+    let run = ProviderRun { assignment: a, signal, output: ProviderOutput { timing: ProviderTiming { start: now() } },
         step: if yes(get(a, "step")) { num(get(a, "step")) } else { 0 } }
     let decoded: Option<ProviderInput> = try { .Some(std.json.decode<ProviderInput>(json(raw))?) } catch { std.json.Bad { .. } => .None }
     let result = if yes(Streams.sync_aborted(signal)) { host_error("Aborted") }
@@ -84,9 +74,8 @@ priv fn provider_stream(raw: i32, signal: i32, a: i32, events: i32) -> ProviderG
             if env("RELAY_FIXTURES") == "1" { provider_fixture(mut run, input) }
             else { provider_account(mut run, input) }
         } else { host_error("Invalid resume") }
-    if run.stale { return .Halt { status: 0 } }
+    if run.stale { return .Halt }
     if result < 0 {
-        if events > 1 { return .Halt { status: result } }
         run.output.failed = true
         run.output.pack = false
         run.output.timing.connect = .Some(run.reconnect.is_some())
@@ -135,13 +124,6 @@ priv fn provider_delta(mut run: ProviderRun, value: str, pack: bool = false, utf
         provider_append(mut run.output.text, mut run.escaped, value, raw)
         provider_append(mut run.content, mut run.escaped_step, value, raw)
     }
-    if run.events > 1 {
-        let event = obj()
-        setstr(event, "type", if pack { "pack.create" } else { "delta" })
-        if !pack { put(event, "text", if utf16 == 0 { js(value) } else { utf16 }) }
-        Values.push(run.events, event)
-        return 0
-    }
     if now() - run.updated >= 200.0 {
         let snapshot = if run.escaped.is_empty() { js(run.output.text) } else { parse("\"${run.escaped}\"") }
         let ok = rpc("WORKSPACES", "owner", "progress", [run.assignment, snapshot])
@@ -174,14 +156,7 @@ priv fn provider_approval(mut run: ProviderRun, tool: ProviderGrant, id: str, re
         let result = provider_delta(mut run, "Review ${tool.name} in Approvals before it runs.")
         if result < 0 { return result }
     }
-    let approval = ProviderApproval { requestId: id.clone(), continuation: resume.clone() }
-    if run.events > 1 {
-        approval.r#type = "approval"
-        Values.push(run.events, host_json(approval))
-    } else {
-        approval.step = .Some(run.step)
-        run.output.approval = .Some(move approval)
-    }
+    run.output.approval = .Some(ProviderApproval { requestId: id.clone(), continuation: resume.clone(), step: run.step })
     0
 }
 

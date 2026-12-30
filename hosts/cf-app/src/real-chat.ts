@@ -3,16 +3,13 @@ import type { SqlHost } from "../../ts/Contracts.ts";
 import type { NanocodeWasm } from "../../ts/index.ts";
 import { memoryCas } from "../../cloudflare/Cas.ts";
 import {
-  createWasmWorkspaceFs,
+  createSqlWorkspaceFs,
   runCodeModeCell,
   runWorkspaceBash,
   type WorkerLoaderLike,
 } from "../../cloudflare/LoaderCells.ts";
 import {
-  VFS_STATE_SLOT,
   VALUE_LIMIT_BYTES,
-  readBlobWithSpill,
-  writeBlobWithSpill,
   writeGateWithSpill,
 } from "../../cloudflare/Sql.ts";
 import { createPlanAccount } from "./plans-store.ts";
@@ -307,16 +304,7 @@ async function executeRealTool(
   }
 
   const cas = memoryCas();
-  let vfsState = readBlobWithSpill(ctx.sql, VFS_STATE_SLOT);
-  const vfsFs = createWasmWorkspaceFs({
-    vfs: (s, cmd) => ctx.wasm.vfs(s, cmd),
-    getState: () => vfsState,
-    setState: (next) => {
-      vfsState = next;
-      writeBlobWithSpill(ctx.sql, VFS_STATE_SLOT, next, { valueLimit: VALUE_LIMIT_BYTES });
-    },
-    cas,
-  });
+  const vfsFs = createSqlWorkspaceFs(ctx.wasm, ctx.sql);
 
   const runDirect = async (name: string, args: Record<string, unknown>): Promise<string> => {
     if (name === "liquid_inspect") {
@@ -397,8 +385,8 @@ async function executeRealTool(
     }
     if (name === "Glob") {
       const prefix = normalizePath(String(args.prefix ?? args.pattern ?? ""));
-      const r = await vfsFs.list(prefix);
-      const entries = (r.entries ?? []).map((e) => (typeof e === "string" ? e : e.path));
+      const r = await vfsFs.command!({ kind: "list", prefix });
+      const entries = Array.isArray(r.paths) ? r.paths : [];
       return entries.length ? entries.join("\n") : "(workspace is empty)";
     }
     if (name === "Grep") {

@@ -47,7 +47,7 @@ pub fn builtin_tool_defs() -> Vec<nanocode.ToolDef> {
 
 priv fn field_str(json: str, key: str) -> str {
     let bytes = std.bytes.of_str(json)
-    try { std.json.Cursor.new(bytes.view_of()).str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+    (try std.json.Cursor.new(bytes.view_of()).str_or(key, "")).ok() ?? ""
 }
 
 priv fn field_u64(json: str, key: str) -> u64 {
@@ -55,11 +55,7 @@ priv fn field_u64(json: str, key: str) -> u64 {
     try { std.json.Cursor.new(bytes.view_of()).u64_or(key, 0)? } catch { std.json.Bad { .. } => 0 }
 }
 
-pub fn run_native_tool(
-    name: str,
-    input_json: str,
-    mut store: GateStore,
-) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+pub fn run_tool_no_sqlite(name: str, input_json: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
     if name == "Read" {
         let p = field_str(input_json, "file_path")
         if p.is_empty() { return ("missing file_path", true) }
@@ -112,7 +108,19 @@ pub fn run_native_tool(
             },
             std.sys.IoError { .. } => ("failed to spawn /bin/sh", true),
         }
-    } else if name == "threads_search" {
+    } else if name == "threads_search" || name == "threads_read" {
+        ("$name requires --store sqlite", true)
+    } else {
+        ("unknown tool: $name", true)
+    }
+}
+
+pub fn run_native_tool(
+    name: str,
+    input_json: str,
+    mut store: GateStore,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+    if name == "threads_search" {
         let q = field_str(input_json, "query")
         let lim = field_u64(input_json, "limit")
         try {
@@ -130,6 +138,6 @@ pub fn run_native_tool(
             err => ("sqlite read error: $err", true),
         }
     } else {
-        ("unknown tool: $name", true)
+        run_tool_no_sqlite(name, input_json)
     }
 }

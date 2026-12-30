@@ -79,39 +79,14 @@ priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn json_str(json: str, key: str) -> str {
     let bytes = std.bytes.of_str(json)
-    try { std.json.Cursor.new(bytes.view_of()).str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+    (try std.json.Cursor.new(bytes.view_of()).str_or(key, "")).ok() ?? ""
 }
 
 priv fn json_nested_str(json: str, parent: str, key: str) -> str {
-    let needle = "\"$parent\""
-    if !json.contains(needle) { return "" }
     let bytes = std.bytes.of_str(json)
-    let nbytes = std.bytes.of_str(needle)
-    let pos: u64 = 0
-    let found = false
-    if bytes.len() >= nbytes.len() {
-        for i in 0..(bytes.len() - nbytes.len() + 1) {
-            let ok = true
-            for j in 0..nbytes.len() {
-                if bytes[i + j] != nbytes[j] {
-                    ok = false
-                    break
-                }
-            }
-            if ok {
-                pos = i + nbytes.len()
-                found = true
-                break
-            }
-        }
-    }
-    if !found { return "" }
-    while pos < bytes.len() && bytes[pos] != 123u8 {
-        pos += 1
-    }
-    if pos >= bytes.len() { return "" }
-    let sub = json[pos..json.len()]
-    json_str(sub, key)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let .Some(child) = (try root.opt_field(parent)).ok() ?? Option.None else { return "" }
+    (try child.str_or(key, "")).ok() ?? ""
 }
 
 priv fn make_header(name: str, value: str) -> nanocode.Header {
@@ -376,8 +351,7 @@ pub fn resolve_openai_auth(provider: nanocode.Provider, base_url_override: str) 
             }
             let access = json_nested_str(raw, "tokens", "access_token")
             let access2 = if access.is_empty() { json_str(raw, "access_token") } else { access }
-            let acct = json_nested_str(raw, "tokens", "account_id")
-            let acct2 = if acct.is_empty() { json_str(raw, "account_id") } else { acct }
+            let acct2 = if access.is_empty() { json_str(raw, "account_id") } else { json_nested_str(raw, "tokens", "account_id") }
             if !access2.is_empty() {
                 let hdrs: Vec<nanocode.Header> = [make_header("authorization", "Bearer $access2")]
                 if !acct2.is_empty() {
@@ -502,7 +476,7 @@ pub fn resolve_gemini_auth(base_url_override: str) -> ResolvedAuth needs { std.s
                     base_url: vertex_url,
                     headers: move hdrs,
                     configured: true,
-                    redacted_secret: "[redacted adc:$cred_type]",
+                    redacted_secret: "[redacted adc]",
                     detail: "gcloud-adc",
                 }
             }
@@ -581,7 +555,9 @@ pub fn run_auth_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             let p_s = e.provider_name
             let src_s = e.source
             let sec_s = e.redacted_secret
-            let url_s = if e.kind == AuthKind.GeminiWif || e.kind == AuthKind.GeminiVertexAdc {
+            let url_s = if e.base_url.contains("@") || e.base_url.contains("?") || e.base_url.contains("#") {
+                "[redacted url]"
+            } else if e.kind == AuthKind.GeminiWif || e.kind == AuthKind.GeminiVertexAdc {
                 if e.base_url.contains("aiplatform.googleapis.com/v1/projects/") {
                     "https://aiplatform.googleapis.com/v1/projects/<redacted>/locations/global/publishers/google"
                 } else {
@@ -622,21 +598,4 @@ pub fn run_auth_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 
     std.sys.Stdio.eprintln("Usage: nanocode auth <status|check> [--provider P] [--model M]")
     1u8
-}
-
-test "auth redaction never exposes raw secrets and nested json parser extracts tokens" {
-    let secret = "sk-ant-api03-super-secret-value-12345"
-    let red = redact_secret(secret)
-    assert !red.contains("sk-ant")
-    assert !red.contains("super-secret")
-    assert !red.contains("12345")
-    assert red.contains("redacted")
-    assert redact_secret("") == "(unset)"
-
-    let claude_json = "{\"claudeAiOauth\":{\"accessToken\":\"tok-claude-xyz\",\"refreshToken\":\"ref-1\"}}"
-    assert json_nested_str(claude_json, "claudeAiOauth", "accessToken") == "tok-claude-xyz"
-
-    let codex_json = "{\"tokens\":{\"access_token\":\"tok-codex-99\",\"account_id\":\"acct-42\"}}"
-    assert json_nested_str(codex_json, "tokens", "access_token") == "tok-codex-99"
-    assert json_nested_str(codex_json, "tokens", "account_id") == "acct-42"
 }

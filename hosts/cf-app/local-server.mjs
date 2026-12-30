@@ -82,6 +82,7 @@ function createNodeDoState(name) {
 export function createLocalServer(opts = {}) {
   const { mainMod, resumeMod, mainBytes, resumeBytes, mainGzip, resumeGzip } = loadWasm();
   const doInstances = new Map();
+  const states = new Map();
 
   const publicDir = fileURLToPath(new URL("./public/", import.meta.url));
   const mimeTypes = {
@@ -125,7 +126,8 @@ export function createLocalServer(opts = {}) {
         const key = String(id);
         let inst = doInstances.get(key);
         if (!inst) {
-          inst = new NanocodeAgentDO(createNodeDoState(key), env);
+          if (!states.has(key)) states.set(key, createNodeDoState(key));
+          inst = new NanocodeAgentDO(states.get(key), env);
           doInstances.set(key, inst);
         }
         return inst;
@@ -168,7 +170,7 @@ export function createLocalServer(opts = {}) {
     }
   });
 
-  return { server, env };
+  return { server, env, states, evict: () => doInstances.clear() };
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];

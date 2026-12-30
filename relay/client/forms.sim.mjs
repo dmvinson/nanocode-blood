@@ -1,105 +1,153 @@
 import assert from 'node:assert/strict'
+import { connect } from './commands.sim.mjs'
 
-export function journey(step, view) {
-  const bots = ['scout', 'writer']
-  const state = {
-    revision: 1, bots: bots.map(id => ({ id, name: id })),
-    threads: [{ id: 'scout', name: 'Scout', botIds: ['scout'] }],
-    messages: [], runs: [], pack: [{ id: 'bag', label: 'Bag', done: true }],
-    camps: [], campId: '', expenses: [], note: 'old', memories: [],
-    approvals: [{ id: 'a', text: 'sample', status: 'pending' }], mcp: { fixtures: true },
+export async function journey(step, view, world, seed) {
+  let state = await world.request('state'), thread = 'scout', connection = '', tool = ''
+  const screen = page => view({ state, page, thread, connection, tool })
+  function row(page, type, select = () => true) {
+    const found = screen(page).rows.find(r => r.action.type === type && select(r))
+    assert.ok(found, `${page} must offer ${type}`)
+    const { kind, action, selected, recipients, detail } = found
+    return { kind, action, selected, recipients, detail }
   }
-  function row(page, kind, thread = 'scout') {
-    const { action, selected, recipients, detail } = view({ state, page, thread }).rows.find(r => r.kind === kind)
-    return { action, kind, selected, recipients, detail }
+  function submit(input, want = 'request') {
+    const result = step({ event: 'submit', ...input }, want)
+    if (want === 'none') assert.equal(result.command, undefined)
+    else assert.equal(result.command.type, input.kind === 'profile' ? 'bot.update' : input.action.type)
+    return result
   }
-  const submit = (input, effect) => step({ event: 'submit', ...input }, effect)
-  const group = { ...row('new', 'group'), bots, text: 'Team' }
+  async function apply(input, want = 'request', attachment) {
+    const { command } = submit(input, want)
+    if (want === 'mcp') {
+      await world.request('mcp', command)
+      state = await world.request('state')
+    } else if (want === 'send') {
+      const send = { ...command, clientId: world.uuid(), attachment }
+      // Lose the reply to one send, then retry against the reopened workspace.
+      if (!!attachment === odd) {
+        await world.request('command', send)
+        await world.restart()
+      }
+      state = await world.request('command', send)
+      assert.equal(state.messages.filter(m => m.clientId === send.clientId).length, 1)
+    } else state = await world.request('command', command)
+  }
+  async function restart() {
+    await world.restart()
+    const restored = await world.request('state')
+    assert.deepEqual(restored, state)
+    state = restored
+  }
+  const odd = seed % 2 === 1
+  const model = `${odd ? 'zen' : 'anthropic'}:sample-${seed}`
+  const parsed = step({ event: 'model', model })
+  assert.equal(parsed.model, `sample-${seed}`)
+  const bot = { ...row('new', 'bot.create'), provider: parsed.provider, text: `Ada ${seed}` }
+  submit(bot, 'none')
+  await apply({ ...bot, model: parsed.model })
+  const created = screen('new').bots.at(-1)
+  assert.equal(created.model, model)
+  assert.equal(created.name, bot.text)
+  const profile = { kind: 'profile', action: { botId: created.id }, text: `Renamed ${seed}` }
+  await apply(profile)
+  const current = { ...profile, instructions: `Edited ${seed}` }
+  assert.equal(step({ event: 'complete', kind: 'profile', submitted: profile, current, accepted: true }).clear, false)
+  const renamed = screen('new').bots.find(b => b.id === created.id)
+  assert.equal(renamed.name, profile.text)
+  assert.equal(renamed.model, '')
+  assert.equal(renamed.instructions, '')
+
+  const bots = screen('new').bots.map(b => b.id)
+  const rooms = () => state.threads.map(r => r.id)
+  const group = { ...row('new', 'group.create'), bots, text: `Team ${seed}` }
   assert.equal(step({ event: 'ready', ...group }).ready, false)
-  const one = step({ event: 'select', bots, toggle: 'writer' })
-  const both = step({ event: 'select', bots, members: one.members, toggle: 'scout' })
-  assert.deepEqual(both.members, bots)
-  assert.deepEqual(step({ event: 'select', bots, members: both.members, toggle: 'writer' }).members, ['scout'])
-  const created = submit({ ...group, members: [...both.members, 'gone', 'writer'] }, 'request')
-  assert.deepEqual(created.command, { type: 'group.create', name: 'Team', botIds: bots })
-  const opened = step({ event: 'complete', ...group, page: 'new', known: ['scout'], rooms: ['scout', 'team'],
-    accepted: true, submitted: group, current: group })
-  assert.equal(opened.open, 'team')
-  state.threads.push({ id: opened.open, name: 'Team', botIds: created.command.botIds })
-  const compose = row('chat', 'compose', opened.open)
-  const recipient = step({ event: 'select', recipients: compose.recipients, recipient: 'writer' }).recipient
+  let members = []
+  const chosen = bots[seed % (bots.length - 1)]
+  for (const toggle of [created.id, chosen, created.id, created.id]) {
+    const before = new Set(members)
+    members = step({ event: 'select', bots, members, toggle }).members
+    assert.deepEqual(members, bots.filter(id => before.has(id) !== (toggle === id)))
+  }
+  const known = rooms()
+  const submitted = { ...group, members: [...members, 'gone', chosen] }
+  await apply(submitted)
+  const done = step({ event: 'complete', ...group, page: 'new', known, rooms: rooms(), accepted: true,
+    submitted, current: submitted })
+  thread = done.open
+  assert.equal(thread, state.threads.at(-1).id)
+  assert.deepEqual(state.threads.at(-1).botIds, members)
+  const compose = row('chat', 'message.send', r => r.kind === 'compose')
+  assert.deepEqual(compose.recipients, members)
+  const recipient = step({ event: 'select', recipients: compose.recipients, recipient: created.id }).recipient
   submit({ ...compose, recipient, text: '\u2003' }, 'none')
-  assert.deepEqual(submit({ ...compose, recipient, text: ' hi ' }, 'send').command,
-    { type: 'message.send', threadId: 'team', botId: 'writer', text: ' hi ' })
-  // Restore after membership changes. A stale selection must not address a removed bot.
-  state.threads[1].botIds = ['scout']
-  const restored = submit({ ...row('chat', 'compose', 'team'), recipient, attachment: true })
-  assert.equal(restored.command.botId, 'scout')
-  assert.equal(restored.command.text, '')
-  // The Worker accepts at most 16,000 UTF-16 units; a tree is two.
-  for (const text of ['a'.repeat(16000), '🌲'.repeat(8000)]) {
-    assert.equal(submit({ ...compose, text }).command.text, text)
-    const over = submit({ ...compose, text: text + 'a', attachment: true }, 'none')
-    assert.equal(over.notice, 'Message too long')
+  const unit = odd ? '🌲' : 'a'
+  const text = unit.repeat(16000 / unit.length)
+  assert.equal(submit({ ...compose, recipient, text: text + 'a', attachment: true }, 'none').notice, 'Message too long')
+  await apply({ ...compose, recipient, text }, 'send')
+  assert.equal(state.messages.at(-1).text, text)
+  assert.equal(state.runs.at(-1).botId, created.id)
+  // Groups have no edit command. Switch to a room excluding the prior recipient before restoring it.
+  thread = chosen
+  await restart()
+  const restored = row('chat', 'message.send', r => r.kind === 'compose')
+  const file = { name: `plan-${seed}.txt`, type: 'text/plain', data: 'YQ==' }
+  await apply({ ...restored, recipient, attachment: true }, 'send', file)
+  assert.equal(state.messages.at(-1).text, '')
+  assert.equal(state.runs.at(-1).botId, chosen)
+  const mine = r => r.action.botId === chosen
+  await apply({ ...row('memory', 'memory.add', mine), text: `Plan ${seed}` })
+  assert.equal(state.memories.at(-1).botId, chosen)
+
+  state = await connect(world, view)
+  connection = state.mcp.connections[0].id
+  const grant = mode => ({ ...row('inspect', 'grant', mine), mode })
+  tool = 'post_note'
+  // The picker hides auto for writes. A modified request must not grant it either.
+  const write = grant('ask')
+  assert.equal(write.selected, false)
+  await world.request('mcp', { ...write.action, mode: 'auto' }, 400)
+  await restart()
+  await apply(grant('ask'), 'mcp')
+  const call = row('inspect', 'call', mine)
+  submit({ ...call, busy: true, text: call.detail }, 'none')
+  assert.equal(submit({ ...call, text: '\u3000' }, 'none').notice, '')
+  for (const text of ['null', '[]', '{', 'true', '{}x']) {
+    assert.equal(step({ event: 'ready', ...call, text }).ready, true)
+    assert.equal(submit({ ...call, text }, 'none').notice, 'Arguments must be a JSON object.')
   }
-  const starter = row('chat', 'button')
-  assert.deepEqual(submit(starter).command, starter.action)
-  assert.equal(submit(starter).effect, 'send')
-
-  const cost = { ...row('expenses', 'cost'), text: 'Fuel', clientId: 'first', amount: '12.50' }
-  for (const amount of ['0', '-1', '1e999', 'NaN', '5x']) assert.equal(submit({ ...cost, amount }).effect, 'none')
-  const previous = submit(cost).command
-  assert.deepEqual(previous, { type: 'expense.add', label: 'Fuel', clientId: 'first', cost: 12.5 })
-  const completion = { ...cost, event: 'complete', currentId: 'first', unchanged: true }
-  assert.equal(step({ ...completion, accepted: false }).retire, false)
-  const retry = { ...cost, amount: '12.5', clientId: 'second', previous }
-  assert.deepEqual(submit(retry).command, previous)
-  assert.equal(submit({ ...retry, amount: '12.51' }).command.clientId, 'second')
-  assert.equal(step({ ...completion, accepted: true, currentId: 'second' }).clear, false)
-  const edited = step({ ...completion, accepted: true, unchanged: false })
-  assert.ok(edited.retire && !edited.clear)
-  assert.equal(step({ ...completion, accepted: true }).reset, true)
-  const pack = { ...row('pack', 'input'), text: 'é', clientId: 'pack' }
-  const item = submit(pack).command
-  assert.deepEqual(item, { type: 'pack.add', label: 'é', clientId: 'pack' })
-  assert.equal(submit({ ...pack, text: 'e\u0301', previous: item, clientId: 'new' }).command.clientId, 'new')
-  assert.equal(submit(row('pack', 'check')).command.done, false)
-  assert.equal(submit(row('notes', 'editor')).command.text, '')
-  assert.equal(submit({ ...row('memory', 'input'), text: 'sample' }).command.botId, 'scout')
-
-  const parsed = step({ event: 'model', model: 'anthropic:sample' })
-  assert.equal(parsed.model, 'sample')
-  assert.equal(parsed.provider, 'anthropic:')
-  const bot = { ...row('new', 'input'), provider: parsed.provider, text: 'Ada' }
-  assert.equal(submit(bot).effect, 'none')
-  assert.equal(submit({ ...bot, model: parsed.model }).command.model, 'anthropic:sample')
-  const profile = { kind: 'profile', action: { botId: 'writer' }, text: 'Renamed' }
-  assert.deepEqual(submit(profile).command, { type: 'bot.update', ...profile.action, name: 'Renamed', instructions: '', model: '' })
-  assert.equal(step({ event: 'complete', kind: 'profile', accepted: true, submitted: profile,
-    current: { ...profile, instructions: 'edited' } }).clear, false)
-
-  assert.deepEqual(submit(row('connections', 'fixture')).command, { type: 'connect', name: 'Demo tools', target: { type: 'fixture' } })
-  const action = { type: 'grant', connectionId: 'demo', tool: 'sample', botId: 'writer' }
-  const grant = { kind: 'grant', action, mode: 'auto' }
-  assert.equal(submit(grant).effect, 'none')
-  assert.equal(submit({ ...grant, selected: true }).command.mode, 'auto')
-  const call = { kind: 'call', action: { ...action, type: 'call' } }
-  assert.equal(submit({ ...call, text: '\u3000' }).notice, '')
-  assert.equal(submit({ ...call, text: '{}', busy: true }).effect, 'none')
-  assert.deepEqual(submit({ ...call, text: '{}' }).command.args, {})
-  assert.equal(step({ event: 'ready', ...call, text: '[]' }).ready, true)
-  assert.equal(submit({ ...call, text: '[]' }).notice, 'Arguments must be a JSON object.')
-  for (const text of ['null', '[]', '{', 'true', '{}x']) assert.equal(submit({ ...call, text }).effect, 'none')
-  const args = { nested: [false, 0, null, { value: 'sample' }] }
-  assert.deepEqual(submit({ ...call, text: JSON.stringify(args) }).command.args, args)
-  for (const approve of [true, false]) {
-    for (const decision of [{ type: 'decide', requestId: 'request' }, { type: 'approval.decide', approvalId: 'a' }]) {
-      const result = submit({ action: { ...decision, approve } })
-      assert.equal(result.effect, decision.type === 'decide' ? 'mcp' : 'request')
-      assert.equal(result.command.approve, approve)
-    }
+  // The form preserves arbitrary JSON objects; only the Worker enforces the tool schema.
+  for (const args of [{}, { nested: [false, 0, null, { value: seed }] }]) {
+    const { command } = submit({ ...call, text: JSON.stringify(args) }, 'mcp')
+    assert.deepEqual(command.args, args)
+    await world.request('mcp', command, 400)
+    assert.deepEqual((await world.request('state')).mcp.requests, state.mcp.requests)
   }
-  const disconnect = { kind: 'mcp', action: { type: 'disconnect', connectionId: 'demo' } }
+  // A permission change must invalidate the old approval, even after restoring the grant.
+  const outcomes = odd ? ['completed', 'invalidated', 'rejected'] : ['invalidated', 'rejected', 'completed']
+  for (const outcome of outcomes) {
+    const args = { text: outcome === 'completed' ? 'Trip' : `${outcome} ${seed}` }
+    await apply({ ...row('inspect', 'call', mine), text: JSON.stringify(args) }, 'mcp')
+    const pending = state.mcp.requests.at(-1)
+    assert.deepEqual(pending.args, args)
+    assert.equal(pending.status, 'pending')
+    const approve = outcome !== 'rejected'
+    const decision = row('approvals', 'decide', r => r.action.requestId === pending.id && r.action.approve === approve)
+    if (outcome === 'invalidated') {
+      const delayed = submit(decision, 'mcp').command
+      await apply(grant('off'), 'mcp')
+      assert.ok(!screen('inspect').rows.some(r => r.kind === 'call' && mine(r)))
+      await apply(grant('ask'), 'mcp')
+      await world.request('mcp', delayed, 400)
+    } else await apply(decision, 'mcp')
+    await restart()
+    assert.equal(state.mcp.requests.find(r => r.id === pending.id).status, outcome)
+    assert.ok(!screen('approvals').rows.some(r => r.action.requestId === pending.id))
+  }
+  tool = ''
+  const disconnect = row('inspect', 'disconnect')
   submit(disconnect, 'confirm')
-  submit({ ...disconnect, confirmed: true }, 'mcp')
+  assert.equal((await world.request('state')).mcp.connections.length, 1)
+  await apply({ ...disconnect, confirmed: true }, 'mcp')
+  await restart()
+  assert.equal(state.mcp.connections.length, 0)
 }

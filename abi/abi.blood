@@ -42,15 +42,12 @@ priv fn write_pair_out(state: [u8], json_str: str, mut out: [u8], mut needed: u6
     0
 }
 
-priv fn write_ops(ops: Vec<nanocode.HostOp>, mut out: [u8], mut needed: u64) -> i32 {
-    if ops.is_empty() {
-        needed = 2
-        if out.len() < 2 { return -1 }
-        out[0] = 91u8
-        out[1] = 93u8
-        return 0
-    }
-    copy_str_out(std.json.encode(ops), mut out, mut needed)
+// A short buffer leaves the batch pending. Retrying the call or polling
+// delivers that batch without executing the input a second time.
+priv fn take_ops(mut eng: nanocode.Engine, capacity: u64) -> str {
+    let json = std.json.encode(eng.outbox)
+    if json.len() <= capacity { let _ = eng.drain_ops() }
+    json
 }
 
 priv fn phase_name(p: nanocode.Phase) -> str {
@@ -123,12 +120,13 @@ pub fn nc_command(handle: u64, cmd_json: [u8], mut out: [u8], mut needed: u64) -
         std.json.Bad { .. } => Option.None,
     }
     let .Some(cmd) = cmd_opt else { return -2 }
-    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
-        eng.command(cmd)
-        eng.drain_ops()
+    let capacity = out.len()
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, str>(handle) { mut eng =>
+        if eng.outbox.is_empty() { eng.command(cmd) }
+        take_ops(mut eng, capacity)
     }
     let .Some(ops) = ops_opt else { return -3 }
-    write_ops(ops, mut out, mut needed)
+    copy_str_out(ops, mut out, mut needed)
 }
 
 @export("nc_complete")
@@ -140,21 +138,23 @@ pub fn nc_complete(handle: u64, comp_json: [u8], mut out: [u8], mut needed: u64)
         std.json.Bad { .. } => Option.None,
     }
     let .Some(comp) = comp_opt else { return -2 }
-    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
-        eng.complete(comp)
-        eng.drain_ops()
+    let capacity = out.len()
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, str>(handle) { mut eng =>
+        if eng.outbox.is_empty() { eng.complete(comp) }
+        take_ops(mut eng, capacity)
     }
     let .Some(ops) = ops_opt else { return -3 }
-    write_ops(ops, mut out, mut needed)
+    copy_str_out(ops, mut out, mut needed)
 }
 
 @export("nc_poll")
 pub fn nc_poll(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
-    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, Vec<nanocode.HostOp>>(handle) { mut eng =>
-        eng.drain_ops()
+    let capacity = out.len()
+    let ops_opt = std.hot.try_with_box_mut<nanocode.Engine, str>(handle) { mut eng =>
+        take_ops(mut eng, capacity)
     }
     let .Some(ops) = ops_opt else { return -3 }
-    write_ops(ops, mut out, mut needed)
+    copy_str_out(ops, mut out, mut needed)
 }
 
 @export("nc_snapshot")

@@ -26,20 +26,37 @@ test "run protocol: exhaustive conformance and recoverability" {
     let path = Vec.filled<bool>(7 * 7, false)
     let transitions: u64 = 0
     let publications: u64 = 0
+    // Captured with relay_workspace_save at 927a4cda: revision 7, the six
+    // statuses in protocol order, queued attempt "old", then an empty commit.
+    let image = "AAIRBwYAA29sZAIABAAGAAgACgABAQEEcnVucwEABHJ1bnMDb2xkB2VucXVldWUBAAABDHdvcmtzcGFjZS52MRB3b3Jrc3BhY2UuY29tbWl0DnsidXBkYXRlcyI6W119AA=="
+    let legacy = restore_workspace(WsControl { revision: 0, slots: [] }, .Some(image))
+    assert legacy.revision == 8 && legacy.statuses.len() == 6
     for source in 0..7 {
         let status = states[source]
-        if status is .Some(value) {
-            let code = source.to_i32() - 1
-            assert slot_code(value) == code
-            assert slot_status(WsSlot { status: code, queued: "" }) == value
-        }
+        assert ws_status(legacy, source.to_i32() - 1) == status
         path[source * 7 + source] = true
         for event in 0..events.len() {
             for current in 0..2 {
                 let expected: i32 = if current == 0 { -1 } else { protocol[source][event] }
                 let actual = relay.domain.transition(status, events[event], current == 1)
                 assert actual == states[(expected + 1).to_u64()]
-                if actual is .Some(dest) { path[source * 7 + (slot_code(dest) + 1).to_u64()] = true }
+                if actual is .Some(dest) {
+                    // Repair a stale row alongside a move and an overlapping repair.
+                    let actor = legacy.clone()
+                    let index = if source == 0 { 6u64 } else { source - 1 }
+                    let plan = advance_workspace(mut actor, [WsMove { index, action: events[event], attempt: "new" }], [index, 2])
+                    assert plan.writes.len() == 2 && plan.writes.contains(index) && plan.writes.contains(2)
+                    let restored = restore_workspace(WsControl { revision: 0, slots: [] }, .Some(ws_encode(plan.image)))
+                    let durable = restored.graph.read(restored.control)?
+                    assert durable.revision == 9 && durable.slots[index].status == expected
+                    assert restored.statuses == actor.statuses && restored.statuses[index] == dest
+                    let calls = restored.graph.pending_effects()
+                    let kept = if index == 0 { 0u64 } else { 1u64 }
+                    assert calls.len() == kept + (if expected == 0 { 1u64 } else { 0u64 })
+                    if kept == 1 { assert calls[0].pos.port == "old" }
+                    if expected == 0 { assert calls[kept].pos.port == "new" }
+                    path[source * 7 + (durable.slots[index].status + 1).to_u64()] = true
+                }
                 transitions += 1
             }
         }
@@ -129,7 +146,7 @@ test "command effects across receipts, membership and invocation locks" {
                         if scope == 0 { members.push("b") }
                         let thread = if scope == 2 { "a" } else { "group" }
                         let room = relay.domain.Thread { id: thread.clone(), name: "Room", botIds: members }
-                        let prompt = relay.domain.Prompt { threadId: thread, text: "Trip", file: .None }
+                        let prompt = relay.domain.Prompt { threadId: thread.clone(), text: "Trip", file: .None }
                         let command: relay.domain.RunCommand = match kinds[op] {
                             .Send => .Send { clientId: "client", botId: "b", prompt: .Some(prompt.clone()) },
                             .Retry => .Retry { clientId: "client", runId: "run" },
@@ -152,16 +169,32 @@ test "command effects across receipts, membership and invocation locks" {
                         let commit = key == 0 && ((op == 0 && scope == 0) || (op == 1 && (source == 4 || source == 5)) ||
                             (op == 2 && active) || (op == 3 && active && scope != 1))
                         match relay.domain.decide(state, command) {
-                            .Reject(_) => { assert !commit && !replay },
+                            .Reject(reason) => {
+                                assert !commit && !replay
+                                let code: i32 = if key != 0 { 409 } else if op == 0 { 400 } else if source == 0 { 404 }
+                                    else if op == 3 && active && scope == 1 { 403 } else { 409 }
+                                assert reason.status == code
+                            },
                             .Replay(r) => { assert replay && r.wake == (source == 1) && r.replay == "run" },
                             .Commit(change) => {
                                 assert change.action == actions[op]
                                 assert commit && change.wake == (op != 2) && change.clearResume == (op == 3)
                                 assert change.patch.status == (if op == 2 { relay.domain.RunStatus.Cancelled } else { relay.domain.RunStatus.Queued })
-                                assert change.stop.is_empty() == (op == 0)
+                                assert change.stop == (if op == 0 { "" } else { "old" })
+                                assert change.assignment.id == "run" && change.assignment.messageId == "prompt"
+                                assert change.assignment.attempt == (if op == 2 { "old" } else { "new" })
+                                assert change.patch.id == (if op == 0 { "run" } else { "" })
+                                assert change.patch.messageId == (if op == 0 { "prompt" } else { "" })
+                                assert change.patch.threadId == (if op == 0 { thread } else { "" })
+                                assert change.patch.botId == (if op == 0 || op == 3 { "b" } else { "" })
+                                assert change.patch.retryClientId == (if op == 1 { "client" } else { "" })
+                                assert change.patch.text.is_empty()
                                 assert (change.receipt is .Some(_)) == (op < 2)
+                                if change.receipt is .Some(saved) {
+                                    assert saved.runId == "run" && saved.botId == (if op == 0 { "b" } else { "" })
+                                }
                                 if op == 1 || op == 3 {
-                                    assert change.assignment.ledger == "first" && change.assignment.attempt == "new"
+                                    assert change.assignment.ledger == "first"
                                     assert (change.assignment.step ?? 99) == (if op == 3 { 0 } else { 3 })
                                 }
                             },

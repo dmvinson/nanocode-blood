@@ -1,0 +1,331 @@
+namespace nanocode
+
+priv fn chat_answer(text: str) -> str {
+    let encoded = std.json.encode(text)
+    "{\"choices\":[{\"message\":{\"content\":$encoded}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}"
+}
+
+test "engine history: delayed results, changing effects and crash decisions" (seed: u64, mut tape: std.Tape) {
+    let cfg = default_config(Provider.OpenAiChat, "gpt-4o-mini")
+    cfg.tools.push(ToolDef { name: "Act", description: "tool", input_schema_json: "{}", effect: EffectClass.None })
+    let e = Engine.new(move cfg)
+    let fence = make_command("fence")
+    fence.epoch = 2 + tape.pick(8)
+    e.command(fence)
+    let _ = e.drain_ops()
+    let prompt = make_cmd("prompt", "p-$seed", "work", 1)
+    prompt.epoch = fence.epoch
+    e.command(prompt)
+    let first = e.drain_ops()
+    assert count_persist_ops(first.view_of()) == 0
+    let .Some(http) = find_http_op(first.view_of()) else { assert false }
+    let gates: u64 = 0
+    let rounds: u64 = 0
+    let tokens: u64 = 0
+    let keys = Set.new<str>()
+    let dispatched = Set.new<str>()
+    let outcomes: Vec<str> = ["unknown", "not_dispatched", "recovered"]
+    let rotation = tape.pick(3)
+    for step in 0..12u64 {
+        let external = step >= 7 && (step < 10 || tape.pick(2) == 0)
+        e.config.tools[0].effect = if external { EffectClass.External } else { EffectClass.None }
+        let stale = make_cmd("cancel", prompt.id, "", step + 2)
+        stale.epoch = fence.epoch - 1
+        e.command(stale)
+        let denied = e.drain_ops()
+        assert denied.len() == 1 && denied[0].event_type == "fenced" && e.head.epoch == fence.epoch
+        e.command(prompt)
+        let dup = e.drain_ops()
+        assert dup.len() == 1 && dup[0].event_type == "prompt.deduped" && e.queue.is_empty()
+        let usage: u64 = if step == 4 { 25_000 } else { 1 + tape.pick(30) }
+        let a = "a-$step"
+        let b = "b-$step"
+        let body = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"$a\",\"function\":{\"name\":\"Act\"}},{\"id\":\"$b\",\"function\":{\"name\":\"Act\"}}]}}],\"usage\":{\"prompt_tokens\":$usage}}"
+        let response = make_http_comp(http, 200, body, 10 + step)
+        e.complete(response)
+        let ops = e.drain_ops()
+        rounds += 1
+        tokens += usage
+        let persist = external || rounds == 4 || tokens > 25_000
+        if persist { gates += 1; rounds = 0; tokens = 0 }
+        assert e.phase == Phase.AwaitingTools && e.head.last == gates
+        if step == 7 {
+            e.command(make_cmd("yield", "", "", 20))
+            let _ = e.drain_ops()
+            let .Some(resumed) = Engine.restore(e.snapshot().view_of()) else { assert false }
+            e = move resumed
+        }
+        let writes: u64 = 0
+        let calls: u64 = 0
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if op.kind == "persist" {
+                writes += 1
+                assert op.records.len() == 1 && op.gate_seq == gates
+                assert op.records[0].kind == (if external { GateKind.Effect } else { GateKind.AtRisk })
+            } else if op.kind == "tool" {
+                assert !persist || writes == 1
+                assert dispatched.insert(op.call_id.clone())
+                if calls == 0 { assert op.call_id == a } else { assert op.call_id == b }
+                calls += 1
+            }
+        }
+        assert calls == 2 && writes == (if persist { 1u64 } else { 0u64 })
+        if external {
+            assert e.unresolved.len() == 2
+            for i in 0..2u64 {
+                assert e.unresolved[i].key_hex.len() == 32 && keys.insert(e.unresolved[i].key_hex.clone())
+            }
+        }
+        let reverse = tape.pick(2) == 0
+        let early = if reverse { b.clone() } else { a.clone() }
+        let late = if reverse { a.clone() } else { b.clone() }
+        // Providers can reuse a call id in a later round. A delayed host
+        // envelope from before this request cannot settle the new operation.
+        let stale_result = make_tool_comp(early, "old", false, 29 + step)
+        stale_result.op_id = http - 1
+        if step > 0 {
+            e.complete(stale_result)
+            assert e.completed_tools.is_empty()
+        }
+        let first_result = make_tool_comp(early, "first", false, 30 + step)
+        for j in 0..ops.len() {
+            if ops[j].kind == "tool" && ops[j].call_id == early { first_result.op_id = ops[j].op_id }
+        }
+        assert first_result.op_id > http
+        e.complete(first_result)
+        e.complete(make_tool_comp(early, "duplicate", true, 31 + step))
+        assert e.drain_ops().is_empty() && e.completed_tools.len() == 1
+        let outcome = (step + rotation) % 3
+        if external || tape.pick(2) == 0 {
+            let .Some(copy) = Engine.restore(e.snapshot().view_of()) else { assert false }
+            e = move copy
+            e.config.tools[0].effect = if external { EffectClass.None } else { EffectClass.External }
+        }
+        if external {
+            if outcome == 0 && tape.pick(2) == 0 { e.command(make_cmd("alarm", "", "", 60_000)) }
+            else {
+                let rc = make_completion("recover_call")
+                rc.call_id = late.clone()
+                rc.recovery = outcomes[outcome].clone()
+                if outcome == 2 { rc.body = "saved" }
+                e.complete(rc)
+                e.complete(rc)
+            }
+            gates += 1
+        } else { e.complete(make_tool_comp(late, "second", false, 50 + step)) }
+        e.complete(response)
+        e.complete(make_tool_comp(late, "too late", false, 60 + step))
+        let next = e.drain_ops()
+        assert count_persist_ops(next.view_of()) == (if external { 1u64 } else { 0u64 })
+        for i in 0..next.len() { assert next[i].kind != "tool" }
+        let .Some(id) = find_http_op(next.view_of()) else { assert false }
+        http = id
+        assert e.phase == Phase.AwaitingModel && e.head.last == gates && e.unresolved.is_empty()
+        let pos = e.messages.len() - 2
+        assert e.messages[pos].tool_call_id == a && e.messages[pos + 1].tool_call_id == b
+        assert e.messages[if reverse { pos + 1 } else { pos }].text == "first"
+        let result = e.messages[if reverse { pos } else { pos + 1 }]
+        assert result.uncertain == (external && outcome == 0)
+        assert result.is_error == (external && outcome != 2)
+        if !external { assert result.text == "second" }
+        else if outcome == 0 { assert result.text == UNKNOWN_OUTCOME }
+        else if outcome == 1 { assert result.text == "Tool call was not dispatched before host crash." }
+        else { assert result.text == "saved" }
+    }
+    // Built-ins finish synchronously. Interleave one behind a host call,
+    // then keep taking built-in rounds across the next risk threshold.
+    e.config.tools[0].effect = EffectClass.None
+    for j in 0..5u64 {
+        let prefix = if j == 0 { "{\"id\":\"host\",\"function\":{\"name\":\"Act\"}}," } else { "" }
+        let body = "{\"choices\":[{\"message\":{\"tool_calls\":[$prefix{\"id\":\"local-$j\",\"function\":{\"name\":\"list_agents\"}}]}}]}"
+        e.complete(make_http_comp(http, 200, body, 65_000 + j))
+        let ops = e.drain_ops()
+        rounds += 1
+        let risk = rounds == 4
+        if risk { rounds = 0; gates += 1 }
+        assert count_persist_ops(ops.view_of()) == (if risk { 1u64 } else { 0u64 })
+        if j == 0 {
+            e.complete(make_tool_comp("host", "result", false, 65_001))
+            assert e.messages[e.messages.len() - 2].tool_call_id == "host"
+            ops = e.drain_ops()
+        }
+        assert e.messages[e.messages.len() - 1].tool_call_id == "local-$j"
+        let .Some(next) = find_http_op(ops.view_of()) else { assert false }
+        http = next
+    }
+    let prior = e.turn_usage.input_tokens
+    let final = "data: {\"choices\":[{\"delta\":{\"content\":\"finished\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n"
+    e.complete(make_http_comp(http, 200, final, 70_000))
+    assert count_persist_ops(e.drain_ops().view_of()) == 1 && e.head.last == gates + 1
+    let .Some(report) = e.last_report else { assert false }
+    assert report.gates_written == gates + 1 && report.reply == "finished" && report.cost_usd > 0.0
+    assert report.usage.input_tokens == prior + 31 && report.usage.output_tokens == 7
+    e.command(make_cmd("prompt", "collision", "work", 75_000))
+    let .Some(request) = find_http_op(e.drain_ops().view_of()) else { assert false }
+    let call = "{\"id\":\"same\",\"function\":{\"name\":\"Act\"}}"
+    let malformed = "{\"choices\":[{\"message\":{\"tool_calls\":[$call,$call]}}]}"
+    e.complete(make_http_comp(request, 200, malformed, 75_001))
+    let rejected = e.drain_ops()
+    for i in 0..rejected.len() { assert rejected[i].kind != "tool" }
+    assert e.phase == Phase.Idle && e.last_reply == "malformed model response"
+    gates += 1
+    e.command(make_cmd("prompt", "cancel-me", "stop", 80_000))
+    let pending = e.drain_ops()
+    let .Some(cancelled) = find_http_op(pending.view_of()) else { assert false }
+    e.command(make_cmd("steer", "old", "cancelled instruction", 80_000))
+    e.command(make_cmd("cancel", "cancel-me", "", 80_001))
+    let _ = e.drain_ops()
+    e.complete(make_http_comp(cancelled, 200, chat_answer("stale"), 80_002))
+    assert e.phase == Phase.Idle && e.drain_ops().is_empty() && e.head.last == gates + 1
+    e.config.provider = Provider.Gemini
+    e.config.tools[0].effect = EffectClass.None
+    e.command(make_cmd("prompt", "stream", "read", 80_003))
+    let stream = e.drain_ops()
+    let .Some(stream_id) = find_http_op(stream.view_of()) else { assert false }
+    for i in 0..stream.len() { assert !stream[i].body.contains("cancelled instruction") }
+    let frames: str = ""
+    let count = 2 + tape.pick(3)
+    for i in 0..count {
+        frames.push("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Act\",\"args\":{\"index\":$i}}}]}}]}\n\n")
+    }
+    e.complete(make_http_comp(stream_id, 200, frames, 80_004))
+    let batch = e.drain_ops()
+    assert e.pending_tools.len() == count
+    for i in 0..batch.len() {
+        let op = batch[batch.len() - i - 1]
+        if op.kind == "tool" {
+            assert dispatched.insert(op.call_id.clone())
+            e.complete(make_tool_comp(op.call_id, op.tool_input, false, 80_005))
+        }
+    }
+    assert e.phase == Phase.AwaitingModel
+    for i in 0..count { assert e.messages[e.messages.len() - count + i].text == "{\"index\":$i}" }
+}
+
+// Synthetic archive host for the public GateLog codecs. The CLI uses its own
+// store; the check here is that the restored engine can take the next turn.
+test "engine history: archived restarts, clipped requests and compaction" (seed: u64, mut tape: std.Tape) {
+    let cfg = default_config(Provider.OpenAiChat, "gpt-4o-mini")
+    cfg.compact_to_percent = 1
+    cfg.context_window_tokens = 200_000
+    let e = Engine.new(move cfg)
+    e.seen_window_turns = 2
+    let index = ContentIndex.new()
+    let blobs = Map.new<str, Vec<u8>>()
+    let previous = Vec.new<u8>()
+    let turns = 4 + tape.pick(3)
+    for turn in 1..turns + 1 {
+        let id = "turn-$turn"
+        let limit = 1 + tape.pick(40)
+        e.config.user_message_token_limit = limit
+        let left: str = ""
+        let right: str = ""
+        for i in 0..limit { left.push("é"); right.push("xy") }
+        let text = "$left$right"
+        let expected = text.clone()
+        if turn > 1 {
+            // Both half-budgets land one byte inside a multibyte character.
+            let n = limit * 2 - 1
+            let head = right[0..n].clone()
+            let tail = right[1..right.len()].clone()
+            let middle: str = "🩸"
+            let count = if turn == 2 { 2200u64 } else { 1 + tape.pick(64) }
+            for i in 0..count { middle.push("中-$seed-$i\n") }
+            middle.push("é")
+            text = "$head$middle$tail"
+            let omitted = (middle.len() + 3) / 4
+            let end = n + middle.len()
+            let total = text.len()
+            let marker = "\n\n[... $omitted tokens omitted ...]\n\n"
+            let pointer = "\n\n[truncated: omitted $omitted tokens (bytes $n..$end of $total) at seq=$turn; use threads_read(seq=$turn, offset=$n, limit=8192)]"
+            expected = "$head$marker$tail$pointer"
+        }
+        let prompt = make_cmd("prompt", id, text, turn)
+        e.command(prompt)
+        let ops = e.drain_ops()
+        let .Some(http) = find_http_op(ops.view_of()) else { assert false }
+        for i in 0..ops.len() {
+            if ops[i].kind != "http" { continue }
+            let bytes = std.bytes.of_str(ops[i].body)
+            let root = std.json.Cursor.new(bytes.view_of())
+            let .Some(messages) = root.opt_field("messages")? else { assert false }
+            let wire: str = ""
+            while messages.next_elem()? is .Some(m) { wire = m.str_or("content", "")? }
+            assert wire == expected
+        }
+        assert e.messages[e.messages.len() - 1].text == text
+        // Lose the original response until after the alarm. The host reuses
+        // a delivery key for both attempts and the next prompt uses that ID.
+        // Only the engine's operation fence should discard the stale reply.
+        e.command(make_cmd("alarm", "", "", turn))
+        let retry = e.drain_ops()
+        let .Some(fresh) = find_http_op(retry.view_of()) else { assert false }
+        assert fresh != http && count_persist_ops(retry.view_of()) == 0
+        let key = "turn-${turn + 1}"
+        for delivery in 0..3u64 {
+            if e.seen_window.record(InputClass.Harness, turn, key) {
+                let op = if delivery == 0 { http } else { fresh }
+                let body = if delivery == 0 { chat_answer("obsolete") } else { chat_answer(id) }
+                e.complete(make_http_comp(op, 200, body, turn))
+            }
+            let done = e.drain_ops()
+            assert count_persist_ops(done.view_of()) == (if delivery == 1 { 1u64 } else { 0u64 })
+        }
+        assert e.head.last == turn && e.last_reply == id
+        let bytes = e.snapshot()
+        let plain = bytes.view_of()
+        let encoded = compress_delta(plain, previous.view_of(), turn)
+        assert encoded.len() < plain.len()
+        let limit_bytes = 1 + tape.pick(512)
+        let parts = split_spill(encoded.view_of(), limit_bytes)
+        assert parts.len() == (encoded.len() + limit_bytes - 1) / limit_bytes
+        for i in 0..parts.len() { assert parts[i].len() <= limit_bytes }
+        let saved = reassemble_spill(parts.view_of())
+        assert saved == encoded
+        let .Some(decoded) = decompress_delta(saved.view_of(), previous.view_of(), turn, 1_048_576) else { assert false }
+        assert decoded.view_of() == plain
+        if turn >= 2 {
+            // Lose the manifest acknowledgement after storing the blobs.
+            let (_, rows) = index.place(decoded.view_of(), turn, 0)
+            for j in 0..rows.len() {
+                let row = rows[j]
+                assert !blobs.contains(row.hash_hex)
+                blobs.insert(row.hash_hex.clone(), row.body.clone())
+            }
+            let (placement, retries) = index.place(decoded.view_of(), turn, 0)
+            assert retries.is_empty()
+            let .Chunks { total, chunks } = placement else { assert false }
+            assert total == plain.len() && !chunks.is_empty()
+            decoded.clear()
+            for j in 0..chunks.len() {
+                let .Some(part) = blobs.get_view(chunks[j].hash_hex) else { assert false }
+                assert part.len() == chunks[j].len
+                for k in 0..part.len() { decoded.push(part[k]) }
+            }
+            assert decoded.view_of() == plain
+        }
+        let .Some(restored) = Engine.restore(decoded.view_of()) else { assert false }
+        e = move restored
+        previous = move decoded
+        e.command(prompt)
+        assert e.phase == Phase.Idle && e.turn_id == turn
+        let _ = e.drain_ops()
+    }
+    e.config.context_window_tokens = 128
+    e.command(make_cmd("compact", "", "", 100))
+    let ops = e.drain_ops()
+    let .Some(op) = find_http_op(ops.view_of()) else { assert false }
+    e.complete(make_http_comp(op, 200, chat_answer("summary"), 101))
+    let after = e.drain_ops()
+    assert count_persist_ops(after.view_of()) == 1 && e.summary == "summary"
+    assert e.recent_gates[turns].kind == GateKind.Compaction
+    for turn in 1..turns + 1 {
+        let id = "turn-$turn"
+        assert e.seen_prompt_ids.contains(id) == (turn + 2 > turns)
+        e.command(make_cmd("prompt", id, "repeat", 102))
+        let events = e.drain_ops()
+        assert events.len() == 1
+        assert events[0].event_type == (if turn + 2 > turns { "prompt.deduped" } else { "prompt.queued" })
+    }
+}

@@ -2,10 +2,12 @@ import { execFileSync } from 'node:child_process'
 import { blood, inventory } from '../runtime/inventory.mjs'
 import { isDeepStrictEqual } from 'node:util'
 import { dlopen, suffix } from 'bun:ffi'
-import { bind, load, clientStep } from './web/view.mjs'
-import { check, host, legacyHost } from '../runtime/world-host.mjs'
+import { bind, projection, clientStep } from './web/view.mjs'
+import { check, legacyHost } from '../runtime/world-host.mjs'
+import { syntheticUpstream } from '../provider/upstream.mjs'
 import { exercise } from './commands.sim.mjs'
 import { oauth } from './oauth.sim.mjs'
+import { transcript } from './transcript.sim.mjs'
 
 const module = await WebAssembly.compile(await Bun.file(`${import.meta.dirname}/dist/view.wasm`).arrayBuffer())
 const domains = WebAssembly.Module.exports(module).map(e => e.name)
@@ -13,15 +15,15 @@ const domains = WebAssembly.Module.exports(module).map(e => e.name)
   .map(name => name.slice(6)).sort()
 const symbols = blood(import.meta.dirname, 'map', 'relay.view', '--kind', 'type', '--all', '--names')
   .filter(t => t.kind === 'enum' && /(?:Event|Action|Capability)$/.test(t.name)).map(t => t.name)
-symbols.push('relay.protocol.RowCommand')
+symbols.push('relay.protocol.ClientCommand')
 const variants = new Map(blood(import.meta.dirname, 'show', ...symbols).items.map(({ name, text }) =>
   [name.split('.').at(-1), inventory(name, text)]))
-check(variants.size === symbols.length && variants.has('RowCommand'), 'Incomplete client inventory')
+check(variants.size === symbols.length && variants.has('ClientCommand'), 'Incomplete client inventory')
 const enums = [...variants.keys()]
 const declared = enums.filter(name => name.endsWith('Event')).map(name => name.slice(0, -5).toLowerCase()).sort()
 check(domains.length && isDeepStrictEqual(domains, declared),
   `Client event domains (${declared}) differ from Wasm exports (${domains})`)
-const commands = variants.get('RowCommand')
+const commands = variants.get('ClientCommand')
 const expected = new Set(commands)
 const journeys = new Map()
 for (const kind of ['Action', 'Capability']) {
@@ -38,64 +40,90 @@ for (const domain of domains) {
   journeys.set(domain, journey)
 }
 
-async function replay(view) {
+const seeds = process.argv.length > 2 ? process.argv.slice(2).map(Number) : [42, 43]
+check(seeds.every(s => Number.isSafeInteger(s) && s >= 0), 'Expected unsigned client seeds')
+
+async function replay(exports, call) {
   const seen = new Set(), trace = []
+  const names = new Map([...domains, 'view', 'sync', 'diagnostic_hint'].map(d => [exports[`relay_${d}`], d]))
+  // Observe the actual ABI, including calls made inside storage, composer and
+  // diagnostics. Keep only a fingerprint of the inputs and outputs for parity.
+  const digest = new Bun.CryptoHasher('sha256')
+  const view = bind(exports, (render, input) => {
+    const domain = names.get(render)
+    const output = call(render, input)
+    digest.update(JSON.stringify([domain, input, output]))
+    if (domains.includes(domain)) {
+      const tags = [input.event]
+      if (typeof input.action === 'string') tags.push(`action:${input.action}`)
+      const effect = output.effect ?? output.storage
+      if (effect !== undefined) tags.push(`capability:${effect}`)
+      for (const tag of tags) {
+        const key = `${domain}:${tag}`
+        check(expected.has(key), `Undeclared ${key}`)
+        seen.add(key)
+      }
+    }
+    return output
+  })
+  for (const seed of seeds) {
+    let domain = 'transcript'
+    try {
+      await transcript(view, trace, seed)
+      for (const [name, journey] of journeys) {
+        domain = name
+        const upstream = syntheticUpstream('chatgpt', name === 'transport' ? [{ chunks: ['Published'] }] : [])
+        using session = legacyHost(upstream, {}, trace)
+        await session.drain()
+        await journey((input, want) => {
+          const output = clientStep(name, input)
+          const effect = output.effect ?? output.storage
+          if (want !== undefined) check(effect === want, `${name}:${input.event}: expected ${want}, got ${effect}`)
+          return output
+        }, view, session, seed)
+        upstream.assertDone()
+      }
+    } catch (cause) {
+      throw new Error(`Client ${domain}: bun client/coverage.mjs ${seed}`, { cause })
+    }
+  }
   // Make lexical KV order disagree with creation order on the frozen clock.
   let serial = 0xffffffffffff
-  using world = host({ env: { RELAY_FIXTURES: '1' } }, {}, trace, {
+  using world = legacyHost(syntheticUpstream('chatgpt', []), {}, trace, {
     uuid: () => `00000000-0000-4000-8000-${(serial--).toString(16)}`,
   })
   await world.drain()
-  for (const [domain, journey] of journeys) {
-    await journey((input, want) => {
-      const output = clientStep(domain, input)
-      const key = `${domain}:${input.event}`
-      check(expected.has(key), `Undeclared ${key}`)
-      seen.add(key)
-      // An emitted effect only earns coverage when a journey predicts it.
-      const effect = output.effect ?? output.storage
-      if (effect !== undefined || want !== undefined) {
-        const capability = `${domain}:capability:${effect}`
-        check(expected.has(capability), `Undeclared ${capability}`)
-        if (want !== undefined) {
-          check(effect === want, `${key}: expected ${want}, got ${effect}`)
-          seen.add(capability)
-        }
-      }
-      if (typeof input.action === 'string') {
-        const action = `${domain}:action:${input.action}`
-        check(expected.has(action), `Undeclared ${action}`)
-        seen.add(action)
-      }
-      trace.push(structuredClone([domain, input, output]))
-      return output
-    }, view)
-  }
   await exercise(world, view, (op, state, input) => {
     seen.add(op)
-    trace.push([op, state, input])
+    trace.push([op, state, { ...input, after: state }])
   })
-  await oauth(view, trace)
+  trace.push(['mcp.setup', null, await oauth(view, trace)])
+  trace.push(['ABI', digest.digest('hex')])
   const missing = [...expected].filter(op => !seen.has(op))
   check(!missing.length, `Missing DST coverage: ${missing.join(', ')}`)
   return trace
 }
 
-const baseline = await replay(await load(module))
-check(isDeepStrictEqual(baseline, await replay(await load(module))), 'Client action replay diverged')
+function wasmReplay() {
+  const { exports } = new WebAssembly.Instance(module)
+  exports.__wasm_call_ctors()
+  return replay(exports, projection(exports))
+}
+const baseline = await wasmReplay()
+check(isDeepStrictEqual(baseline, await wasmReplay()), 'Client action replay diverged')
 
 // Supply both renderer checks with the exact input that offered each command.
 // Never serve these snapshots with the production assets.
-const cases = Object.fromEntries([...commands].map(op => {
+const cases = Object.fromEntries([...commands, 'mcp.setup'].map(op => {
   const input = baseline.find(([name]) => name === op)?.[2]
-  check(input?.state, `No renderer case for ${op}`)
+  check(input?.after?.revision > input?.state?.revision, `No renderer transition for ${op}`)
   return [op, input]
 }))
 {
   using live = legacyHost({}, {}, [])
   await live.drain()
   const state = await live.request('state')
-  for (const [op, page] of Object.entries({ 'mcp.setup': 'connections', 'app.search': 'apps',
+  for (const [op, page] of Object.entries({ 'app.search': 'apps',
     'chat.search': 'inbox', 'chat.media': 'chat', 'account.manage': 'settings', 'account.logout': 'settings',
     'notification.settings': 'settings', 'diagnostics': 'settings' })) cases[op] = { state, page, thread: 'scout' }
 }
@@ -110,7 +138,7 @@ execFileSync('blood', ['build', 'relay.view', '--emit', 'cdylib', '--opt', 'z', 
 const abi = { args: ['ptr', 'usize', 'ptr', 'usize'], returns: 'i32' }
 const native = dlopen(path, Object.fromEntries(['view', 'sync', 'diagnostic_hint', ...domains].map(d => [`relay_${d}`, abi])))
 try {
-  const view = bind(native.symbols, (render, request) => {
+  const result = await replay(native.symbols, (render, request) => {
     const input = Buffer.from(JSON.stringify(request))
     let out = Buffer.alloc(128)
     let n = render(input, input.length, out, out.length)
@@ -121,7 +149,7 @@ try {
     check(n > 0 && n <= out.length, 'Invalid native projection')
     return JSON.parse(out.toString('utf8', 0, n))
   })
-  check(isDeepStrictEqual(baseline, await replay(view)), 'Native and Wasm client traces differ')
+  check(isDeepStrictEqual(baseline, result), 'Native and Wasm client traces differ')
 } finally {
   native.close()
 }

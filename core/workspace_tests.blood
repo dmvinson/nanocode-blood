@@ -1,0 +1,206 @@
+namespace nanocode
+
+// Each operation crosses the same Pack boundary as a fresh workspace request.
+test "workspace history: competing leases and saved DAG results" (seed: u64, mut tape: std.Tape) {
+    let b = Board.new()
+    let cap = 1 + tape.pick(3)
+    let configure = BoardCommand.make("set_cap")
+    configure.label = "cpu"
+    configure.cap = cap
+    assert b.apply(configure).ok
+    let ids: Vec<str> = Vec.new<str>()
+    let status: Vec<TaskStatus> = Vec.new<TaskStatus>()
+    let owners: Vec<str> = Vec.new<str>()
+    let epochs: Vec<u64> = Vec.new<u64>()
+    let deadlines: Vec<u64> = Vec.new<u64>()
+    let attempts: Vec<u64> = Vec.new<u64>()
+    let notes: Vec<u64> = Vec.new<u64>()
+    let clock: u64 = 100
+    let epoch: u64 = 0
+    let n = cap + 5
+    let actions: Vec<str> = ["claim", "claim", "heartbeat", "complete", "fail", "expire", "cancel", "steer", "assign", "post"]
+    for step in 0..96u64 {
+        let snap = b.snapshot()
+        let .Some(copy) = Board.restore(snap.view_of()) else { assert false }
+        assert copy == b
+        b = move copy
+        let kind = if step < n { "post" } else if step <= n + cap { "claim" } else { actions[tape.pick(actions.len())].clone() }
+        let c = BoardCommand.make(kind)
+        let i = if step < n { step } else { tape.pick(n) }
+        c.id = "job-$seed-$i"
+        c.label = "cpu"
+        c.max_retries = 2
+        c.lease_ms = 10
+        c.text = "result-$step"
+        let ok = false
+        let expected = c.id.clone()
+        let expired: Vec<str> = Vec.new<str>()
+        if step > n + cap {
+            clock += tape.pick(4)
+            if status[i] == TaskStatus.Running && deadlines[i] > clock && tape.pick(3) == 0 {
+                clock = deadlines[i] - tape.pick(2)
+            }
+            c.owner = owners[i].clone()
+            c.lease_epoch = epochs[i]
+            if tape.pick(4) == 0 { c.owner = "other" }
+            if tape.pick(4) == 0 { c.lease_epoch += 1 }
+        }
+        c.now_ms = clock
+        if kind == "post" {
+            if step < n {
+                if i == 1 { c.needs.push(ids[0].clone()) }
+                ids.push(c.id.clone())
+                status.push(TaskStatus.Pending)
+                owners.push("")
+                deadlines.push(0)
+                attempts.push(0)
+                epochs.push(0)
+                notes.push(0)
+                ok = true
+            } else if tape.pick(2) == 0 {
+                c.id = "bad"
+                c.needs.push(if tape.pick(2) == 0 { "bad" } else { "absent" })
+            }
+        } else if kind == "assign" {
+            c.needs.push(c.id.clone())
+            c.id = "invalid"
+            c.owner = "Count"
+            if status[i] == TaskStatus.Completed || tape.pick(2) == 0 { c.needs.push("extra") }
+            else if tape.pick(2) == 0 { c.needs[0] = "absent" }
+        } else if kind == "claim" || kind == "expire" {
+            if step % 2 == 0 { c.label = "" }
+            let occupied: u64 = 0
+            for j in 0..n {
+                if status[j] != TaskStatus.Running { continue }
+                if deadlines[j] > clock { occupied += 1; continue }
+                expired.push(ids[j].clone())
+                deadlines[j] = 0
+                status[j] = if attempts[j] == 2 { TaskStatus.Failed } else { TaskStatus.Pending }
+            }
+            if kind == "expire" { ok = true }
+            else if occupied < cap {
+                for j in 0..n {
+                    if status[j] != TaskStatus.Pending || (j == 1 && status[0] != TaskStatus.Completed) { continue }
+                    epoch += 1
+                    c.owner = "worker-$step"
+                    owners[j] = c.owner.clone()
+                    epochs[j] = epoch
+                    deadlines[j] = clock + 10
+                    attempts[j] += 1
+                    status[j] = TaskStatus.Running
+                    expected = ids[j].clone()
+                    ok = true
+                    break
+                }
+            }
+            if kind == "claim" && !ok { c.owner = "waiting" }
+        } else if kind == "cancel" || kind == "steer" {
+            ok = status[i] == TaskStatus.Running || status[i] == TaskStatus.Pending
+            if ok && kind == "steer" { notes[i] += 1 }
+            if ok && kind == "cancel" { status[i] = TaskStatus.Cancelled; deadlines[i] = 0 }
+        } else {
+            ok = status[i] == TaskStatus.Running && deadlines[i] > clock && owners[i] == c.owner && epochs[i] == c.lease_epoch
+            if ok && kind == "heartbeat" { deadlines[i] = clock + 10 }
+            if ok && kind == "complete" { status[i] = TaskStatus.Completed; deadlines[i] = 0 }
+            if ok && kind == "fail" {
+                status[i] = if attempts[i] == 2 { TaskStatus.Failed } else { TaskStatus.Pending }
+                deadlines[i] = 0
+            }
+        }
+        let reply = b.apply(c)
+        let accepted = reply.ok
+        assert "$step:$kind:$i:$accepted" == "$step:$kind:$i:$ok"
+        if kind == "expire" { assert reply.expired_ids == expired }
+        else if ok {
+            let .Some(task) = reply.task else { assert false }
+            assert task.id == expected
+        }
+        let listed = b.apply(BoardCommand.make("list"))
+        assert listed.ok && listed.tasks.len() == ids.len()
+        let running: u64 = 0
+        for j in 0..ids.len() {
+            let task = listed.tasks[j]
+            assert task.id == ids[j] && task.status == status[j]
+            assert task.attempts == attempts[j] && task.lease_epoch == epochs[j]
+            assert task.lease_until_ms == deadlines[j] && task.steers.len() == notes[j]
+            if task.status == TaskStatus.Running { running += 1; assert task.owner == owners[j] }
+            if task.status == TaskStatus.Completed { assert task.error.is_empty() }
+        }
+        assert running <= cap && b.next_epoch == epoch + 1
+        if step == n + cap {
+            // A smaller limit cannot retroactively revoke running leases.
+            configure.cap = cap - 1
+            assert !b.apply(configure).ok
+            for kind_at_expiry in ["complete", "fail", "heartbeat"] {
+                let late = BoardCommand.make(kind_at_expiry)
+                late.id = ids[0].clone()
+                late.owner = owners[0].clone()
+                late.lease_epoch = epochs[0]
+                late.now_ms = deadlines[0]
+                let saved = b.snapshot()
+                let .Some(branch) = Board.restore(saved.view_of()) else { assert false }
+                assert !branch.apply(late).ok && branch == b
+            }
+        }
+    }
+
+    // Chain the local bots across restarts, redelivering each request.
+    let previous: str = ""
+    let output: str = ""
+    let lines: u64 = 2 + tape.pick(5)
+    let decoy = BoardCommand.make("post")
+    decoy.id = "other"
+    decoy.label = "bot-0"
+    assert b.apply(decoy).ok
+    for turn in 0..6u64 {
+        let c = BoardCommand.make("assign")
+        c.id = "bot-$turn"
+        c.now_ms = clock
+        c.owner = if turn == 0 || tape.pick(2) == 0 { "List" } else { "Count" }
+        if turn == 1 { c.owner = "Count" }
+        let source = output.clone()
+        if turn == 0 {
+            for k in 0..lines { c.title.push(" item-$k \n\n") }
+        } else { c.needs.push(previous.clone()) }
+        let before = b.list()
+        configure.label = c.id.clone()
+        configure.cap = 0
+        assert b.apply(configure).ok && !b.apply(c).ok && b.list() == before
+        configure.cap = 1
+        assert b.apply(configure).ok
+        if turn == 1 {
+            decoy.id = "old"
+            decoy.label = c.id.clone()
+            assert b.apply(decoy).ok
+            let claim = BoardCommand.make("claim")
+            claim.label = c.id.clone()
+            claim.owner = "other"
+            claim.lease_ms = 1
+            claim.now_ms = clock
+            assert b.apply(claim).ok && !b.apply(c).ok
+            clock += 1
+            c.now_ms = clock
+            before = b.list()
+            let last = before.len() - 1
+            before[last].status = TaskStatus.Failed
+            before[last].error = "lease expired"
+            before[last].lease_until_ms = 0
+        }
+        let .Some(task) = b.apply(c).task else { assert false }
+        if turn > 0 { assert task.title == source }
+        if c.owner == "Count" {
+            output = if lines == 1 { "1 non-empty line" } else { "$lines non-empty lines" }
+            lines = 1
+        } else if turn == 0 {
+            output = "☐ item-0"
+            for k in 1..lines { output.push("\n☐ item-$k") }
+        } else { output = "☐ $source" }
+        assert task.status == TaskStatus.Completed && task.output == output
+        let .Some(next) = Board.restore(b.snapshot().view_of()) else { assert false }
+        b = move next
+        assert !b.apply(c).ok
+        assert b.tasks.len() == before.len() + 1
+        for j in 0..before.len() { assert b.tasks[j] == before[j] }
+        previous = c.id.clone()
+    }
+}

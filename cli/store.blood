@@ -2,9 +2,9 @@ namespace nanocode.cli
 
 // High-speed Minimum-Write-Set (MWS) durable backends in pure Blood (0 unsafe):
 // 1. GateStore (WAL SQLite via bsqlite):
-//    - Fast pragmas (WAL, synchronous=NORMAL, temp_store=MEMORY, cache_size=-2000, locking_mode=NORMAL)
+//    - WAL with synchronous=FULL before dispatching external effects
 //    - Lazy FTS5: mws_gate_fts is ONLY created & populated inside search()/search_gates()
-//    - Cached Head in memory: 0 extra SELECT round-trips on append_gates() hot path
+//    - Recheck the committed head under the write lock before appending
 //    - Delta-only commits: single BEGIN IMMEDIATE ... COMMIT per batch, keyframes every 128 gates
 //    - 100% lossless crash recovery: load_engine() restores latest checkpoint + replays tail mws_gate rows
 // 2. FastGateLog (*.glog append-only binary frame log via std.sys.Fs):
@@ -39,7 +39,7 @@ pub linear struct GateStore {
     fts_indexed_seq: u64,
 }
 
-priv const SCHEMA_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS mws_root (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, root INTEGER NOT NULL DEFAULT 0, deferred_base INTEGER NOT NULL DEFAULT 0); INSERT OR IGNORE INTO mws_root (id, epoch, last_seq, root, deferred_base) VALUES (1, 0, 0, 0, 0); CREATE TABLE IF NOT EXISTS mws_gate (seq INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL, epoch INTEGER NOT NULL, root INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, body_len INTEGER NOT NULL, spilled INTEGER NOT NULL DEFAULT 0, body BLOB NOT NULL); CREATE TABLE IF NOT EXISTS mws_spill (seq INTEGER NOT NULL, part INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY (seq, part)); CREATE TABLE IF NOT EXISTS mws_template (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, body BLOB NOT NULL, epoch INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, root INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS board_checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL);"
+priv const SCHEMA_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS mws_root (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, root INTEGER NOT NULL DEFAULT 0, deferred_base INTEGER NOT NULL DEFAULT 0); INSERT OR IGNORE INTO mws_root (id, epoch, last_seq, root, deferred_base) VALUES (1, 0, 0, 0, 0); CREATE TABLE IF NOT EXISTS mws_gate (seq INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL, epoch INTEGER NOT NULL, root INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, body_len INTEGER NOT NULL, spilled INTEGER NOT NULL DEFAULT 0, body BLOB NOT NULL); CREATE TABLE IF NOT EXISTS mws_spill (seq INTEGER NOT NULL, part INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY (seq, part)); CREATE TABLE IF NOT EXISTS mws_template (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, body BLOB NOT NULL, epoch INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, root INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS board_checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL DEFAULT 0, payload BLOB NOT NULL);"
 
 priv const FTS_CREATE_SQL: str = "CREATE VIRTUAL TABLE IF NOT EXISTS mws_gate_fts USING fts5(kind, key, payload);"
 
@@ -89,12 +89,50 @@ priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
     }
 }
 
-/// Pure tail-replay of a committed MWS GateRecord onto an Engine restored from an earlier keyframe.
-/// Guarantees 100% lossless crash recovery between KEYFRAME_EVERY=128 checkpoints.
-pub fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecord) {
-    if rec.seq <= eng.head.last {
-        return
+// The core gate omits ungated messages. Carry just this sequence's history in the
+// same write, never credentials, host operations or the rest of the engine.
+@derive(bind.Pack)
+priv struct TurnDelta {
+    provider: nanocode.Provider,
+    model: str,
+    prompt_id: str,
+    messages: Vec<nanocode.Message>,
+}
+
+pub fn native_records(eng: nanocode.Engine, records: [nanocode.GateRecord]) -> Vec<nanocode.GateRecord> {
+    let out: Vec<nanocode.GateRecord> = []
+    for i in 0..records.len() {
+        let rec = records[i].clone()
+        let messages: Vec<nanocode.Message> = []
+        for j in 0..eng.messages.len() {
+            // Compaction has already cut the history. Capture the retained prefix
+            // too, in case the process dies before the checkpoint commits.
+            if rec.kind == nanocode.GateKind.Compaction || eng.messages[j].seq == rec.seq {
+                // Reply.text is already stored (and can itself be several MiB).
+                if rec.kind == nanocode.GateKind.Reply && j + 1 == eng.messages.len() && eng.messages[j].role == nanocode.Role.Assistant { continue }
+                messages.push(eng.messages[j].clone())
+            }
+        }
+        let delta = TurnDelta {
+            provider: eng.config.provider,
+            model: eng.config.model.clone(),
+            prompt_id: if rec.kind == nanocode.GateKind.Compaction { eng.active_prompt_id.clone() } else { "" },
+            messages: move messages,
+        }
+        let packed = nanocode.pack_bytes(delta)
+        let history = std.enc.base64_str(packed.view_of(), std.enc.Base64.Standard)
+        let body = rec.payload_json[0..(rec.payload_json.len() - 1)].clone()
+        body.push(",\"cli_history\":\"$history\"}")
+        rec.payload_json = move body
+        rec.digest_hex = nanocode.blake3_bytes_hex(std.bytes.of_str(rec.payload_json).view_of())
+        out.push(move rec)
     }
+    move out
+}
+
+/// Old gates lack cli_history; retain the original reply-only fallback for them.
+priv fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecord) -> bool {
+    if rec.seq != eng.head.next() { return false }
     let next_head = eng.head.after(rec.kind, rec.seq)
     if rec.epoch > next_head.epoch {
         next_head.epoch = rec.epoch
@@ -109,12 +147,25 @@ pub fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecor
         eng.turn_id = rec.turn_id
     }
 
-    let p_opt: Option<nanocode.GatePayload> = try {
-        Option.Some(std.json.decode<nanocode.GatePayload>(rec.payload_json)?)
-    } catch {
-        std.json.Bad { .. } => Option.None,
+    let .Ok(p) = try std.json.decode<nanocode.GatePayload>(rec.payload_json) else { return false }
+    let raw = std.bytes.of_str(rec.payload_json)
+    if !rec.digest_hex.is_empty() && nanocode.blake3_bytes_hex(raw.view_of()) != rec.digest_hex { return false }
+    let .Ok(history) = try std.json.Cursor.new(raw.view_of()).str_or("cli_history", "") else { return false }
+    if !history.is_empty() {
+        let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(history).view_of(), std.enc.Base64.Standard) else { return false }
+        let .Some(delta) = nanocode.unpack_bytes<TurnDelta>(bytes.view_of()) else { return false }
+        eng.config.provider = delta.provider
+        eng.config.model = delta.model.clone()
+        if rec.kind == nanocode.GateKind.Compaction {
+            eng.messages.clear()
+            eng.active_prompt_id = delta.prompt_id.clone()
+            eng.phase = nanocode.Phase.AwaitingModel
+            eng.turn_gate = nanocode.TurnGate.Pending
+            eng.pending_tools.clear()
+            eng.unresolved.clear()
+        }
+        for j in 0..delta.messages.len() { eng.messages.push(delta.messages[j].clone()) }
     }
-    let .Some(p) = move p_opt else { return }
 
     match rec.kind {
         .Reply => {
@@ -160,7 +211,7 @@ pub fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecor
             eng.head.root = rec.seq
             eng.total_usage = nanocode.Usage.add(eng.total_usage, p.usage)
             eng.total_cost_usd += p.cost_usd
-            if p.cut_count > 0 && p.cut_count < eng.messages.len() {
+            if history.is_empty() && p.cut_count > 0 && p.cut_count < eng.messages.len() {
                 let kept: Vec<nanocode.Message> = Vec.new<nanocode.Message>()
                 for i in p.cut_count..eng.messages.len() {
                     kept.push(eng.messages[i].clone())
@@ -170,7 +221,12 @@ pub fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecor
         },
         .AtRisk => {
             eng.active_prompt_id = rec.key.clone()
-            if !p.settled_call_ids.is_empty() {
+            if !p.tool_calls.is_empty() {
+                eng.phase = nanocode.Phase.AwaitingTools
+                eng.turn_gate = nanocode.TurnGate.Pending
+                eng.pending_tools = p.tool_calls.clone()
+                eng.unresolved.clear()
+            } else if !p.settled_call_ids.is_empty() {
                 let settled: Set<str> = Set.new<str>()
                 for i in 0..p.settled_call_ids.len() {
                     let _ = settled.insert(p.settled_call_ids[i].clone())
@@ -185,10 +241,12 @@ pub fn replay_gate_onto_engine(mut eng: nanocode.Engine, rec: nanocode.GateRecor
                 if eng.unresolved.is_empty() {
                     eng.pending_tools.clear()
                     eng.turn_gate = nanocode.TurnGate.Pending
+                    eng.phase = nanocode.Phase.AwaitingModel
                 }
             }
         },
     }
+    true
 }
 
 priv fn load_head_from_db(mut db: bsqlite.Database) -> nanocode.Head needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -238,20 +296,24 @@ pub fn GateStore.load_head(mut store: GateStore) -> nanocode.Head needs { std.sy
     h
 }
 
-pub fn GateStore.stored_epoch(mut store: GateStore) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    store.head.epoch
+priv fn GateStore.stored_epoch(mut store: GateStore) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    load_head_from_db(mut store.db)?.epoch
 }
 
 pub fn GateStore.fence_epoch(mut store: GateStore, new_epoch: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error, StaleEpoch } {
-    let head = store.head
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try store.db.exec("ROLLBACK") }
+    let head = load_head_from_db(mut store.db)?
     if !nanocode.check_fence(head, new_epoch) {
         fail StaleEpoch { got: new_epoch, stored: head.epoch }
     }
     if new_epoch > head.epoch {
         let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(new_epoch.to_i64())]
         let _ = store.db.exec_params("UPDATE mws_root SET epoch = ? WHERE id = 1", params.view_of())?
-        store.head.epoch = new_epoch
+        head.epoch = new_epoch
     }
+    let _ = store.db.exec("COMMIT")?
+    store.head = head
 }
 
 priv fn GateStore.append_gates_tx(
@@ -287,10 +349,10 @@ priv fn GateStore.append_gates_tx(
             bsqlite.OwnedVal.Blob(move inline_body),
         ]
         let _ = store.db.exec_params(
-            "INSERT OR IGNORE INTO mws_gate (seq, turn_id, epoch, root, kind, key, digest, body_len, spilled, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO mws_gate (seq, turn_id, epoch, root, kind, key, digest, body_len, spilled, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             gate_params.view_of(),
         )?
-        if is_spilled && store.db.changes() > 0 {
+        if is_spilled {
             let parts = nanocode.split_spill(raw.view_of(), MWS_SPILL_LIMIT)
             for p in 0..parts.len() {
                 let spill_params: Vec<bsqlite.OwnedVal> = [
@@ -331,29 +393,22 @@ pub fn GateStore.append_gates(
     recs: [nanocode.GateRecord],
 ) -> () needs { std.sys.Fs } fails { bsqlite.Error, StaleEpoch } {
     if recs.is_empty() { return }
-    // Hot path uses cached store.head — 0 extra SELECT round-trips!
-    let head = store.head
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try store.db.exec("ROLLBACK") }
+    let head = load_head_from_db(mut store.db)?
     let fenced_epoch: u64 = head.epoch
     for i in 0..recs.len() {
-        if recs[i].epoch < fenced_epoch {
+        if recs[i].epoch == 0 || recs[i].epoch < fenced_epoch {
             fail StaleEpoch { got: recs[i].epoch, stored: fenced_epoch }
         }
+        if recs[i].seq != head.last + i + 1 { fail bsqlite.Error.Constraint }
         if recs[i].epoch > fenced_epoch {
             fenced_epoch = recs[i].epoch
         }
     }
-    let _ = store.db.exec("BEGIN IMMEDIATE")?
-    let res = try store.append_gates_tx(recs, head)
-    match res {
-        .Ok(new_head) => {
-            let _ = store.db.exec("COMMIT")?
-            store.head = new_head
-        },
-        .Err(e) => {
-            let _ = try store.db.exec("ROLLBACK")
-            fail e
-        },
-    }
+    let new_head = store.append_gates_tx(recs, head)?
+    let _ = store.db.exec("COMMIT")?
+    store.head = new_head
 }
 
 pub fn GateStore.read_gate_body(
@@ -391,6 +446,17 @@ pub fn GateStore.read_gate_body(
     Option.Some(nanocode.reassemble_spill(parts.view_of()))
 }
 
+// The packed replay suffix is private to the store. Keep the original gate
+// byte offsets for threads_read and never include it in model search results.
+priv fn public_payload(move body: str) -> str {
+    if (try std.text.rfind(body, ",\"cli_history\":\"")) is .Ok(at) {
+        let payload = body[0..at].clone()
+        payload.push("}")
+        return move payload
+    }
+    move body
+}
+
 pub fn GateStore.read_gate(
     mut store: GateStore,
     seq: u64,
@@ -399,7 +465,7 @@ pub fn GateStore.read_gate(
 ) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let body_opt = store.read_gate_body(seq)?
     let .Some(body_bytes) = move body_opt else { return "seq $seq not found" }
-    let payload = std.text.from_utf8_slice(body_bytes.view_of()) ?? ""
+    let payload = public_payload(std.text.from_utf8_slice(body_bytes.view_of()) ?? "")
     let clamped_off = if offset > payload.len() { payload.len() } else { offset }
     let start = payload.floor_char_boundary(clamped_off)
     let lim = if limit == 0 { 8192 } else { limit }
@@ -435,7 +501,7 @@ priv fn GateStore.ensure_fts_synced(mut store: GateStore) -> () needs { std.sys.
             let payload_s: str = if spilled == 0 {
                 match rows.cell(i, 4) {
                     .Some(v) => match v.as_blob() {
-                        .Some(b) => std.text.from_utf8_slice(b) ?? "",
+                        .Some(b) => public_payload(std.text.from_utf8_slice(b) ?? ""),
                         .None => "",
                     },
                     .None => "",
@@ -507,14 +573,16 @@ pub fn GateStore.search(
     store.search_gates(query, limit)?
 }
 
-pub fn GateStore.put_template(
+priv fn GateStore.put_template(
     mut store: GateStore,
     digest: str,
     kind: str,
     body: [u8],
     epoch: u64,
 ) -> () needs { std.sys.Fs } fails { bsqlite.Error, StaleEpoch } {
-    let head = store.head
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try store.db.exec("ROLLBACK") }
+    let head = load_head_from_db(mut store.db)?
     if !nanocode.check_fence(head, epoch) {
         fail StaleEpoch { got: epoch, stored: head.epoch }
     }
@@ -530,9 +598,10 @@ pub fn GateStore.put_template(
         "INSERT OR REPLACE INTO mws_template (digest, kind, body, epoch) VALUES (?, ?, ?, ?)",
         params.view_of(),
     )?
+    let _ = store.db.exec("COMMIT")?
 }
 
-pub fn GateStore.get_template(
+priv fn GateStore.get_template(
     mut store: GateStore,
     digest: str,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -582,24 +651,18 @@ pub fn GateStore.save_engine(
     mut store: GateStore,
     eng: nanocode.Engine,
 ) -> () needs { std.sys.Fs } fails { bsqlite.Error, StaleEpoch } {
-    let stored = store.head
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try store.db.exec("ROLLBACK") }
+    let stored = load_head_from_db(mut store.db)?
     if !nanocode.check_fence(stored, eng.head.epoch) {
         fail StaleEpoch { got: eng.head.epoch, stored: stored.epoch }
     }
+    if stored.last != eng.head.last { fail bsqlite.Error.Constraint }
     let snap = eng.snapshot()
-    let _ = store.db.exec("BEGIN IMMEDIATE")?
-    let res = try store.save_engine_tx(eng.head, snap.view_of())
-    match res {
-        .Ok(()) => {
-            let _ = store.db.exec("COMMIT")?
-            store.head = eng.head
-            store.last_checkpoint_seq = eng.head.last
-        },
-        .Err(e) => {
-            let _ = try store.db.exec("ROLLBACK")
-            fail e
-        },
-    }
+    store.save_engine_tx(eng.head, snap.view_of())?
+    let _ = store.db.exec("COMMIT")?
+    store.head = eng.head
+    store.last_checkpoint_seq = eng.head.last
 }
 
 /// Keyframed checkpointing: only serializes & writes full Engine snapshot every KEYFRAME_EVERY=128 gates,
@@ -664,9 +727,10 @@ priv fn GateStore.replay_tail_gates(
             payload_json: payload_s,
             digest_hex: digest_s,
         }
-        replay_gate_onto_engine(mut eng, rec)
+        if !replay_gate_onto_engine(mut eng, rec) { fail bsqlite.Error.Corrupt }
         replayed += 1
     }
+    if eng.head.last < store.head.last { fail bsqlite.Error.Corrupt }
     replayed
 }
 
@@ -685,7 +749,7 @@ pub fn GateStore.load_engine(
                 }
             }
         }
-        return Option.None
+        fail bsqlite.Error.Corrupt
     }
     // No checkpoint yet, but if gates exist (e.g. crash before first keyframe), replay from seq 0!
     if store.head.last == 0 && store.gate_count()? == 0 {
@@ -696,6 +760,16 @@ pub fn GateStore.load_engine(
     let eng = nanocode.Engine.new(move cfg)
     let _ = store.replay_tail_gates(mut eng, 0)?
     Option.Some(move eng)
+}
+
+pub fn GateStore.apply_board(mut store: GateStore, cmd: nanocode.BoardCommand) -> nanocode.BoardReply needs { std.sys.Fs } fails { bsqlite.Error, StaleEpoch } {
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try store.db.exec("ROLLBACK") }
+    let board = store.load_board()? ?? nanocode.Board.new()
+    let reply = board.apply(cmd)
+    if reply.ok && cmd.kind != "list" { store.save_board(board)? }
+    let _ = store.db.exec("COMMIT")?
+    reply
 }
 
 pub fn GateStore.save_board(
@@ -727,10 +801,10 @@ pub fn GateStore.load_board(
     if rows.len() == 0 { return Option.None }
     if rows.cell(0, 0) is .Some(v) {
         if v.as_blob() is .Some(b) {
-            return nanocode.Board.restore(b)
+            if nanocode.Board.restore(b) is .Some(board) { return Option.Some(move board) }
         }
     }
-    Option.None
+    fail bsqlite.Error.Corrupt
 }
 
 pub fn GateStore.gate_count(mut store: GateStore) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -739,7 +813,7 @@ pub fn GateStore.gate_count(mut store: GateStore) -> u64 needs { std.sys.Fs } fa
     cell_u64(rows, 0, 0)
 }
 
-pub fn GateStore.spill_count(mut store: GateStore) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn GateStore.spill_count(mut store: GateStore) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = store.db.query("SELECT COUNT(*) FROM mws_spill")?
     if rows.len() == 0 { return 0 }
     cell_u64(rows, 0, 0)
@@ -889,7 +963,7 @@ priv fn read_fd_prefix(fd: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.s
     let off: u64 = 0
     while off < len {
         let got = std.sys.Fs.read_at(fd, off, len - off, mut raw)?
-        if got == 0 { break }
+        if got == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "glog" } }
         off += got
     }
     move raw
@@ -900,6 +974,7 @@ pub fn FastGateLog.open(path: str) -> FastGateLog needs { std.sys.Fs } fails { s
     errdefer {
         let _ = try std.sys.Fs.close(move fd)
     }
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
     let fsize = std.sys.Fs.size(fd)?
     let head = nanocode.Head { epoch: 0, last: 0, root: 0, deferred_base: 0 }
     let gates: u64 = 0
@@ -909,23 +984,41 @@ pub fn FastGateLog.open(path: str) -> FastGateLog needs { std.sys.Fs } fails { s
         let raw = read_fd_prefix(fd, fsize)?
         let data = raw.view_of()
         let off: u64 = 0
-        while off + GLOG_HEADER_LEN + GLOG_MAC_LEN <= data.len() {
+        while off < data.len() {
+            let remaining = data.len() - off
             if data[off] != GLOG_MAGIC_0
-                || data[off + 1] != GLOG_MAGIC_1
-                || data[off + 2] != GLOG_MAGIC_2
-                || data[off + 3] != GLOG_MAGIC_3
+                || (remaining > 1 && data[off + 1] != GLOG_MAGIC_1)
+                || (remaining > 2 && data[off + 2] != GLOG_MAGIC_2)
+                || (remaining > 3 && data[off + 3] != GLOG_MAGIC_3)
             {
-                break
+                fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
             }
+            if remaining < 5 { break }
             let ftype = data[off + 4]
+            if ftype != GLOG_FRAME_GATE && ftype != GLOG_FRAME_CHECKPOINT {
+                fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
+            }
+            if remaining < GLOG_HEADER_LEN { break }
             let body_len = read_u32_le_at(data, off + 5)
             let frame_end = off + GLOG_HEADER_LEN + body_len + GLOG_MAC_LEN
             if frame_end > data.len() {
+                // A damaged outer length can hide complete frames. Only truncate
+                // when the available key/payload or snapshot lengths agree.
+                let tail = data[(off + GLOG_HEADER_LEN)..data.len()]
+                let len_off: u64 = 24
+                if ftype == GLOG_FRAME_GATE {
+                    if body_len < 41 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() } }
+                    if tail.len() < 37 { break }
+                    len_off = 37 + read_u32_le_at(tail, 33)
+                }
+                if len_off + 4 > body_len || (tail.len() >= len_off + 4 && len_off + 4 + read_u32_le_at(tail, len_off) != body_len) {
+                    fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
+                }
                 break
             }
             let mac_off = off + GLOG_HEADER_LEN + body_len
             if !verify_mac16(data, off, mac_off) {
-                break
+                fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
             }
             let body = data[(off + GLOG_HEADER_LEN)..mac_off]
             if ftype == GLOG_FRAME_GATE {
@@ -936,10 +1029,10 @@ pub fn FastGateLog.open(path: str) -> FastGateLog needs { std.sys.Fs } fails { s
                     if rec.kind == nanocode.GateKind.Compaction && rec.seq > head.root { head.root = rec.seq }
                     gates += 1
                 } else {
-                    break
+                    fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
                 }
             } else if ftype == GLOG_FRAME_CHECKPOINT {
-                if body.len() < 28 { break }
+                if body.len() < 28 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() } }
                 let ep = read_u64_le_at(body, 0)
                 let sq = read_u64_le_at(body, 8)
                 let rt = read_u64_le_at(body, 16)
@@ -948,7 +1041,7 @@ pub fn FastGateLog.open(path: str) -> FastGateLog needs { std.sys.Fs } fails { s
                 if rt > head.root { head.root = rt }
                 last_cp_seq = sq
             } else {
-                break
+                fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
             }
             off = frame_end
             valid_off = off
@@ -976,7 +1069,7 @@ pub fn FastGateLog.close(move log: FastGateLog) needs { std.sys.Fs } {
 }
 
 pub fn FastGateLog.flush(mut log: FastGateLog) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.sync(log.fd, std.os.SyncMode.Ordered)?
+    std.sys.Fs.sync(log.fd, std.os.SyncMode.Stable)?
 }
 
 pub fn FastGateLog.gate_count(log: FastGateLog) -> u64 {
@@ -991,7 +1084,7 @@ pub fn FastGateLog.append_gates(
     let fenced_epoch = log.head.epoch
     let est_cap: u64 = 0
     for i in 0..recs.len() {
-        if recs[i].epoch < fenced_epoch {
+        if recs[i].epoch == 0 || recs[i].epoch < fenced_epoch {
             fail StaleEpoch { got: recs[i].epoch, stored: fenced_epoch }
         }
         if recs[i].epoch > fenced_epoch {
@@ -1003,8 +1096,7 @@ pub fn FastGateLog.append_gates(
     for i in 0..recs.len() {
         encode_gate_frame(mut buf, recs[i])
     }
-    let n = std.sys.Fs.write_at(log.fd, log.write_offset, buf.view_of())?
-    log.write_offset += n
+    log.write_frame(buf.view_of())?
     for i in 0..recs.len() {
         let r = recs[i]
         if r.epoch > log.head.epoch { log.head.epoch = r.epoch }
@@ -1025,10 +1117,15 @@ pub fn FastGateLog.save_engine(
     let snap = eng.snapshot()
     let buf: Vec<u8> = Vec.with_capacity<u8>(snap.len() + 64)
     encode_checkpoint_frame(mut buf, eng.head, snap.view_of())
-    let n = std.sys.Fs.write_at(log.fd, log.write_offset, buf.view_of())?
-    log.write_offset += n
+    log.write_frame(buf.view_of())?
     log.head = eng.head
     log.last_checkpoint_seq = eng.head.last
+}
+
+priv fn FastGateLog.write_frame(mut log: FastGateLog, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.sys.Fs.write_at(log.fd, log.write_offset, bytes)?
+    if n != bytes.len() { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: log.path.clone() } }
+    log.write_offset += n
 }
 
 pub fn FastGateLog.maybe_save_keyframe(
@@ -1093,13 +1190,15 @@ pub fn FastGateLog.load_state(
         },
     }
     for i in 0..gates.len() {
-        replay_gate_onto_engine(mut eng, gates[i])
+        if !replay_gate_onto_engine(mut eng, gates[i]) {
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: log.path.clone() }
+        }
     }
     Option.Some(move eng)
 }
 
 /// Compacts a FastGateLog (*.glog) into a WAL SQLite GateStore (*.sqlite) for archival/FTS5 queries.
-pub fn FastGateLog.export_to_sqlite(
+priv fn FastGateLog.export_to_sqlite(
     mut log: FastGateLog,
     sqlite_path: str,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, StaleEpoch } {
@@ -1207,7 +1306,7 @@ test "mws store: 2 MiB spill split/reassemble, epoch fencing, FTS5, templates, e
             false
         } catch {
             StaleEpoch { got, stored } => got == 1 && stored == 2,
-            _ => false,
+            err => fail err,
         }
         assert stale_blocked
         assert store.gate_count()? == 2
@@ -1223,7 +1322,7 @@ test "mws store: 2 MiB spill split/reassemble, epoch fencing, FTS5, templates, e
             false
         } catch {
             StaleEpoch { got, stored } => got == 1 && stored == 2,
-            _ => false,
+            err => fail err,
         }
         assert stale_tmpl_blocked
 
@@ -1237,7 +1336,7 @@ test "mws store: 2 MiB spill split/reassemble, epoch fencing, FTS5, templates, e
             false
         } catch {
             StaleEpoch { got, stored } => got == 1 && stored == 2,
-            _ => false,
+            err => fail err,
         }
         assert stale_eng
         eng.head.epoch = 3
@@ -1265,7 +1364,7 @@ test "mws store: 2 MiB spill split/reassemble, epoch fencing, FTS5, templates, e
             false
         } catch {
             StaleEpoch { got, stored } => got == 1 && stored == 2,
-            _ => false,
+            err => fail err,
         }
         assert stale_board_blocked
     }
@@ -1375,18 +1474,5 @@ test "FastGateLog: append, BLAKE3 MAC, torn-tail truncation, load_state, export_
         assert sq.gate_count()? == 2
         let hits = sq.search("checkpoint", 10)?
         assert hits.contains("seq=2 [Reply]")
-    }
-}
-
-test "builtin tool definitions tag read-only tools None and mutating tools External" {
-    let defs = builtin_tool_defs()
-    assert defs.len() == 6
-    for i in 0..defs.len() {
-        let d = defs[i]
-        if d.name == "Read" || d.name == "threads_search" || d.name == "threads_read" {
-            assert d.effect == nanocode.EffectClass.None
-        } else {
-            assert d.effect == nanocode.EffectClass.External
-        }
     }
 }

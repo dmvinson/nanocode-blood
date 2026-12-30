@@ -52,7 +52,8 @@ priv fn persist_sqlite_delta(
     recs: [nanocode.GateRecord],
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let gate_ok = try {
-        store.append_gates(recs)?
+        let durable = native_records(eng, recs)
+        store.append_gates(durable.view_of())?
         true
     } catch {
         StaleEpoch { got, stored } => {
@@ -87,7 +88,8 @@ priv fn persist_glog_delta(
     recs: [nanocode.GateRecord],
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let gate_ok = try {
-        log.append_gates(recs)?
+        let durable = native_records(eng, recs)
+        log.append_gates(durable.view_of())?
         true
     } catch {
         StaleEpoch { got, stored } => {
@@ -102,6 +104,7 @@ priv fn persist_glog_delta(
     if !gate_ok { return false }
     try {
         let _ = log.maybe_save_keyframe(eng, false)?
+        log.flush()?
         true
     } catch {
         StaleEpoch { got, stored } => {
@@ -120,16 +123,16 @@ priv fn drive_native_turn_sqlite(
     mut store: GateStore,
     auth: ResolvedAuth,
     stream_out: bool,
-) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     loop (iter: u64 = 0) {
-        if iter > 256 { return "loop limit exceeded" }
+        if iter > 256 { return false }
         let ops = eng.drain_ops()
-        if ops.is_empty() { return eng.last_reply.clone() }
+        if ops.is_empty() { return eng.phase == nanocode.Phase.Idle }
         let finished = false
         for i in 0..ops.len() {
             let op = ops[i]
             if op.kind == "persist" {
-                let _ = persist_sqlite_delta(mut store, eng, op.records.view_of())
+                if !persist_sqlite_delta(mut store, eng, op.records.view_of()) { return false }
             } else if op.kind == "emit" && stream_out {
                 let ev = op.event_type
                 let txt = op.text
@@ -162,22 +165,8 @@ priv fn drive_native_turn_sqlite(
                 finished = true
             }
         }
-        if finished { return eng.last_reply.clone() }
+        if finished { return true }
         continue(iter + 1)
-    }
-}
-
-priv fn run_tool_no_sqlite(name: str, input_json: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
-    if name == "threads_search" || name == "threads_read" {
-        return ("$name requires --store sqlite", true)
-    }
-    let store_opt = (try GateStore.open("/tmp/.nanocode-ephemeral-tool.sqlite")).ok()
-    match move store_opt {
-        .Some(st) => {
-            defer GateStore.close(move st)
-            run_native_tool(name, input_json, mut st)
-        },
-        .None => ("failed to dispatch tool $name", true),
     }
 }
 
@@ -186,16 +175,16 @@ priv fn drive_native_turn_glog(
     mut log: FastGateLog,
     auth: ResolvedAuth,
     stream_out: bool,
-) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     loop (iter: u64 = 0) {
-        if iter > 256 { return "loop limit exceeded" }
+        if iter > 256 { return false }
         let ops = eng.drain_ops()
-        if ops.is_empty() { return eng.last_reply.clone() }
+        if ops.is_empty() { return eng.phase == nanocode.Phase.Idle }
         let finished = false
         for i in 0..ops.len() {
             let op = ops[i]
             if op.kind == "persist" {
-                let _ = persist_glog_delta(mut log, eng, op.records.view_of())
+                if !persist_glog_delta(mut log, eng, op.records.view_of()) { return false }
             } else if op.kind == "emit" && stream_out {
                 let ev = op.event_type
                 let txt = op.text
@@ -228,7 +217,7 @@ priv fn drive_native_turn_glog(
                 finished = true
             }
         }
-        if finished { return eng.last_reply.clone() }
+        if finished { return true }
         continue(iter + 1)
     }
 }
@@ -366,7 +355,7 @@ priv fn drive_bench_turn_glog(
         for i in 0..ops.len() {
             let op = ops[i]
             if op.kind == "persist" {
-                let _ = persist_glog_delta(mut log, eng, op.records.view_of())
+                if !persist_glog_delta(mut log, eng, op.records.view_of()) { return }
             } else if op.kind == "http" {
                 let resp_body = if http_step == 0 { tool_sse.clone() } else { BENCH_DONE_JSON.clone() }
                 http_step += 1
@@ -414,7 +403,7 @@ priv fn drive_bench_turn_sqlite(
         for i in 0..ops.len() {
             let op = ops[i]
             if op.kind == "persist" {
-                let _ = persist_sqlite_delta(mut store, eng, op.records.view_of())
+                if !persist_sqlite_delta(mut store, eng, op.records.view_of()) { return }
             } else if op.kind == "http" {
                 let resp_body = if http_step == 0 { tool_sse.clone() } else { BENCH_DONE_JSON.clone() }
                 http_step += 1
@@ -481,7 +470,7 @@ priv fn bench_one_glog(turns: u64, glog_path: str, tag: str) -> BenchMetrics nee
     remove_if_exists(glog_path)
     let log_res = try FastGateLog.open(glog_path)
     let .Ok(log) = move log_res else {
-        return BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+        return failed_bench()
     }
     let eng = new_bench_engine()
     let t0 = now_us()
@@ -502,13 +491,14 @@ priv fn bench_one_glog(turns: u64, glog_path: str, tag: str) -> BenchMetrics nee
     // Cold resume measurement
     let r0 = now_us()
     let log2_res = try FastGateLog.open(glog_path)
-    match move log2_res {
+    let valid = match move log2_res {
         .Ok(log2) => {
-            let _ = try log2.load_state()
-            FastGateLog.close(move log2)
+            defer FastGateLog.close(move log2)
+            resumed_ok((try log2.load_state()).ok() ?? Option.None, eng)
         },
-        .Err(_) => {},
+        .Err(_) => false,
     }
+    if !valid { return failed_bench() }
     let resume_us = now_us() - r0
     BenchMetrics {
         elapsed_us,
@@ -527,7 +517,7 @@ priv fn bench_one_sqlite(turns: u64, db_path: str, tag: str) -> BenchMetrics nee
     remove_if_exists("$db_path-shm")
     let store_res = try GateStore.open(db_path)
     let .Ok(store) = move store_res else {
-        return BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+        return failed_bench()
     }
     let eng = new_bench_engine()
     let t0 = now_us()
@@ -548,13 +538,14 @@ priv fn bench_one_sqlite(turns: u64, db_path: str, tag: str) -> BenchMetrics nee
     // Cold resume measurement
     let r0 = now_us()
     let st2_res = try GateStore.open(db_path)
-    match move st2_res {
+    let valid = match move st2_res {
         .Ok(st2) => {
-            let _ = try st2.load_engine()
-            GateStore.close(move st2)
+            defer GateStore.close(move st2)
+            resumed_ok((try st2.load_engine()).ok() ?? Option.None, eng)
         },
-        .Err(_) => {},
+        .Err(_) => false,
     }
+    if !valid { return failed_bench() }
     let resume_us = now_us() - r0
     BenchMetrics {
         elapsed_us,
@@ -658,14 +649,18 @@ priv fn run_bench_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.
     let sq_us_sum: u64 = 0
     let glog_res_sum: u64 = 0
     let sq_res_sum: u64 = 0
-    let last_sq = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
-    let last_glog = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
-    let last_mem = BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
+    let last_sq = failed_bench()
 
     for r in 0..rounds {
-        last_mem = bench_one_memory(turns, "m$r")
-        last_glog = bench_one_glog(turns, glog_path, "g$r")
+        let last_mem = bench_one_memory(turns, "m$r")
+        let last_glog = bench_one_glog(turns, glog_path, "g$r")
         last_sq = bench_one_sqlite(turns, db_path, "s$r")
+        if last_mem.ro_gates != turns || last_mem.ext_gates != want_ext
+            || last_glog.ro_gates != turns || last_glog.ext_gates != want_ext
+            || last_sq.ro_gates != turns || last_sq.ext_gates != want_ext {
+            std.sys.Stdio.eprintln("MWS gate count or cold resume failed in round $r")
+            return 1u8
+        }
         mem_us_sum += last_mem.elapsed_us
         glog_us_sum += last_glog.elapsed_us
         sq_us_sum += last_sq.elapsed_us
@@ -705,14 +700,20 @@ priv fn run_bench_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.
         let rs_ms = rs.resume_us.to_f64() / 1000.0
         let rg_gates = rg.total_gates
         let rs_gates = rs.total_gates
+        if rg_gates != half * 3 || rs_gates != half * 3 { return 1u8 }
         write_stdout("cold_resume[$resume_turns turns]: glog_ms=$rg_ms (gates=$rg_gates) sqlite_ms=$rs_ms (gates=$rs_gates)\n")
     }
 
-    if ro != turns || ext != want_ext || last_glog.ro_gates != turns || last_glog.ext_gates != want_ext {
-        std.sys.Stdio.eprintln("MWS invariant failed: expected readonly_gates=$turns and external_gates=$want_ext")
-        return 1u8
-    }
     0u8
+}
+
+priv fn resumed_ok(loaded: Option<nanocode.Engine>, eng: nanocode.Engine) -> bool {
+    let .Some(state) = loaded else { return false }
+    state.head.last == eng.head.last && state.turn_id == eng.turn_id && state.last_reply == "ok"
+}
+
+priv fn failed_bench() -> BenchMetrics {
+    BenchMetrics { elapsed_us: 0, ro_gates: 0, ext_gates: 0, total_gates: 0, checkpoint_bytes: 0, resume_us: 0, cost_usd: 0.0 }
 }
 
 // ============================================================================
@@ -818,6 +819,17 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
         }
     }
 
+    // Concurrent schema initialization can reject both claims before BEGIN.
+    // Serialize board processes from open through close, including WAL setup.
+    let .Ok(fd) = try std.sys.Fs.open("$db_path.board-lock", std.sys.OpenHow.ReadWriteCreate) else {
+        std.sys.Stdio.eprintln("failed to open board: $db_path")
+        return 1u8
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if (try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)) is .Err(_) {
+        std.sys.Stdio.eprintln("failed to lock board: $db_path")
+        return 1u8
+    }
     let store_res = try GateStore.open(db_path)
     let .Ok(store) = move store_res else {
         std.sys.Stdio.eprintln("failed to open sqlite db: $db_path")
@@ -825,18 +837,10 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
     defer GateStore.close(move store)
 
-    let board_opt: Option<nanocode.Board> = (try store.load_board()).ok() ?? Option.None
-    let board = match move board_opt {
-        .Some(existing) => move existing,
-        .None => nanocode.Board.new(),
-    }
-
     let cmd = nanocode.BoardCommand.make(sub)
     cmd.now_ms = now_ms()
-    let mutate = false
 
     if sub == "post" {
-        mutate = true
         if id.is_empty() && !pos.is_empty() {
             id = pos[0].clone()
             if title.is_empty() && pos.len() > 1 {
@@ -858,7 +862,6 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
         cmd.needs = split_csv(needs_csv)
         cmd.max_retries = retries
     } else if sub == "claim" {
-        mutate = true
         if owner.is_empty() {
             owner = if !pos.is_empty() { pos[0].clone() } else { "cli" }
         }
@@ -866,7 +869,6 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
         cmd.label = label
         cmd.lease_ms = lease_ms
     } else if sub == "complete" {
-        mutate = true
         if id.is_empty() && pos.len() > 0 { id = pos[0].clone() }
         if owner.is_empty() && pos.len() > 1 { owner = pos[1].clone() }
         if lease_epoch == 0 && pos.len() > 2 {
@@ -882,34 +884,25 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
         cmd.owner = owner
         cmd.lease_epoch = lease_epoch
         cmd.text = output_s
-    } else if sub == "list" {
-        mutate = false
-    } else {
+    } else if sub != "list" {
         std.sys.Stdio.eprintln("unknown board subcommand: $sub (expected post|claim|complete|list)")
         return 1u8
     }
 
-    let reply = board.apply(cmd)
+    let reply = try { store.apply_board(cmd)? } catch {
+        StaleEpoch { got, stored } => {
+            std.sys.Stdio.eprintln("board epoch fence rejected save: got=$got stored=$stored")
+            return 1u8
+        },
+        err => {
+            std.sys.Stdio.eprintln("board $sub failed: $err")
+            return 1u8
+        },
+    }
     if !reply.ok {
         let err_msg = reply.error
         std.sys.Stdio.eprintln("board $sub failed: $err_msg")
         return 1u8
-    }
-    if mutate {
-        let saved = try {
-            store.save_board(board)?
-            true
-        } catch {
-            StaleEpoch { got, stored } => {
-                std.sys.Stdio.eprintln("board epoch fence rejected save: got=$got stored=$stored")
-                false
-            },
-            err => {
-                std.sys.Stdio.eprintln("failed to save board: $err")
-                false
-            },
-        }
-        if !saved { return 1u8 }
     }
     if as_json {
         let encoded = std.json.encode(reply)
@@ -933,6 +926,38 @@ priv fn run_board_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std
 // ============================================================================
 // Main entrypoint
 // ============================================================================
+
+priv fn prepare_turn(
+    move loaded: Option<nanocode.Engine>, provider: nanocode.Provider, model: str,
+    base_url: str, resume: bool, prompt: str, ts: u64,
+) -> (nanocode.Engine, ResolvedAuth, http.ClientFetchConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let eng = match move loaded {
+        .Some(existing) => move existing,
+        .None => {
+            let cfg = nanocode.default_config(provider, model)
+            cfg.tools = builtin_tool_defs()
+            nanocode.Engine.new(move cfg)
+        },
+    }
+    // Resolve fresh credentials for the restored wire provider, not the CLI default.
+    let auth = resolve_auth(eng.config.provider, base_url)
+    eng.config.base_url = auth.base_url.clone()
+    let local = auth.base_url.starts_with("http://")
+    let fetch = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+    let cmd = nanocode.make_command(if resume { "recover" } else { "prompt" })
+    if !resume {
+        if eng.phase != nanocode.Phase.Idle {
+            std.sys.Stdio.eprintln("unfinished turn: run resume before sending another prompt")
+            return (move eng, move auth, move fetch)
+        }
+        let next = eng.head.next()
+        cmd.id = "cli-$next-$ts"
+        cmd.text = prompt.clone()
+    }
+    cmd.now_ms = ts
+    eng.command(cmd)
+    (move eng, move auth, move fetch)
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -985,25 +1010,10 @@ pub fn main() -> u8 {
             }
         }
         let provider = nanocode.resolve_wire_provider(provider_s, model_s)
-        let auth = resolve_auth(provider, base_url)
-        let effective_url = if !base_url.is_empty() { base_url.clone() } else { auth.base_url.clone() }
-        let allow_local = effective_url.starts_with("http://")
-        let fetch_cfg = http.ClientFetchConfig {
-            allow_http: allow_local,
-            allow_private_ips: allow_local,
-        }
         let ts = now_ms()
 
         if store_kind == "memory" {
-            let cfg = nanocode.default_config(provider, model_s)
-            if !effective_url.is_empty() { cfg.base_url = effective_url }
-            cfg.tools = builtin_tool_defs()
-            let eng = nanocode.Engine.new(move cfg)
-            let cmd = nanocode.make_command("prompt")
-            cmd.id = "cli-$ts"
-            cmd.text = prompt
-            cmd.now_ms = ts
-            eng.command(cmd)
+            let (eng, auth, fetch_cfg) = prepare_turn(Option.None, provider, model_s, base_url, false, prompt, ts)
             let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
                 drive_native_turn_memory(mut eng, auth, stream_out)
             }
@@ -1019,35 +1029,16 @@ pub fn main() -> u8 {
                 return 1u8
             }
             defer FastGateLog.close(move log)
-            let eng_opt: Option<nanocode.Engine> = (try log.load_state()).ok() ?? Option.None
-            let eng = match move eng_opt {
-                .Some(existing) => {
-                    let cur = move existing
-                    if !effective_url.is_empty() { cur.config.base_url = effective_url }
-                    move cur
-                },
-                .None => {
-                    let cfg = nanocode.default_config(provider, model_s)
-                    if !effective_url.is_empty() { cfg.base_url = effective_url }
-                    cfg.tools = builtin_tool_defs()
-                    nanocode.Engine.new(move cfg)
-                },
+            let .Ok(loaded) = try log.load_state() else {
+                std.sys.Stdio.eprintln("failed to load glog state")
+                return 1u8
             }
-            if args[0] == "resume" {
-                let cmd = nanocode.make_command("recover")
-                cmd.now_ms = ts
-                eng.command(cmd)
-            } else {
-                let cmd = nanocode.make_command("prompt")
-                cmd.id = "cli-$ts"
-                cmd.text = prompt
-                cmd.now_ms = ts
-                eng.command(cmd)
-            }
-            let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            let (eng, auth, fetch_cfg) = prepare_turn(move loaded, provider, model_s, base_url, args[0] == "resume", prompt, ts)
+            let ok = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
                 drive_native_turn_glog(mut eng, mut log, auth, stream_out)
             }
-            let _ = try log.flush()
+            if !ok { return 1u8 }
+            let reply = eng.last_reply
             write_stdout("$reply\n")
             return 0u8
         }
@@ -1060,34 +1051,16 @@ pub fn main() -> u8 {
         }
         defer GateStore.close(move store)
 
-        let eng_opt: Option<nanocode.Engine> = (try store.load_engine()).ok() ?? Option.None
-        let eng = match move eng_opt {
-            .Some(existing) => {
-                let cur = move existing
-                if !effective_url.is_empty() { cur.config.base_url = effective_url }
-                move cur
-            },
-            .None => {
-                let cfg = nanocode.default_config(provider, model_s)
-                if !effective_url.is_empty() { cfg.base_url = effective_url }
-                cfg.tools = builtin_tool_defs()
-                nanocode.Engine.new(move cfg)
-            },
+        let .Ok(loaded) = try store.load_engine() else {
+            std.sys.Stdio.eprintln("failed to load sqlite state")
+            return 1u8
         }
-        if args[0] == "resume" {
-            let cmd = nanocode.make_command("recover")
-            cmd.now_ms = ts
-            eng.command(cmd)
-        } else {
-            let cmd = nanocode.make_command("prompt")
-            cmd.id = "cli-$ts"
-            cmd.text = prompt
-            cmd.now_ms = ts
-            eng.command(cmd)
-        }
-        let reply = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        let (eng, auth, fetch_cfg) = prepare_turn(move loaded, provider, model_s, base_url, args[0] == "resume", prompt, ts)
+        let ok = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
             drive_native_turn_sqlite(mut eng, mut store, auth, stream_out)
         }
+        if !ok { return 1u8 }
+        let reply = eng.last_reply
         write_stdout("$reply\n")
         0u8
     }

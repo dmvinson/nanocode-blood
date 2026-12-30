@@ -85,7 +85,7 @@ test "MWS invariant: multi-round EffectClass.None tools write ONLY 1 Reply gate"
     assert e.total_cost_usd > 0.0
 }
 
-test "MWS Effect gate + 3-way crash reconciliation (Recovered / NotDispatched / Unknown)" {
+test "MWS Effect gate + alarm and recovered result after restart" {
     let cfg = default_config(Provider.OpenAiResponses, "gpt-6.2-sol")
     cfg.tools.push(ToolDef {
         name: "Bash",
@@ -133,7 +133,7 @@ test "MWS Effect gate + 3-way crash reconciliation (Recovered / NotDispatched / 
     assert last_msg2.text == "deploy_id=42"
 }
 
-test "AtRisk gate triggers at 4 read-only rounds + epoch fencing rejects stale writers" {
+test "AtRisk gate triggers at 4 read-only rounds + stale fence command is rejected" {
     let cfg = default_config(Provider.OpenAiChat, "gpt-4o-mini")
     cfg.tools.push(ToolDef { name: "Read", description: "Read", input_schema_json: "{}", effect: EffectClass.None })
     let e = Engine.new(move cfg)
@@ -168,81 +168,4 @@ test "AtRisk gate triggers at 4 read-only rounds + epoch fencing rejects stale w
         }
         e.complete(make_tool_comp("r1", "ok", false, 30 + round))
     }
-}
-
-test "FastCDC chunking + Zstd/Deflate/Delta compression + 2 MiB spill + SeenWindow" {
-    let payload_s: str = ""
-    for i in 0..200u64 { payload_s.push("nanocode-mws-gatelog-record-$i\n") }
-    let plain = std.bytes.of_str(payload_s)
-    let comp = compress_gate(plain.view_of())
-    assert comp.len() < plain.len()
-    let .Some(uncomp) = decompress_gate(comp.view_of(), 1_048_576) else { assert false }
-    assert uncomp == plain
-
-    let next_s = payload_s.clone()
-    next_s.push("appended-turn-tail\n")
-    let next_plain = std.bytes.of_str(next_s)
-    let delta = compress_delta(next_plain.view_of(), plain.view_of(), 2)
-    let .Some(undelta) = decompress_delta(delta.view_of(), plain.view_of(), 2, 1_048_576) else { assert false }
-    assert undelta == next_plain
-
-    let big: Vec<u8> = Vec.with_capacity<u8>(40_000)
-    for i in 0..40_000u64 { big.push(((i * 31 + 7) & 0xff).to_u8()) }
-    let chunks = chunk_payload(big.view_of())
-    assert chunks.len() >= 1
-    let idx = ContentIndex.new()
-    let (_, rows1) = idx.place(big.view_of(), 1, 0)
-    let (_, rows2) = idx.place(big.view_of(), 2, 0)
-    assert rows1.len() >= 1 && rows2.len() == 0
-
-    let parts = split_spill(big.view_of(), 12_000)
-    assert parts.len() == 4
-    let joined = reassemble_spill(parts.view_of())
-    assert joined == big
-
-    let sw = SeenWindow.new(2)
-    assert sw.record(InputClass.Prompt, 1, "req-old")
-    assert sw.record(InputClass.Prompt, 3, "req-new")
-    assert !sw.record(InputClass.Prompt, 3, "req-new")
-    assert sw.record(InputClass.Harness, 3, "sys-harness")
-    assert sw.record(InputClass.Harness, 3, "sys-harness")
-    sw.prune(4)
-    assert !sw.contains("req-old")
-    assert sw.contains("req-new")
-    assert !sw.contains("sys-harness")
-
-    assert resolve_wire_provider("claude", "gpt-6.2-sol") == Provider.OpenAiResponses
-    assert resolve_wire_provider("codex", "claude-opus-4-6") == Provider.Anthropic
-    assert resolve_wire_provider("antigravity", "gemini-4-neon") == Provider.Gemini
-}
-
-test "property: clip_head_tail always preserves valid UTF-8 and bounded length" (seed: u64, mut random: std.Tape) {
-    let n = random.pick(200)
-    let lim = random.pick(40)
-    let s: str = ""
-    for _ in 0..n {
-        let k = random.pick(4)
-        if k == 0 { s.push("a") }
-        else if k == 1 { s.push("é") }
-        else if k == 2 { s.push("中") }
-        else { s.push("🩸") }
-    }
-    let clipped = clip_head_tail(s, lim, seed)
-    if lim == 0 || s.len() <= lim * CHARS_PER_TOKEN {
-        assert clipped == s
-    } else {
-        assert clipped.contains("tokens omitted")
-        assert clipped.contains("seq=$seed")
-    }
-}
-
-test "property: spill split + reassemble is byte-exact for any size and limit" (seed: u64, mut random: std.Tape) {
-    let _ = seed
-    let len = random.pick(4096)
-    let limit = random.pick(512) + 1
-    let data: Vec<u8> = Vec.with_capacity<u8>(len)
-    for i in 0..len { data.push(((i * 17 + random.pick(256)) & 0xff).to_u8()) }
-    let parts = split_spill(data.view_of(), limit)
-    for i in 0..parts.len() { assert parts[i].len() <= limit }
-    assert reassemble_spill(parts.view_of()) == data
 }

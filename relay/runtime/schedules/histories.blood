@@ -96,7 +96,7 @@ pub fn history(raw: [u8], mut out: [u8]) -> i32 {
 
 // Follow dependencies in the original order. Otherwise deleting the middle
 // Commit/Edit in Edit Commit Edit Commit silently retargets the last write.
-priv struct Removed { edit: bool = false, read: bool = false, partition: bool = false, expiry: bool = false }
+priv struct Removed { edit: bool = false, read: bool = false }
 
 // A zero deletion validates the unmodified replay. A cut also removes its
 // consumers; reject any remaining state mismatch instead of inventing inputs.
@@ -117,6 +117,17 @@ pub fn shrink_history(raw: [u8], mut out: [u8]) -> i32 {
         let peer = input.peer
         if peer >= 3 { return -1 }
         let cut = i >= start && i < start + request.count.to_u64()
+        // A cut can merge adjacent outages. Only discard a reconnect if
+        // the surviving prefix no longer needs one. A removed refresh also
+        // invalidates authority actions that would now use a stale snapshot.
+        if request.count != 0 {
+            match input.op {
+                .Rejoin => { cut = cut || devices[peer].link != Link.Offline },
+                .Login => { cut = cut || devices[peer].link != Link.Expired },
+                .Propose | .Approve | .Send => { cut = cut || devices[peer].seen != owner.version },
+                _ => {},
+            }
+        }
         match input.op {
             .Edit => { removed[peer].edit = cut },
             .Commit => { cut = cut || removed[peer].edit; note = cut },
@@ -125,11 +136,7 @@ pub fn shrink_history(raw: [u8], mut out: [u8]) -> i32 {
             .Send => { cut = cut || approval },
             .Read => { removed[peer].read = cut },
             .Deliver => { cut = cut || removed[peer].read },
-            .Partition => { removed[peer].partition = cut },
-            .Rejoin => { cut = cut || removed[peer].partition },
-            .Expire => { removed[peer].expiry = cut },
-            .Login => { cut = cut || removed[peer].expiry },
-            .Evict | .Poll => {},
+            .Partition | .Rejoin | .Expire | .Login | .Evict | .Poll => {},
         }
         if cut { continue }
         if !choices(devices[peer], owner).contains(input.op) {

@@ -52,8 +52,7 @@ struct Row: Decodable {
   var command: [String: Any] { action.mapValues(\.value) }
   var controlID: String { command["type"] as? String ?? kind }
   var appIcon: String {
-    ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield",
-     "trip": "mountain.2", "pack": "checklist", "expenses": "wallet.pass", "notes": "book"][target] ?? "square"
+    ["connections": "link", "memory": "bookmark", "approvals": "checkmark.shield"][target] ?? "square"
   }
   let editorKey: String?
   var draftKey: String { editorKey ?? (kind + ":" + key + ":" + title) }
@@ -259,7 +258,7 @@ private struct Diagnostic: Decodable {
   private var state: [String: Any] = [:]
   private(set) var busy = false
   var screen: Screen?
-  var page = ProcessInfo.processInfo.environment["RELAY_PAGE"] ?? "chat"
+  var page = "chat"
   var thread = ""
   var connection = ""
   var tool = ""
@@ -820,7 +819,6 @@ struct Editor: View {
   let row: Row
   @State private var selection = BotModel()
   private var creatingBot: Bool { row.command["type"] as? String == "bot.create" }
-  @State var amount = ""
   private var recipient: Binding<String> {
     let key = "recipient:" + row.key
     func select(_ id: String) -> String? {
@@ -836,7 +834,6 @@ struct Editor: View {
   private var extras: some View {
     ChatExtras(model: model, thread: row.key, photo: $photo, file: $file, voice: voice)
   }
-  @State private var intent = [String: Any]()
   @FocusState var focused: Bool
   private var text: Binding<String> {
     Binding(
@@ -848,14 +845,13 @@ struct Editor: View {
        let ids = result["members"] as? [String] { members = ids }
   }
   private var fields: [String: Any] {
-    ["text": text.wrappedValue, "amount": amount, "members": members,
+    ["text": text.wrappedValue, "members": members,
      "provider": selection.provider.prefix, "model": selection.id]
   }
   private var input: [String: Any] {
     var input = fields
     input["kind"] = row.kind
     input["action"] = row.command
-    input["detail"] = row.detail
     input["busy"] = sending || voice.active || photo != nil || file != nil
     input["attachment"] = model.attachments[row.key] != nil
     input["recipients"] = row.recipients
@@ -865,15 +861,11 @@ struct Editor: View {
   }
   private var ready: Bool { model.formReady(input) }
   private func submit() {
-    var request = input
-    request["previous"] = intent
-    request["clientId"] = UUID().uuidString
-    guard let (effect, cmd) = model.submitForm(request) else { return }
+    guard let (effect, cmd) = model.submitForm(input) else { return }
     if effect == "send" {
       model.enqueue(cmd, composing: true)
       return
     }
-    if cmd["clientId"] != nil { intent = cmd }
     let known = model.page == "new" ? model.screen?.inbox.map(\.key) ?? [] : []
     let submitted = fields
     sending = true
@@ -882,18 +874,14 @@ struct Editor: View {
       sending = false
       var completion: [String: Any] = ["event": "complete", "kind": row.kind, "action": row.command,
         "accepted": sent, "submitted": submitted, "current": fields]
-      completion["clientId"] = cmd["clientId"]
-      completion["currentId"] = intent["clientId"]
       if model.page == "new" {
         completion["page"] = model.page
         completion["known"] = known
         completion["rooms"] = model.screen?.inbox.map(\.key) ?? []
       }
       guard let done = try? clientStep("forms", completion) else { return }
-      if done["retire"] as? Bool == true { intent = [:] }
       if done["clear"] as? Bool == true {
         model.drafts[row.draftKey] = nil
-        amount = ""
         members = []
         selection = BotModel()
       }
@@ -927,7 +915,7 @@ struct Editor: View {
                 Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title3)
                   .foregroundStyle(.white.opacity(on ? 1 : 0.35))
               }.frame(minHeight: 48).contentShape(Rectangle())
-            }.accessibilityAddTraits(on ? .isSelected : [])
+            }.accessibilityAddTraits(on ? .isSelected : []).accessibilityIdentifier("member." + bot.id)
           }
         } else if creatingBot {
           Text("New bot").font(.headline)
@@ -945,22 +933,21 @@ struct Editor: View {
               Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
             }.font(.footnote).padding(.horizontal, 14).frame(minHeight: 34).floating(Capsule())
               .frame(minHeight: 44).contentShape(Rectangle())
-          }
+          }.accessibilityIdentifier("recipient")
         }
-        if row.kind == "call" || row.kind == "editor" {
+        if row.kind == "call" {
           VStack(alignment: .trailing, spacing: 8) {
             TextEditor(text: text).focused($focused).scrollContentBackground(.hidden)
-              .font(row.kind == "call" ? .callout.monospaced() : .body)
-              .frame(minHeight: row.kind == "call" ? 88 : 260)
-              .autocorrectionDisabled(row.kind == "call")
-              .textInputAutocapitalization(row.kind == "call" ? .never : .sentences)
-              .accessibilityLabel(row.kind == "call" ? "JSON arguments · " + row.title : row.title)
+              .font(.callout.monospaced()).frame(minHeight: 88)
+              .autocorrectionDisabled().textInputAutocapitalization(.never)
+              .accessibilityLabel("JSON arguments · " + row.title)
+              .accessibilityIdentifier(row.controlID + ".text")
             HStack(spacing: 10) {
               if focused {
                 Button("Done") { focused = false }.padding(.horizontal, 14).frame(minHeight: 44)
               }
               Button(action: submit) {
-                Text(row.kind == "call" ? row.title : "Save").fontWeight(.semibold)
+                Text(row.title).fontWeight(.semibold)
                   .padding(.horizontal, 18).frame(minHeight: 44).foregroundStyle(.black)
                   .background(.white.opacity(ready ? 1 : 0.35), in: Capsule())
               }.disabled(!ready).accessibilityIdentifier(row.controlID)
@@ -972,15 +959,10 @@ struct Editor: View {
             if row.kind == "compose" { extras }
             TextField(row.title, text: text, prompt: Text(row.title).foregroundColor(.white.opacity(0.62)),
                       axis: row.kind == "compose" ? .vertical : .horizontal)
+              .accessibilityIdentifier(row.controlID + ".text")
               .lineLimit(row.kind == "compose" ? 1...6 : 1...1).focused($focused)
               .submitLabel(.done).onSubmit { if ready { submit() } }
               .frame(minHeight: 44)
-            if row.kind == "cost" {
-              TextField("Amount", text: $amount).keyboardType(.numbersAndPunctuation)
-                .multilineTextAlignment(.trailing).submitLabel(.done)
-                .onSubmit { if ready { submit() } }
-                .frame(width: 84).frame(minHeight: 44)
-            }
             Button(action: submit) {
               Group {
                 if sending {
@@ -1009,7 +991,7 @@ struct Editor: View {
             bot.name,
             isOn: Binding(
               get: { members.contains(bot.id) },
-              set: { _ in toggle(bot.id) }))
+              set: { _ in toggle(bot.id) })).accessibilityIdentifier("member." + bot.id)
         }
       }
       if row.recipients.count > 1 {
@@ -1017,21 +999,27 @@ struct Editor: View {
           ForEach(row.recipients, id: \.self) { id in
             Text(model.screen?.bots.first { $0.id == id }?.name ?? id).tag(id)
           }
-        }
+        }.accessibilityIdentifier("recipient")
       }
       HStack {
         if row.kind == "compose" { extras }
         if row.kind == "call" {
           TextEditor(text: text).font(.body.monospaced()).frame(height: 72)
+            .autocorrectionDisabled().focused($focused)
+            .onChange(of: focused) {
+              // Smart quotes turn valid JSON into invalid tool arguments.
+              guard focused, let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
+              editor.isAutomaticQuoteSubstitutionEnabled = false
+              editor.isAutomaticDashSubstitutionEnabled = false
+            }
+            .accessibilityIdentifier(row.controlID + ".text")
             .accessibilityLabel("JSON arguments · " + row.title)
-        } else if row.kind == "editor" {
-          TextEditor(text: text).frame(minHeight: 220).accessibilityLabel(row.title)
         } else {
           TextField(row.title, text: text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain)
+            .accessibilityIdentifier(row.controlID + ".text")
         }
-        if row.kind == "cost" { TextField("Amount", text: $amount).frame(width: 80) }
         Button(
-          row.kind == "call" ? row.title : row.kind == "compose" ? "Send" : row.kind == "editor" ? "Save" : "Add",
+          row.kind == "call" ? row.title : row.kind == "compose" ? "Send" : "Add",
           action: submit
         ).padding(.horizontal, 12).padding(.vertical, 6).foregroundStyle(.black)
           .background(.white, in: RoundedRectangle(cornerRadius: 8))
@@ -1174,7 +1162,8 @@ private struct MCPSetup: View {
     VStack(alignment: .leading, spacing: 12) {
       Text(row.title).font(.headline)
       Text("Name").font(.subheadline).accessibilityHidden(true)
-      TextField("Name", text: $name, prompt: Text("My workspace"))
+      TextField("Name", text: $name)
+        .accessibilityIdentifier("mcp.name")
       if !row.recipients.isEmpty {
         LabeledContent("Transport") {
           Picker("Transport", selection: $transport) {
@@ -1191,7 +1180,7 @@ private struct MCPSetup: View {
         }
       } else {
         Text("Server URL").font(.subheadline).accessibilityHidden(true)
-        TextField("Server URL", text: $endpoint, prompt: Text(verbatim: "https://example.com/mcp"))
+        TextField("Server URL", text: $endpoint)
           .accessibilityIdentifier("mcp.endpoint")
           .autocorrectionDisabled()
           #if os(iOS)
@@ -1298,15 +1287,6 @@ struct Widget: View {
     default: break
     }
   }
-  #if os(macOS)
-    private static let coast = Bundle.main.url(forResource: "coast", withExtension: "png")
-      .flatMap(NSImage.init(contentsOf:)).map(Image.init(nsImage:))
-  #elseif RELAY_ACCESS
-    fileprivate static let coast: Image? = Image("coast")
-  #else
-    fileprivate static let coast = Bundle.main.path(forResource: "coast", ofType: "png")
-      .flatMap(UIImage.init(contentsOfFile:)).map(Image.init(uiImage:))
-  #endif
   var body: some View {
     if row.kind == "connectChatGPT" {
       Button(row.title) { model.connectChatGPT() }
@@ -1356,7 +1336,7 @@ struct Widget: View {
       }.frame(maxWidth: .infinity, alignment: .leading)
     } else if row.kind == "mine" {
       MessageText(model: model, text: row.detail, mine: true)
-    } else if row.kind == "message" && (model.page == "approvals" || model.page == "memory") {
+    } else if row.kind == "message" && model.page == "memory" {
       VStack(alignment: .leading, spacing: 6) {
         Text(row.title.capitalized).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
         Text(row.detail).textSelection(.enabled)
@@ -1369,20 +1349,6 @@ struct Widget: View {
           MessageText(model: model, text: row.detail, blocks: row.blocks)
         }
       }
-    } else if row.kind == "poster" {
-      Button {
-        if !row.target.isEmpty { model.open(row.target) }
-      } label: {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(row.title).font(.largeTitle.bold())
-          Text(row.detail)
-        }.padding().frame(maxWidth: .infinity, minHeight: 185, alignment: .leading)
-          .background {
-            Self.coast?.renderingMode(.original).resizable().scaledToFill().accessibilityHidden(true)
-              .overlay(LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .leading, endPoint: .trailing))
-          }
-          .clipShape(RoundedRectangle(cornerRadius: 14))
-      }
     } else if let approve = row.command["approve"] as? Bool {
       Button {
         submitAction()
@@ -1391,7 +1357,7 @@ struct Widget: View {
           .foregroundStyle(approve ? Color.black : Color.white)
           .background(approve ? Color.white : Color.white.opacity(0.09), in: Capsule())
       }.buttonStyle(.plain).id(row.draftKey).accessibilityIdentifier(row.controlID)
-    } else if row.kind == "heading" || row.kind == "amount" {
+    } else if row.kind == "heading" {
       HStack {
         Text(row.title).font(.headline)
         Spacer()
@@ -1407,11 +1373,8 @@ struct Widget: View {
       } label: {
         HStack(spacing: 10) {
           if row.kind == "thread" { Avatar(name: row.title) }
-          if row.kind == "tile" || row.kind == "card" {
+          if row.kind == "tile" {
             Image(systemName: row.appIcon).font(.title2)
-          }
-          if row.kind == "check" || row.kind == "choice" {
-            Image(systemName: row.selected ? "checkmark.square.fill" : "square")
           }
           VStack(alignment: .leading, spacing: 4) {
             Text(row.title).fontWeight(.medium)
@@ -1474,9 +1437,10 @@ private struct BotProfile: View {
   var body: some View {
     NavigationStack {
       Form {
-        Section("Name") { TextField("Bot name", text: $name) }
+        Section("Name") { TextField("Bot name", text: $name).accessibilityIdentifier("bot.update.text") }
         Section("Instructions") {
           TextEditor(text: $instructions).frame(minHeight: 140).accessibilityLabel("Instructions")
+            .accessibilityIdentifier("bot.instructions")
         }
         Section("Model") { ModelFields(model: model, selection: $selection) }
         if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
@@ -1511,55 +1475,29 @@ private struct BotProfile: View {
     }
   }
 
-  // Blood rows in order, with each remove action beside the row it follows.
   private struct Rows: View {
     private struct Entry: Identifiable {
       let id: String
       let row: Row
-      let remove: Row?
     }
     let model: Model
     let rows: [Row]
     private var entries: [Entry] {
       // Stable IDs keep a row's dialogs and disclosure with it when polling inserts rows above.
       var seen: [String: Int] = [:]
-      return rows.indices.compactMap { i in
-        let row = rows[i]
-        if row.kind == "remove" { return nil }
+      return rows.map { row in
         let count = seen[row.draftKey, default: 0]
         seen[row.draftKey] = count + 1
-        let remove = i + 1 < rows.count && rows[i + 1].kind == "remove" ? rows[i + 1] : nil
-        return Entry(id: row.draftKey + "#\(count)", row: row, remove: remove)
+        return Entry(id: row.draftKey + "#\(count)", row: row)
       }
     }
     var body: some View {
       ForEach(entries) { entry in
-        HStack(spacing: 4) {
-          if model.page == "chat", entry.row.kind == "message",
-             model.screen?.rows.last?.recipients.count == 1, entry.row.title == model.screen?.title {
-            MessageText(model: model, text: entry.row.detail, blocks: entry.row.blocks)
-          } else if entry.row.command["type"] as? String == "message.send" {
-            Button {
-              model.enqueue(entry.row.command)
-            } label: {
-              HStack {
-                Text(entry.row.title).multilineTextAlignment(.leading)
-                Spacer()
-                Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
-              }.padding(16).overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.25)))
-                .contentShape(Rectangle())
-            }
-          } else {
-            Widget(model: model, row: entry.row)
-          }
-          if let remove = entry.remove {
-            Button {
-              Task { await model.sync(remove.command) }
-            } label: {
-              Image(systemName: "xmark").font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
-            }.accessibilityLabel(remove.title).accessibilityIdentifier(remove.controlID)
-          }
+        if model.page == "chat", entry.row.kind == "message",
+           model.screen?.rows.last?.recipients.count == 1, entry.row.title == model.screen?.title {
+          MessageText(model: model, text: entry.row.detail, blocks: entry.row.blocks)
+        } else {
+          Widget(model: model, row: entry.row)
         }
       }
     }
@@ -1680,7 +1618,7 @@ private struct BotProfile: View {
         switch model.page {
         case "chat":
           Chat(
-            model: model, rows: screen.rows.filter { !["tool", "compose"].contains($0.kind) }, floor: floor
+            model: model, rows: screen.rows.filter { $0.kind != "compose" }, floor: floor
           ).id(model.thread)
         case "inbox": page { inbox(screen) }
         case "apps": page { launcher(screen) }
@@ -1789,12 +1727,6 @@ private struct BotProfile: View {
               ForEach(screen.bots.filter { room.recipients.contains($0.id) }) { bot in
                 Button("Edit \(bot.name)", systemImage: "pencil") { profile = bot }
               }
-            }
-            if let tool = model.screen?.rows.first(where: { $0.kind == "tool" }) {
-              Button(
-                tool.command["type"] as? String == "executor.read" ? "Check Big Sur tasks" : tool.title,
-                systemImage: "checklist"
-              ) { Task { await model.sync(tool.command) } }.accessibilityIdentifier(tool.controlID)
             }
           } label: { circle("ellipsis") }.accessibilityLabel("More")
         }
@@ -1952,21 +1884,10 @@ private struct BotProfile: View {
               Text(app.title).font(.headline).lineLimit(1)
               Text(app.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }.padding(16).frame(maxWidth: .infinity, minHeight: 150, alignment: .bottomLeading)
-              .background {
-                if app.target == "trip" {
-                  Widget.coast?.renderingMode(.original).resizable().scaledToFill().accessibilityHidden(true)
-                    .overlay(LinearGradient(colors: [.black.opacity(0.15), .black.opacity(0.95)],
-                                            startPoint: .top, endPoint: .bottom))
-                } else {
-                  Color.white.opacity(0.07)
-                }
-              }.clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+              .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
               .contentShape(Rectangle())
           }
         }
-      }
-      ForEach(apps.filter { $0.kind == "manage" }, id: \.target) { app in
-        Widget(model: model, row: app)
       }
     }
 
@@ -2240,10 +2161,6 @@ struct Root: View {
               if model.page == "apps" {
                 TextField("Find an app", text: $model.appSearch).frame(maxWidth: 170).accessibilityIdentifier("app.search")
               }
-              if let tool = screen.rows.first(where: { $0.kind == "tool" }) {
-                Button(tool.title) { Task { await model.sync(tool.command) } }.accessibilityIdentifier(tool.controlID).foregroundStyle(
-                  .secondary)
-              }
             }
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 14) {
@@ -2261,18 +2178,8 @@ struct Root: View {
                         }
                       }
                     }
-                  } else if !["tool", "compose", "remove", "setup"].contains(row.kind) {
-                    HStack {
-                      Widget(model: model, row: row)
-                      if i + 1 < rows.count, rows[i + 1].kind == "remove" {
-                        let remove = rows[i + 1]
-                        Button {
-                          Task { await model.sync(remove.command) }
-                        } label: {
-                          Image(systemName: "xmark").padding(10)
-                        }.accessibilityLabel(remove.title).accessibilityIdentifier(remove.controlID)
-                      }
-                    }
+                  } else if !["compose", "setup"].contains(row.kind) {
+                    Widget(model: model, row: row)
                   }
                 }
                 if let setup = rows.first(where: { $0.kind == "setup" }) {

@@ -73,7 +73,6 @@
         <a id="back" href="#inbox" aria-label="Back">←</a>
         <h1></h1>
         <input type="search" id="find" aria-label="Find an app" placeholder="Find an app" />
-        <div id="tools"></div>
       </div>
       <div id="scroll">
         <div id="rows"></div>
@@ -105,7 +104,7 @@
   <template id="setup">
     <form class="setup" autocomplete="off">
       <h2>Connect a server</h2>
-      <label>Name<input name="label" required placeholder="My workspace" /></label>
+      <label>Name<input name="label" required /></label>
       <label
         >Transport<select name="transport">
           <option value="http">HTTP</option>
@@ -118,7 +117,6 @@
             type="url"
             required
             pattern="https://.+"
-            placeholder="https://example.com/mcp"
         /></label>
         <label
           >Authentication<select name="auth">

@@ -87,7 +87,9 @@ struct SavedDrafts: Codable {
   var text: [String: String] = [:]
   var attachments: [String: [String: String]] = [:]
   var outbox: [Outgoing] = []
-  #if os(macOS)
+  #if RELAY_PARITY
+    private static let file = URL.temporaryDirectory.appending(path: UUID().uuidString + "/drafts.json")
+  #elseif os(macOS)
     private static let file = URL.applicationSupportDirectory.appending(path: "com.dmvinson.relay/drafts.json")
   #else
     private static let file = URL.applicationSupportDirectory.appending(path: "drafts.json")
@@ -155,7 +157,11 @@ struct SavedDrafts: Codable {
      kSecAttrAccount as String: "Relay.ChatGPT", kSecAttrSynchronizable as String: false]
   }
 
-  var hasChat: Bool { !removing && !signingOut && savedChat() != nil }
+  #if RELAY_PARITY
+    var hasChat: Bool { false }
+  #else
+    var hasChat: Bool { !removing && !signingOut && savedChat() != nil }
+  #endif
 
   private func savedChat() -> String? {
     var query = chatItem

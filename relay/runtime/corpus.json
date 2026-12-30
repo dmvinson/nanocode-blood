@@ -1,4 +1,5 @@
 [
+  {"version":1,"revision":"927a4cdaab475630437835e2858cc67ed845c387","lane":"history","seed":1,"actions":[{"op":"Edit","peer":1},{"op":"Commit","peer":1}],"property":"2696c96c2b1e7fc17db5ca2877c664fc948eb576950b2d1ef929f077b2115d02"},
   {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"campaign","seed":5,"actions":[{"site":"permission","variant":6}],"property":null},
   {"version":1,"revision":"local:0418ec6e5665bd7c56c403987003ca38660b88a6","lane":"history","seed":42,"actions":[
     {"op":"Read","peer":2},{"op":"Partition","peer":1},{"op":"Edit","peer":1},{"op":"Edit","peer":0},

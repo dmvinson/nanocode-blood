@@ -39,14 +39,27 @@ After `bun install --frozen-lockfile` and `bun run build` in `relay/`, set `ACCE
 From `relay/` with the repository’s pinned Blood compiler and dependencies:
 
 ```sh
-bun run build:worker
+bun run build
+bun provider/network.sim.mjs 42
+bun provider/fake-sim.mjs 42
+PROVIDER_SEED=42 node --test provider/*.test.mjs
 sh provider/scenarios/build.sh
 node provider/stream-sim.mjs 42
 node provider/session-sim.mjs 42
 node provider/session-sim.mjs 42 local
 ```
 
-Pass a uint32 seed and optionally a zero-based stream index to replay one case. Blood checks every distinct schedule for complete, duplicate-free coverage of the 60 combinations. The stream simulation runs the provider loop with controlled upstream streams, tool results and a synthetic ChatGPT credential. The session simulation runs the owner gate and SQLite credential object with synthetic issuers, device assertions and time, replacing the workspace consumer. Its seed controls scheduling, not random signing keys or PKCE. These checks do not prove live inference, billing, external Access configuration or crash safety during an upstream rotation. Never deploy `RELAY_FIXTURES=1`; it bypasses external calls and disables sign-in.
+Pass a uint32 seed and optionally a zero-based network or stream index. The Bun lanes drive commands through the router, Workspace, Run, and credential actors with simulated storage and external peers. The network lane checks public state after each alarm. The workerd lanes use SQLite and real Run alarms with controlled claims and tool RPC results. Stream checks all 60 scheduled combinations, including retries, with a synthetic ChatGPT credential. Session and journey use real signature verification against synthetic issuers. The seed controls scheduling, not signing keys or PKCE. Replays compare public outcomes without recording credentials or snapshots.
+
+| Regression | Seed and input trace | Required observation |
+| --- | --- | --- |
+| Unsafe failure mapping | Network 42, index 1: send → lose Zen request | Failed Run, generic message, no assistant reply or approval |
+| Late rejection | Session 42: hold inference → replace key → return 401 | Replacement survives and remains available after eviction |
+| Reader leak or premature completion | Journey 42: abort idle reader; delta → `[DONE]` → completion | One cancellation, unlocked reader; no successful early reply |
+| Request storage or repeated action | Journey 42: login → rotate → read → pending write → resume with reused call ID and changed arguments | `store: false`, no second dispatch |
+| Stale client callback | Fake 42: hold reply → lose workspace access → deliver callback | No credential request after sign-out |
+
+These are sampled simulations and platform integrations. They do not prove live inference, billing, external Access configuration or crash safety during an upstream rotation. Never deploy `RELAY_FIXTURES=1`; it bypasses external calls and disables sign-in.
 
 ## Executor
 

@@ -26,9 +26,3 @@ priv fn hist_retrieve(source: HistorySource, name: str, args: i32) -> i32 needs 
     let value = std.json.Value.parse(json(args)) ?? std.json.Value.Null
     js(history_retrieve(source, name, value))
 }
-
-priv fn history_preview(state: i32, context: ConversationContext, thread: str) -> HistorySource needs { Values } {
-    let messages = history_messages(get(state, "messages"))
-    let end = messages.len().to_i32()
-    history_source(move messages, context.member, thread, end, context.grants, .None)
-}

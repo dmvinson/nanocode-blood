@@ -3,11 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs",
+    "build:ui": "bun scripts/build-ui.mjs",
     "dev": "wrangler dev",
     "deploy": "npm run build:ui && wrangler deploy",
     "local": "node local-server.mjs",
-    "smoke": "node smoke.mjs"
+    "smoke": "node smoke.mjs && node workerd.mjs && node ../workspace/smoke.mjs"
   },
   "dependencies": {
     "@pierre/highlights": "^0.2.0",
@@ -18,6 +18,7 @@
     "zyzz": "0.0.40"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261217.1"
   }
 }

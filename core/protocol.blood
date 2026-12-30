@@ -586,7 +586,7 @@ pub fn parse_response(provider: Provider, body: str) -> ParsedReply fails { std.
         .Anthropic => parse_anthropic_json(trimmed)?,
         .OpenAiResponses => parse_responses_json(trimmed)?,
         .OpenAiChat => parse_chat_json(trimmed)?,
-        .Gemini => parse_gemini_json(trimmed)?,
+        .Gemini => parse_gemini_json(trimmed, 0)?,
     }
 }
 
@@ -730,7 +730,7 @@ priv fn parse_chat_json(body: str) -> ParsedReply fails { std.json.Bad } {
     r
 }
 
-priv fn parse_gemini_json(body: str) -> ParsedReply fails { std.json.Bad } {
+priv fn parse_gemini_json(body: str, prior_calls: u64) -> ParsedReply fails { std.json.Bad } {
     let bytes = std.bytes.of_str(body)
     let root = std.json.Cursor.new(bytes.view_of())
     let r = ParsedReply.empty()
@@ -749,7 +749,7 @@ priv fn parse_gemini_json(body: str) -> ParsedReply fails { std.json.Bad } {
             if cand.opt_field("content")? is .Some(content) {
                 if content.opt_field("parts")? is .Some(parts_v) {
                     let parts = parts_v
-                    let call_idx: u64 = 0
+                    let call_idx = prior_calls
                     while parts.next_elem()? is .Some(p) {
                         if p.opt_str("text")? is .Some(t) {
                             r.text.push(t)
@@ -906,6 +906,10 @@ priv fn apply_sse_frame(
             }
         },
         .OpenAiChat => {
+            if root.opt_field("usage")? is .Some(u) {
+                r.usage.input_tokens = u.u64_or("prompt_tokens", r.usage.input_tokens)?
+                r.usage.output_tokens = u.u64_or("completion_tokens", r.usage.output_tokens)?
+            }
             if root.opt_field("choices")? is .Some(arr_v) {
                 let arr = arr_v
                 if arr.next_elem()? is .Some(ch) {
@@ -942,7 +946,7 @@ priv fn apply_sse_frame(
             }
         },
         .Gemini => {
-            let chunk = parse_gemini_json(data)?
+            let chunk = parse_gemini_json(data, r.tool_calls.len())?
             r.text.push(chunk.text)
             for j in 0..chunk.tool_calls.len() {
                 r.tool_calls.push(chunk.tool_calls[j].clone())

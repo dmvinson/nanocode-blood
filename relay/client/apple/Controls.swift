@@ -43,13 +43,37 @@ final class Controls: XCTestCase {
     XCTAssertFalse(cases.isEmpty)
     let app = XCUIApplication()
     let elements = app.descendants(matching: .any)
+    func activate(_ element: XCUIElement) {
+      #if os(iOS)
+        element.tap()
+      #else
+        element.click()
+      #endif
+    }
+    func fill(_ element: XCUIElement, _ text: String) {
+      #if os(iOS)
+        // The simulator's software keyboard ignores Command-A. The seeded
+        // name and JSON example each contain a single paragraph.
+        element.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+      #else
+        element.click()
+        element.typeKey("a", modifierFlags: .command)
+      #endif
+      element.typeText(text)
+    }
+    func choose(_ title: String) {
+      #if os(iOS)
+        app.buttons[title].firstMatch.tap()
+      #else
+        app.menuItems[title].firstMatch.click()
+      #endif
+    }
     for op in cases.keys.sorted() {
       app.launchEnvironment["RELAY_CASE"] = op
       app.launch()
       defer { app.terminate() }
       #if os(iOS)
-        if op == "executor.read" || op == "bot.update" { app.buttons["More"].tap() }
-        if op == "bot.update" { app.buttons["Edit Ranger"].tap() }
+        if op == "bot.update" { app.buttons["More"].tap(); app.buttons["Edit Guide"].tap() }
         if op == "diagnostics" { elements["Debug"].firstMatch.tap() }
         if op == "call" { app.buttons["Request as Scout"].firstMatch.tap() }
       #else
@@ -63,22 +87,74 @@ final class Controls: XCTestCase {
       #if os(macOS)
         ids["notification.settings"] = "Task completion alerts while open"
       #endif
-      let control = elements[ids[op] ?? op].firstMatch
+      let input = cases[op]!
+      let control = elements.matching(identifier: ids[op] ?? op).element(boundBy: input["index"] as? Int ?? 0)
       XCTAssertTrue(control.waitForExistence(timeout: 4), "Missing \(op)\n\(app.debugDescription)")
-      if op == "mcp.setup" {
-        XCTAssertTrue(app.textFields["mcp.endpoint"].exists)
-        XCTAssertTrue(elements["mcp.authentication"].firstMatch.exists)
-      }
-      if op == "chat.media" || op == "account.manage" || op == "diagnostics" {
+      if op == "chat.search" || op == "app.search" {
+        let title = op == "chat.search" ? "Scout" : "Connections"
+        let item = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@", title, title)).firstMatch
+        XCTAssertTrue(item.exists, app.debugDescription)
+        fill(control, "unmatchedxyz")
+        XCTAssertTrue(item.waitForNonExistence(timeout: 3))
+      } else if op == "account.logout" {
+        activate(control)
         #if os(iOS)
-          control.tap()
+          XCTAssertTrue(app.sheets.buttons["Sign out"].waitForExistence(timeout: 3))
         #else
-          control.click()
+          XCTAssertTrue(app.buttons["Sign out"].firstMatch.waitForExistence(timeout: 3))
         #endif
+      } else if op == "notification.settings" {
+        activate(control)
+        #if os(iOS)
+          let denied = "Allow notifications for Relay in iPhone Settings."
+        #else
+          let denied = "Allow notifications for Relay in System Settings."
+        #endif
+        XCTAssertTrue(app.staticTexts[denied].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+      } else if op != "chat.media" && op != "account.manage" && op != "diagnostics" {
+        let fields = input["fields"] as! [String: Any]
+        for id in fields["members"] as? [String] ?? [] { activate(elements["member." + id].firstMatch) }
+        if let id = fields["recipient"] as? String {
+          activate(elements["recipient"].firstMatch)
+          let bots = (input["state"] as! [String: Any])["bots"] as! [[String: Any]]
+          choose(bots.first { $0["id"] as? String == id }!["name"] as! String)
+        }
+        if let text = fields["text"] as? String { fill(elements[op + ".text"].firstMatch, text) }
+        if op == "mcp.setup" {
+          XCTAssertTrue(elements["mcp.authentication"].firstMatch.exists)
+          fill(app.textFields["mcp.name"], fields["name"] as! String)
+          fill(app.textFields["mcp.endpoint"], fields["endpoint"] as! String)
+        }
+        if let instructions = fields["instructions"] as? String { fill(elements["bot.instructions"].firstMatch, instructions) }
+        XCTAssertTrue(control.isEnabled, op)
+        activate(control)
+        if op == "grant" { choose("Ask every time") }
+        if op == "disconnect" {
+          #if os(iOS)
+            app.sheets.buttons["Disconnect"].tap()
+          #else
+            app.buttons["Disconnect"].firstMatch.click()
+          #endif
+        }
+        XCTAssertTrue(app.staticTexts["Dispatched"].firstMatch.waitForExistence(timeout: 4), "No matching POST for \(op)\n\(app.debugDescription)")
+      } else {
+        activate(control)
         if op == "diagnostics" {
           XCTAssertTrue(elements["diagnostics.run"].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+          let event = app.staticTexts["provider · started"].firstMatch
+          XCTAssertTrue(event.exists)
+          activate(app.buttons["Refresh"].firstMatch)
+          XCTAssertTrue(app.staticTexts["Sign in again to see diagnostics."].waitForExistence(timeout: 4))
+          XCTAssertFalse(event.exists)
+          XCTAssertFalse(elements["diagnostics.run"].firstMatch.exists)
         } else if op == "chat.media" {
           for label in ["Photo", "Text file", "Dictate"] { XCTAssertTrue(elements[label].firstMatch.waitForExistence(timeout: 3), label) }
+          choose("Text file")
+          let attachment = app.buttons["Remove note.txt"].firstMatch
+          XCTAssertTrue(attachment.waitForExistence(timeout: 4), app.debugDescription)
+          activate(app.buttons["message.send"].firstMatch)
+          XCTAssertTrue(app.staticTexts["Dispatched"].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+          XCTAssertFalse(attachment.exists)
         } else {
           XCTAssertTrue(app.buttons["Connect ChatGPT"].waitForExistence(timeout: 4))
           let add = app.buttons.matching(identifier: "Add key")
@@ -89,6 +165,11 @@ final class Controls: XCTestCase {
             add.firstMatch.click()
           #endif
           XCTAssertTrue(app.secureTextFields.firstMatch.waitForExistence(timeout: 4), "Missing provider field\n\(app.debugDescription)")
+          activate(app.secureTextFields.firstMatch)
+          app.secureTextFields.firstMatch.typeText("parityonly")
+          activate(app.buttons["Save key"].firstMatch)
+          XCTAssertTrue(app.buttons["Disconnect OpenCode Zen"].firstMatch.waitForExistence(timeout: 4), app.debugDescription)
+          XCTAssertFalse(app.secureTextFields.firstMatch.exists)
         }
       }
     }

@@ -69,6 +69,7 @@ pub struct McpSession {
     pub session_id: str,
     pub state: McpSessionState,
     pub next_id: u64,
+    pending_list: Option<u64>,
     pub capabilities: McpCapabilities,
     pub tools: Vec<McpTool>,
 }
@@ -230,6 +231,7 @@ pub fn McpSession.new() -> McpSession {
         session_id: "",
         state: McpSessionState.Disconnected,
         next_id: 1,
+        pending_list: .None,
         capabilities: McpCapabilities.none(),
         tools: Vec.new<McpTool>(),
     }
@@ -252,18 +254,19 @@ pub fn McpSession.request_headers(s: McpSession) -> Vec<HttpHeader> {
 
 pub fn McpSession.start_initialize(mut s: McpSession, client_name: str, client_version: str) -> str {
     let id = s.next_id
-    s.next_id += 1
+    // Keep request IDs monotonic, but never carry a previous server's
+    // session header, capabilities or catalog into a new handshake.
+    s = McpSession.new()
+    s.next_id = id + 1
     s.state = McpSessionState.Initializing
     build_initialize_request(id, client_name, client_version)
 }
 
 pub fn McpSession.apply_initialize_response(mut s: McpSession, raw: str, session_id_header: str) -> bool {
+    if s.state != McpSessionState.Initializing { return false }
     let resp = parse_jsonrpc_response(raw)
-    if resp.error.is_some() || resp.result_json.is_empty() {
+    if resp.id != Option.Some(s.next_id - 1) || resp.error.is_some() || resp.result_json.is_empty() {
         return false
-    }
-    if !session_id_header.trim().is_empty() {
-        s.session_id = session_id_header.trim().clone()
     }
     let ok = try {
         let bytes = std.bytes.of_str(resp.result_json)
@@ -287,6 +290,7 @@ pub fn McpSession.apply_initialize_response(mut s: McpSession, raw: str, session
         std.json.Bad { .. } => false,
     }
     if ok {
+        s.set_session_id(session_id_header)
         s.state = McpSessionState.Ready
     }
     ok
@@ -295,16 +299,20 @@ pub fn McpSession.apply_initialize_response(mut s: McpSession, raw: str, session
 pub fn McpSession.start_tools_list(mut s: McpSession) -> str {
     let id = s.next_id
     s.next_id += 1
+    s.pending_list = .Some(id)
     build_tools_list_request(id)
 }
 
 pub fn McpSession.apply_tools_list_response(mut s: McpSession, raw: str) -> u64 {
+    if s.state != McpSessionState.Ready || s.pending_list.is_none() { return 0 }
     let resp = parse_jsonrpc_response(raw)
+    if resp.id != s.pending_list { return 0 }
+    s.pending_list = .None
     if resp.error.is_some() || resp.result_json.is_empty() {
         return 0
     }
     let parsed_tools: Vec<McpTool> = Vec.new<McpTool>()
-    let _ok = try {
+    let ok = try {
         let bytes = std.bytes.of_str(resp.result_json)
         let root = std.json.Cursor.new(bytes.view_of())
         if root.opt_field("tools")? is .Some(arr_v) {
@@ -336,6 +344,7 @@ pub fn McpSession.apply_tools_list_response(mut s: McpSession, raw: str) -> u64 
     } catch {
         std.json.Bad { .. } => false,
     }
+    if !ok { return 0 }
     s.tools = parsed_tools
     s.tools.len()
 }

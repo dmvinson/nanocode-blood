@@ -1,9 +1,7 @@
 name: Relay
 on:
   push:
-    paths: ['relay/**', '.github/workflows/relay.yml']
   pull_request:
-    paths: ['relay/**', '.github/workflows/relay.yml']
   schedule:
     - cron: '23 6 * * *'
 permissions:
@@ -11,9 +9,10 @@ permissions:
 jobs:
   relay:
     strategy:
+      fail-fast: false
       matrix:
         # Each replay shard fits the same time budget as the core campaign.
-        suite: ${{ fromJSON(github.event_name == 'schedule' && '["core","cloudflare",0,1,2,3,4,5,6,7,8,9]' || '["core","cloudflare"]') }}
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["native","core","cloudflare",0,1,2,3,4,5,6,7,8,9]' || '["native","core","cloudflare"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -25,7 +24,7 @@ jobs:
         with:
           bun-version: 1.4.4
       - uses: actions/setup-node@v4
-        if: matrix.suite == 'cloudflare'
+        if: matrix.suite == 'cloudflare' || matrix.suite == 'native'
         with:
           node-version: 26
       - name: Install Blood 0.0.26
@@ -38,12 +37,29 @@ jobs:
           echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $dest/compiler.tar.gz" | sha256sum -c -
           tar -xzf "$dest/compiler.tar.gz" -C "$dest"
           echo "$dest" >> "$GITHUB_PATH"
+      - name: Check native workspace, CLI and hosts
+        if: matrix.suite == 'native'
+        working-directory: .
+        run: sh scripts/check-native.sh
+      - name: Build the frozen rollback target
+        if: matrix.suite == 'core'
+        working-directory: .
+        run: |
+          ref=0274fcb7ef3343b6313c1e8afb5b216513750056
+          git fetch --depth=1 origin "$ref"
+          mkdir "$RUNNER_TEMP/phase14"
+          git archive "$ref:relay" | tar xf - -C "$RUNNER_TEMP/phase14"
+          cd "$RUNNER_TEMP/phase14"
+          bun install --frozen-lockfile
+          bun run build
+          echo "PHASE14_RUNTIME=$PWD/runtime" >> "$GITHUB_ENV"
       - name: Build and check ${{ matrix.suite }}
+        if: matrix.suite != 'native'
         run: |
           if [[ '${{ matrix.suite }}' != cloudflare ]]; then
             tools="$RUNNER_TEMP/core-tools"
             mkdir "$tools"
-            for tool in sh bash bun make dirname mkdir clang clang++ cc ld ld.lld wasm-ld ar env curl shasum tar gzip mktemp touch rm mv; do
+            for tool in sh bash bun make dirname mkdir clang clang++ cc ld ld.lld wasm-ld ar env curl tar gzip mktemp touch rm mv; do
               ln -s "$(command -v "$tool")" "$tools/$tool"
             done
             export PATH="$tools:$RUNNER_TEMP/blood"
@@ -62,13 +78,27 @@ jobs:
               bun provider/fake-sim.mjs "$start"
               bun run campaign --start "$start" --seeds 1000 ;;
           esac
+      - name: Replay each shard's provider seed in workerd
+        if: matrix.suite == 'cloudflare' && github.event_name == 'schedule'
+        run: |
+          for shard in {0..9}; do
+            export PROVIDER_SEED=$((1000 + (GITHUB_RUN_NUMBER % 400000) * 10000 + shard * 1000))
+            node --test provider/*.test.mjs
+            bun run simulate:providers
+          done
+      - name: Exercise MCP over isolated container pipes
+        if: matrix.suite == 'cloudflare'
+        run: |
+          docker build --network none -t relay-stdio:ci mcp/stdio
+          RELAY_STDIO_TEST_IMAGE=relay-stdio:ci bun test --timeout 60000 ./mcp/stdio/stdio.test.mjs
       - name: Check Chromium controls against Blood replay
         if: matrix.suite == 'core'
         run: |
           curl -fsSL https://github.com/vercel-labs/agent-browser/releases/download/v0.38.1/agent-browser-linux-x64 -o "$RUNNER_TEMP/agent-browser"
           echo "5100149a1903211c889de4e545bf36d90803740cea4f99aa22651649f9205ea1  $RUNNER_TEMP/agent-browser" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/agent-browser"
-          export AGENT_BROWSER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          AGENT_BROWSER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          export AGENT_BROWSER_EXECUTABLE_PATH
           PATH="$RUNNER_TEMP:$PATH" bun client/browser-parity.mjs
       - uses: actions/upload-artifact@v4
         if: matrix.suite == 'core'
@@ -88,8 +118,9 @@ jobs:
             relay/concurrent-*.json
   apple-controls:
     needs: relay
+    if: ${{ !cancelled() }}
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -105,7 +136,13 @@ jobs:
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz -o "$dest/compiler.tar.gz"
           echo "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  $dest/compiler.tar.gz" | shasum -a 256 -c -
           tar -xzf "$dest/compiler.tar.gz" -C "$dest"
-          PATH="$dest:$PATH" sh archive.sh parity
+          export PATH="$dest:$PATH"
+          sh archive.sh
+          xcodebuild build -quiet -scheme RelayMac -destination 'platform=macOS,arch=arm64' BLOOD="$dest/blood" CODE_SIGNING_ALLOWED=NO
+          make -C ../client mac sim
+          sh archive.sh parity
           phone=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcrun simctl bootstatus "$phone" -b
+          SIMULATOR_UDID="$phone" sh ../client/apple/outbox.sh
           xcodebuild test -quiet -scheme Relay -destination "platform=iOS Simulator,id=$phone" BLOOD="$dest/blood"
           xcodebuild test -quiet -scheme RelayMac -destination 'platform=macOS,arch=arm64' BLOOD="$dest/blood"

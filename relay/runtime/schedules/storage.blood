@@ -10,8 +10,7 @@ priv enum StorageFault {
 @derive(std.Json)
 priv struct StoragePlan { fault: StorageFault, site: str, run: bool, after: bool, op: str, resend: bool }
 
-// Every seed covers each recovery contract. Vary the rejected write in the
-// synchronous submit batch and whether a client retries during recovery.
+// Every seed covers each recovery contract and each atomic submit write.
 @export("storage")
 pub fn storage(input: [u8], mut out: [u8]) -> i32 {
     let raw = std.text.from_utf8_slice(input) ?? ""
@@ -23,7 +22,12 @@ pub fn storage(input: [u8], mut out: [u8]) -> i32 {
                   .AfterOutput, .LegacyOutput, .CorruptReceipt, .AfterPublish, .CorruptOutput, .CorruptClient,
                   .BeforeSubmit, .AfterSubmit, .AfterCleanup] {
         let (site, run, after) = match fault {
-            .Full => (sites[tape.pick(sites.len())].clone(), false, false),
+            .Full => {
+                for site in sites {
+                    plans.push(StoragePlan { fault, site: site.clone(), run: false, after: false, op: "put", resend: tape.bool() })
+                }
+                continue
+            },
             .BeforeSubmit => ("setAlarm", false, false),
             .AfterSubmit => ("setAlarm", false, true),
             .BeforeOutput => ("provider.receipt", true, false),

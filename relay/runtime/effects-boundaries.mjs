@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Readable, Writable } from 'node:stream'
-import { syntheticUpstream } from '../provider/upstream.mjs'
 import { clock } from './clock.mjs'
 import { context, simulation } from './simulation.mjs'
 
@@ -54,7 +53,7 @@ export async function identity(observe) {
 // Deliver a duplicate assignment, then cancel through the workspace while
 // the run's claim is in flight. Its controller must abort and its alarm clear.
 export async function cancellation(observe) {
-  let serial = 0, pending, code
+  let serial = 0, pending
   const { Workspace, Run } = simulation({ observe, now: () => 1234, uuid: () => `id-${++serial}` })
   const ctx = context()
   ctx.waitUntil = task => { pending = task }
@@ -67,11 +66,16 @@ export async function cancellation(observe) {
     return (await response.json()).runs[0]
   }
   const task = await command({ type: 'message.send', threadId: 'scout', botId: 'scout', text: 'test' })
-  const run = new Run(context(), { WORKSPACES: { getByName: () => ({ async claim() {
+  const run = new Run(context(), { WORKSPACES: { getByName: () => workspace } })
+  const claim = workspace.claim.bind(workspace)
+  workspace.claim = async assignment => {
+    const input = await claim(assignment)
+    assert.equal(input.prompt, 'test')
     const cancelled = await command({ type: 'run.cancel', runId: task.id })
     assert.equal(cancelled.status, 'cancelled')
     await pending
-  } }) } })
+    return input
+  }
   await workspace.alarm()
   await workspace.alarm()
   assert.equal(await run.ctx.storage.getAlarm(), 1234)
@@ -79,25 +83,10 @@ export async function cancellation(observe) {
   assert.ok(pending)
   assert.equal(run.local.controller.signal.aborted, true)
   assert.equal(await run.ctx.storage.getAlarm(), null)
-  await workspace.webSocketClose({ close(value) { code = value } })
-  assert.equal(code, 1000)
-}
-
-// The normal 202 has no body, so a no-op cancellation would also succeed.
-export async function notification(observe) {
-  const upstream = syntheticUpstream()
-  let cancelled = 0
-  const { invoke } = simulation({
-    observe, timeout: clock(0).timeout,
-    async fetch(url, init) {
-      const reply = await upstream.fetch(url, init)
-      if (reply.status !== 202) return reply
-      return new Response(new ReadableStream({ cancel() { cancelled++ } }), { status: 202 })
-    },
-  })
-  const tools = await invoke({ env: {} }, 'relay_mcp_transport', [upstream.server.target])
-  assert.equal(tools[0].name, 'post_note')
-  assert.equal(cancelled, 1, 'MCP notification body must be cancelled')
+  await new Run(run.ctx, run.env).alarm()
+  const state = await (await workspace.fetch(new Request('https://relay.test/api/state'))).json()
+  assert.equal(state.runs[0].status, 'cancelled')
+  assert.equal(state.messages.length, 1)
 }
 
 // Substitute the container lifecycle only. The production transport, sandbox

@@ -801,6 +801,11 @@ pub fn CredentialPool.record_outcome(
     if index >= n {
         return
     }
+    // In-flight replies cannot renew a revoked or depleted credential.
+    match p.entries[index].health {
+        .Invalid | .Exhausted => return,
+        .Healthy | .CooldownUntil(_) => {},
+    }
     if status_code >= 200u16 && status_code < 300u16 {
         p.entries[index].health = CredentialHealth.Healthy
         p.entries[index].consecutive_failures = 0

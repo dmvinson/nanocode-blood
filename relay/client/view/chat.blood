@@ -58,20 +58,20 @@ priv fn run_rows(mut rows: Vec<Row>, s: State, room: Room, r: Run, offerLogin: b
         }
     }
     if r.status == "queued" || r.status == "running" {
-        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: .Some(relay.protocol.RowCommand.Cancel), runId: r.id.clone() } })
+        rows.push(Row { kind: "button", title: "Cancel", action: Action { op: .Some(relay.protocol.ClientCommand.Cancel), runId: r.id.clone() } })
         let dm = direct(room)
         let members = membership(room.botIds)
         for b in s.bots {
             if b.id == r.botId { continue }
             if !dm && !members.contains(b.id) { continue }
             let label = if dm { "Send only this prompt to ${b.name}" } else { "Reassign to ${b.name}" }
-            rows.push(Row { kind: "button", title: move label, action: Action { op: .Some(relay.protocol.RowCommand.Reassign), runId: r.id.clone(), botId: b.id.clone() } })
+            rows.push(Row { kind: "button", title: move label, action: Action { op: .Some(relay.protocol.ClientCommand.Reassign), runId: r.id.clone(), botId: b.id.clone() } })
         }
     } else if r.status == "failed" || r.status == "cancelled" {
         if login && offerLogin {
             rows.push(Row { kind: "connectChatGPT", title: "Connect ChatGPT" })
         }
-        rows.push(Row { kind: "button", title: "Retry", action: Action { op: .Some(relay.protocol.RowCommand.Retry), runId: r.id.clone() } })
+        rows.push(Row { kind: "button", title: "Retry", action: Action { op: .Some(relay.protocol.ClientCommand.Retry), runId: r.id.clone() } })
     }
 }
 
@@ -138,7 +138,6 @@ priv fn inbox(mut v: Screen, s: State, tid: str) {
     for i in order {
         let room = s.threads[i]
         let last = latest[i]
-        if !s.mcp.fixtures && room.id == "big-sur" && last == 0 { continue }
         let preview = if last == 0 { "Start a conversation" } else { message_text(s.messages[last - 1]) }
         let activity = if last == 0 { Option.None<u64> } else { Option.Some(last) }
         v.inbox.push(Row { kind: "thread", title: room.name.clone(), detail: preview.clone(), key: room.id.clone(), editorKey: "compose:${room.id}", selected: tid == room.id, activity: activity, recipients: room.botIds.clone() })
@@ -146,7 +145,6 @@ priv fn inbox(mut v: Screen, s: State, tid: str) {
 }
 
 priv fn chat(mut v: Screen, s: State, tid: str, connected: bool) {
-    let demo = if s.mcp.fixtures { Option.Some(trip(s)) } else { Option.None<Trip> }
     for i in 0..s.threads.len() {
         let room = s.threads[i]
         if room.id != tid || room.botIds.is_empty() { continue }
@@ -160,20 +158,15 @@ priv fn chat(mut v: Screen, s: State, tid: str, connected: bool) {
                 } else {
                     v.rows.push(assistant(name(s, m.author), message_text(m), m.id))
                 }
-                if m.app != "" && demo is .Some(data) { demo_card(mut v.rows, data, m.app) }
             }
             for j in turn.runs {
                 let r = s.runs[j]
                 run_rows(mut v.rows, s, room, r, !connected && login.lookup(r.botId) == .Some(j))
             }
         }
-        if s.mcp.fixtures { demo_chat(mut v.rows, room) }
         if v.rows.is_empty() {
             v.rows.push(Row { kind: "heading", title: "Start a conversation with ${room.name}" })
         }
-        if s.mcp.fixtures && direct(room) {
-            v.rows.push(Row { kind: "tool", title: "Read Executor", action: Action { op: .Some(relay.protocol.RowCommand.Read), threadId: tid.clone() } })
-        }
-        v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(relay.protocol.RowCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } })
+        v.rows.push(Row { kind: "compose", title: "Message ${room.name}", field: "text", key: tid.clone(), recipients: room.botIds.clone(), action: Action { op: .Some(relay.protocol.ClientCommand.Send), threadId: tid.clone(), botId: room.botIds[0].clone() } })
     }
 }

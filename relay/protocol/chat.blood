@@ -67,7 +67,27 @@ pub fn run_kind(tag: RowCommand) -> Option<RunKind> {
     }
 }
 
-// The wire names are also the action inventory for deterministic replay.
+// Only commands offered by rendered rows. Connection setup has its own form.
+@derive(Copy, Eq, std.Json)
+pub enum ClientCommand {
+    @std.Json(rename: "message.send") Send,
+    @std.Json(rename: "run.cancel") Cancel,
+    @std.Json(rename: "run.retry") Retry,
+    @std.Json(rename: "run.reassign") Reassign,
+    @std.Json(rename: "bot.create") CreateBot,
+    @std.Json(rename: "bot.update") UpdateBot,
+    @std.Json(rename: "group.create") CreateGroup,
+    @std.Json(rename: "memory.add") Remember,
+    @std.Json(rename: "memory.share") Share,
+    @std.Json(rename: "memory.revoke") Revoke,
+    @std.Json(rename: "disconnect") Disconnect,
+    @std.Json(rename: "refresh") Refresh,
+    @std.Json(rename: "grant") Grant,
+    @std.Json(rename: "call") Call,
+    @std.Json(rename: "decide") Decide,
+}
+
+// The Worker also decodes commands from backend-only simulations.
 @derive(Copy, Eq, std.Json)
 pub enum RowCommand {
     @std.Json(rename: "message.send") Send,

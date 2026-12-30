@@ -82,16 +82,15 @@ async function observe({ lane, seed, actions }) {
       const plan = project('shrink_history', { inputs: actions, start: 0, count: 0 })
       result = await (await import('./histories.mjs')).runHistory(plan)
     } else result = await (await import('./concurrency.mjs')).runConcurrent(seed, actions)
+    return { trace: JSON.stringify(result, function (key, value) {
+      check(value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)
+        || (typeof value === 'object' && (Array.isArray(value) || [null, Object.prototype].includes(Object.getPrototypeOf(value)))))
+      check(this[key] === value && !Object.is(value, -0))
+      return value
+    }) }
   } catch (error) {
-    check(typeof error?.code === 'string' && error.code && typeof error.message === 'string' && error.message)
-    return { failure: fingerprint([lane, error.code, error.message]) }
+    return { failure: fingerprint([lane, error?.code || error?.name || typeof error, String(error?.message ?? error)]) }
   }
-  return { trace: JSON.stringify(result, function (key, value) {
-    check(value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)
-      || (typeof value === 'object' && (Array.isArray(value) || [null, Object.prototype].includes(Object.getPrototypeOf(value)))))
-    check(this[key] === value && !Object.is(value, -0))
-    return value
-  }) }
 }
 
 function difference(a, b) {
@@ -108,13 +107,18 @@ function difference(a, b) {
 // Amortize startup over a seed range. Each corpus entry and each final
 // counterexample starts an independent pair with no prior world state.
 function pair() {
-  const children = [0, 1].map(() => fork(import.meta.filename, [], { stdio: 'ignore' }))
+  const children = [null, null]
   return {
     async compare(record) {
-      const [a, b] = await Promise.all(children.map(child => new Promise((resolve, reject) => {
-        function fail() { reject(new Error('Replay child failed')) }
-        child.once('exit', fail).once('error', fail).once('message', result => {
-          child.off('exit', fail).off('error', fail)
+      const [a, b] = await Promise.all(children.map((_, index) => new Promise(resolve => {
+        const child = children[index] ??= fork(import.meta.filename, [], { stdio: 'ignore' })
+        function exit(code, signal) {
+          children[index] = null
+          resolve({ failure: fingerprint([record.lane, 'child exit', code, signal]) })
+        }
+        const fail = () => exit(-1)
+        child.once('exit', exit).once('error', fail).once('message', result => {
+          child.off('exit', exit).off('error', fail)
           resolve(result)
         })
         child.send(record)
@@ -123,14 +127,11 @@ function pair() {
       if (a.trace !== b.trace) return fingerprint([record.lane, 'trace', difference(JSON.parse(a.trace), JSON.parse(b.trace))])
       return a.failure ?? null
     },
-    [Symbol.dispose]() { for (const child of children) if (child.connected) child.disconnect() },
+    [Symbol.dispose]() { for (const child of children) if (child?.connected) child.disconnect() },
   }
 }
 
-async function shrink(record, workers) {
-  const { lane, seed, property } = record
-  let { actions } = record
-  const matches = candidate => workers.compare({ ...record, actions: candidate }).then(result => result === property)
+async function shrink({ lane, seed, actions }, matches) {
   if (lane === 'campaign') {
     if (await matches([])) return []
     for (const fault of actions) if (await matches([fault])) return [fault]
@@ -176,6 +177,22 @@ async function cli(legacy) {
     const records = parse(await Bun.file(new URL('./corpus.json', import.meta.url)).text())
     check(Array.isArray(records) && lanes.every(lane => records.some(record => record.lane === lane)))
     for (const record of records) await replay(await validate(record))
+    // Exercise the same reducer on a successful replay. Preserve the real
+    // invalidation across restart: two edits, two commits and one proposal.
+    const { runHistory } = await import('./histories.mjs')
+    const history = records.find(r => r.lane === 'history' && r.actions.some(a => a.op === 'Approve'))
+    // Remove the offline draft, not the online edit. Its delayed commit
+    // must vanish too, leaving the approved proposal intact after restart.
+    const start = history.actions.findIndex(a => a.op === 'Edit')
+    const withoutDraft = project('shrink_history', { inputs: history.actions, start, count: 1 })
+    check((await runHistory(withoutDraft)).final.approvals.at(-1)?.status === 'approved')
+    const invalidates = async inputs => {
+      const { final } = await runHistory(project('shrink_history', { inputs, start: 0, count: 0 }))
+      return final.approvals.at(-1)?.status === 'invalidated'
+    }
+    check(await invalidates(history.actions))
+    const reduced = await shrink(history, invalidates)
+    check(reduced.length === 5 && await invalidates(reduced))
     if (!process.exitCode) console.log(`Relay: ${records.length} corpus entries replayed in fresh processes`)
     return
   }
@@ -193,8 +210,12 @@ async function cli(legacy) {
   const steps = Number(values.steps ?? 64)
   check(seeds > 0 && start + seeds <= 2 ** 32 && steps > 0 && steps <= 8192)
   using workers = pair()
+  const races = new Set()
+  const operations = new Set()
   for (let seed = start; seed < start + seeds; seed++) {
     const actions = await generate(lane, seed, steps)
+    if (lane === 'concurrent') races.add(actions.join(','))
+    if (lane === 'history') for (const { op } of actions) operations.add(op)
     check(isDeepStrictEqual(actions, await generate(lane, seed, steps)))
     const record = await validate({ version: 1, revision, lane, seed, actions, property: null })
     record.property = await workers.compare(record)
@@ -202,13 +223,17 @@ async function cli(legacy) {
     const file = `${lane}-${seed}.json`
     await Bun.write(file, JSON.stringify(record))
     console.error(`Replay: bun runtime/replay.mjs --replay ${file}`)
-    const minimal = await validate({ ...record, actions: await shrink(record, workers) })
+    const actionsForFailure = await shrink(record, async candidate =>
+      await workers.compare({ ...record, actions: candidate }) === record.property)
+    const minimal = await validate({ ...record, actions: actionsForFailure })
     using fresh = pair()
     if (await fresh.compare(minimal) === record.property) await Bun.write(file, JSON.stringify(minimal))
     else console.error('Unstable failure; retained original input')
     process.exitCode = 1
     return
   }
+  if (lane === 'concurrent' && seeds >= 32) check(races.size === 32)
+  if (lane === 'history' && start === 0 && seeds >= 16 && steps >= 128) check(operations.size === 13)
   console.log(`Relay ${lane}: ${seeds} seeds starting at ${start}, identical traces across processes`)
 }
 

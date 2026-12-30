@@ -190,8 +190,17 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     assert publication.len() == 1 && publication[0].pos.port == "publish"
     let .Commit(done, _) = relay.domain.publish(.Some(native_status(actor, 5)), true, false, false, false) else { std.test.fail_msg("lost publication"); return }
     actor = restart_after(actor, done)
-    let _ = recovered.settle(publication[0].pos, port, ProviderReceipt.Published)
+    let published = recovered.settle(publication[0].pos, port, ProviderReceipt.Published)
     assert recovered.pending_effects().is_empty() && actor.graph.pending_effects().is_empty()
+    // A legacy output without a receipt must publish without regenerating.
+    // A misplaced publication receipt cannot settle the generation position.
+    // The alarm rejects this mismatch (stored output plus generate) rather
+    // than silently treating every checkpoint as a legacy output.
+    let (legacy, _) = restore_run(.Some(""))
+    assert legacy.pending_effects().len() == 1 && legacy.pending_effects()[0].pos.port == "publish"
+    let stale = atoms.pack(published)
+    let (mismatch, _) = restore_run(.Some(std.enc.base64_str(stale.view_of(), std.enc.Base64.Standard)))
+    assert mismatch.pending_effects().len() == 1 && mismatch.pending_effects()[0].pos == pending[0].pos
     row.status = native_status(actor, 6)
     assert row.status == .Completed && relay.domain.publish(.Some(row.status), true, false, false, false) is .Stale
 
@@ -205,5 +214,5 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
         let screen = relay.view.view_json("{\"state\":$snapshot,\"page\":\"chat\",\"thread\":\"scout\"}")
         assert screen.contains("Survey") && screen.contains("Recorded")
     }
-    let _ = dbg("native conversation complete")
+    let _ = dbg("seed=$seed $device $early ${provider_id(account)}")
 }

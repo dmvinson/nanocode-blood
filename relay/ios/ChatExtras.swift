@@ -63,12 +63,20 @@ struct ChatExtras: View {
       }
     }.buttonStyle(.plain).tint(.primary).symbolRenderingMode(.monochrome)
       .photosPicker(isPresented: $showPhotos, selection: $photo, matching: .images)
+      #if RELAY_PARITY
+      .onChange(of: showFiles) {
+        guard showFiles else { return }
+        showFiles = false
+        file = ParityApp.document
+      }
+      #else
       .fileImporter(isPresented: $showFiles, allowedContentTypes: [.text]) { result in
         switch result {
         case .success(let url): file = url
         case .failure: apply(["event": "importError"])
         }
       }
+      #endif
       .task(id: photo) {
         guard let photo else { return }
         do {

@@ -1,102 +1,161 @@
 import assert from 'node:assert/strict'
+import { connect, submit } from './commands.sim.mjs'
 
-export function journey(step, view) {
-  const key = 'a+b/é'
-  const title = 'read/#1'
-  const state = {
-    bots: [{ id: 'bot', name: 'Bot' }], threads: [{ id: key, name: 'Room', botIds: ['bot'] }],
-    messages: [], runs: [], pack: [], camps: [], campId: '', expenses: [], note: '', memories: [], approvals: [],
-    mcp: { connections: [{ id: key, name: 'Library', kind: 'fixture', auth: 'none', grants: [],
-      tools: [{ name: title, description: 'Read one', readOnly: true, inputSchema: {} }] }] },
+export async function journey(step, view, world, seed) {
+  let state = await world.request('state')
+  const thread = state.bots[seed % state.bots.length].id
+  const screen = route => view({ state, thread, ...route })
+  async function act(row, fields = {}) {
+    const { command, effect } = submit(state, row, { clientId: world.uuid(), ...fields })
+    if (effect === 'mcp') {
+      await world.request('mcp', command)
+      state = await world.request('state')
+    } else state = await world.request('command', command)
+    return command.type
   }
-  const threadLink = step({ event: 'link', kind: 'thread', key }).href
-  assert.equal(threadLink, '#chat/a%2Bb%2F%C3%A9')
-  const chat = step({ event: 'hash', target: threadLink.slice(1) })
-  assert.equal(chat.thread, key)
-  assert.equal(view({ state, thread: chat.thread, ...chat.route }).rows.find(r => r.kind === 'compose').key, key)
-  const apps = step({ event: 'hash', thread: chat.thread, target: 'apps/notes', previous: 'apps/notes' })
-  assert.equal(apps.route.page, 'notes')
-  assert.equal(apps.href, threadLink)
-  assert.equal(apps.changed, false)
-  assert.equal(apps.clearFind, false)
-  assert.equal(chat.clearSearch, false)
-  assert.equal(chat.clearFind, true)
-  assert.equal(step({ event: 'tab', target: 'apps', platform: 'mac' }).clearFind, true)
-  assert.equal(step({ event: 'open', target: 'apps', platform: 'mac' }).clearFind, false)
-  const settings = step({ event: 'hash', target: 'settings' })
-  assert.equal(settings.showSettings, true)
-  assert.equal(settings.section, 'chat')
-  assert.equal(step({ event: 'hash', target: 'settings', previous: 'settings' }).showSettings, false)
-  assert.equal(settings.back, '#inbox')
-  assert.equal(step({ event: 'open', platform: 'mac', target: 'settings' }).section, '')
-  assert.equal(step({ event: 'hash', target: 'chat/%FF', thread: key }).thread, key)
-  assert.equal(step({ event: 'hash', target: 'chat/a+b' }).thread, 'a+b')
-  const tool = { event: 'link', kind: 'toolEntry', target: 'inspect', key, title }
-  const link = step(tool).href
-  assert.equal(link, '#inspect/a%2Bb%2F%C3%A9/read%2F%231')
-  const restart = step({ event: 'hash', target: link.slice(1) })
-  assert.equal(restart.back, '#apps')
-  const inspect = () => view({ state, ...restart.route, thread: restart.thread }).rows
-  assert.equal(inspect().find(r => r.kind === 'grant').action.tool, title)
-  state.mcp.connections = []
-  assert.ok(inspect().some(r => r.title === 'No longer available'))
+  let web = { thread }, previous
+  function hash(target) {
+    const next = step({ event: 'hash', target, previous, thread: web.thread })
+    assert.equal(next.changed, previous !== target)
+    assert.equal(next.clearFind, next.changed)
+    assert.equal(next.clearSearch, false)
+    assert.equal(next.showSettings, target === 'settings' && next.changed)
+    previous = target
+    return web = next
+  }
+  const link = ({ kind, key, target, title }) => ({ event: 'link', kind, key, target, title })
+  const apps = step({ event: 'tab', target: 'apps', platform: 'mac' })
+  assert.ok(apps.clearFind)
+  const items = screen(apps.route).rows.map(({ kind, title }) => ({ kind, title }))
+  const marker = `[É${seed}]`
+  const long = 'K'.repeat(10) + '🙂' + 'x'.repeat(19) + marker + 'z'.repeat(170)
+  const draft = `Résumé ${marker}`
+  const index = text => text.normalize('NFD').replace(/\p{M}/gu, '')
+  function search(query, find) {
+    const rooms = screen(apps.route).inbox.map(({ key, title, detail }) => {
+      const text = key === thread ? draft : ''
+      return { key, title, detail, draft: text, draftIndex: index(text) }
+    })
+    const messages = state.messages.map(({ threadId, text, attachment }) => ({
+      threadId, text, textIndex: index(text), file: attachment?.name ?? '', fileIndex: index(attachment?.name ?? ''),
+    }))
+    for (const platform of ['web', 'ios', 'mac']) {
+      const browser = platform === 'web'
+      const result = step({ event: 'search', current: apps.route, platform, rooms, messages, items,
+        query: browser ? ` ${query} ` : query, queryIndex: index(query), find })
+      const fold = text => (browser ? text : index(text)).toLowerCase()
+      const matches = text => fold(text).includes(fold(query))
+      assert.deepEqual(result.show, items.map(item => item.title.toLowerCase().includes(find.toLowerCase())))
+      for (const [i, room] of rooms.entries()) {
+        const fields = messages.filter(m => m.threadId === room.key).reverse().flatMap(m => [m.text, m.file])
+        const hit = query && fields.find(matches)
+        const visible = !!hit || matches(room.title) || matches(room.draft) ||
+          (platform === 'mac' && room.detail.toLowerCase().includes(query.toLowerCase()))
+        assert.equal(result.visible[i], visible)
+        let snippet = hit || ''
+        if (hit === long) snippet = '…' + (browser ? long.slice(-170 - marker.length - 19) : [...long].slice(2, 162).join(''))
+        if (browser && query && matches(room.draft)) snippet = `Draft: ${room.draft}`
+        assert.equal(result.snippets[i], snippet)
+      }
+    }
+  }
+  // Revisit every live room by its web link, then search across changes to inbox order.
+  for (const room of screen(apps.route).inbox) {
+    const target = step(link(room)).href.slice(1)
+    assert.equal(target, `chat/${encodeURIComponent(room.key)}`)
+    const chat = hash(target)
+    assert.equal(chat.thread, room.key)
+    const compose = view({ state, thread: chat.thread, ...chat.route }).rows.find(r => r.kind === 'compose')
+    assert.equal(compose.key, room.key)
+    await act(compose, { text: room.key === thread ? 'Café' : long })
+    search(marker.toLowerCase(), 'fAcTs')
+  }
+  const compose = screen({ page: 'chat' }).rows.find(r => r.kind === 'compose')
+  const { command } = submit(state, compose, { text: '', attachment: true, clientId: world.uuid() })
+  await world.request('command', { ...command, attachment: { name: `${marker}.txt`, type: 'text/plain', data: 'YQ==' } })
+  await world.restart()
+  state = await world.request('state')
+  for (const query of [marker.toLowerCase(), 'cafe', 'resume', '']) search(query, '')
+  assert.equal(hash('memory').route.page, 'memory')
+  assert.equal(hash('memory').href, `#chat/${web.thread}`)
+  assert.equal(hash('settings').back, '#inbox')
+  assert.equal(hash('settings').section, 'chat')
+  const saved = web.thread
+  assert.equal(hash('chat/%FF').thread, saved)
+  // Worker IDs are URL-safe. Exercise reserved characters via an incoming stale link.
+  const stale = `a+b/é#${seed}`
+  assert.equal(hash(`chat/a+b%2F%C3%A9%23${seed}`).thread, stale)
+  assert.equal(web.href, `#chat/${encodeURIComponent(stale)}`)
 
-  let phone = { platform: 'ios', thread: key }
-  function go(action, page, depth) {
+  // Model the phone stack by remembering rendered destinations before each push.
+  let phone = { platform: 'ios', thread }, stack = []
+  function go(action) {
     const next = step({ ...phone, ...action })
-    assert.equal(next.route.page, page)
-    assert.equal(next.trail.length, depth)
+    if (!next.changed) return next
+    assert.ok(next.clearNotice && next.clearSearch)
     phone = { platform: 'ios', thread: next.thread, current: next.route, trail: next.trail }
     return next
   }
-  go({ event: 'tab', target: 'apps' }, 'apps', 0)
-  assert.equal(step({ ...phone, event: 'back' }).changed, false)
-  go({ event: 'open', target: 'connections' }, 'connections', 1)
-  go({ event: 'link', target: 'inspect', key }, 'inspect', 2)
-  assert.equal(go(tool, 'inspect', 3).section, 'apps')
-  go(tool, 'inspect', 3)
-  assert.deepEqual(go({ event: 'back' }, 'inspect', 2).route, { page: 'inspect', connection: key, tool: '' })
-  go({ event: 'completed', target: 'disconnect' }, 'connections', 1)
-  assert.equal(go({ event: 'tab', target: 'chat' }, 'chat', 0).thread, key)
-  assert.equal(step({ ...phone, event: 'completed', target: 'call' }).changed, false)
-  assert.equal(step({ event: 'completed', target: 'call' }).href, '#approvals')
-  go({ event: 'tab', target: 'chat' }, 'inbox', 0)
-  go({ event: 'open', target: 'new' }, 'new', 1)
-  assert.equal(go({ event: 'open', target: 'chat', key: 'group' }, 'chat', 0).thread, 'group')
-  assert.equal(go({ event: 'back' }, 'inbox', 0).thread, 'group')
-  assert.equal(step({ ...phone, event: 'back' }).changed, false)
-  assert.equal(step({ event: 'back', platform: 'ios', current: { page: 'new' } }).route.page, 'inbox')
-  go({ event: 'tab', target: 'settings' }, 'settings', 0)
-  assert.equal(step({ ...phone, event: 'back' }).changed, false)
-  const connection = go({ event: 'open', target: 'connections' }, 'connections', 1)
-  assert.equal(connection.section, 'settings')
-  assert.ok(connection.clearNotice && connection.clearSearch)
-  go({ event: 'back' }, 'settings', 0)
-
-  const search = {
-    event: 'search', current: { page: 'apps' }, query: '[é]', find: 'pAcK',
-    rooms: [{ key, title: 'One', draft: '[É] unsent' }, { key: 'two', title: 'Two', detail: '[é]' }],
-    messages: [{ threadId: key, text: '[é] old' }, { threadId: key, text: '', file: '[É].txt' }],
-    items: [{ kind: 'tile', title: 'Pack list' }, { kind: 'manage', title: 'Connections' }],
+  function push(action) {
+    stack.push(phone.current)
+    const next = go(action)
+    assert.equal(next.route.page, action.target)
+    assert.deepEqual(next.trail, stack)
+    return next
   }
-  const web = step({ ...search, query: ' [é] ' })
-  assert.deepEqual(web.visible, [true, false])
-  assert.deepEqual(web.snippets, ['Draft: [É] unsent', ''])
-  assert.deepEqual(web.show, [true, false])
-  const ios = step({ ...search, platform: 'ios' })
-  assert.deepEqual(ios.snippets, ['[É].txt', ''])
-  assert.deepEqual(ios.visible, [true, false])
-  assert.deepEqual(step({ ...search, platform: 'mac' }).visible, [true, true])
-  const accent = { ...search, query: 'cafe', messages: [{ threadId: key, text: 'Café', textIndex: 'Cafe' }] }
-  assert.equal(step({ ...accent, platform: 'ios' }).snippets[0], 'Café')
-  assert.equal(step(accent).visible[0], false)
-  for (const platform of ['ios', 'mac']) {
-    const rooms = [{ key, title: 'One', draft: 'Résumé plan', draftIndex: 'Resume plan' }]
-    assert.deepEqual(step({ event: 'search', platform, query: 'resume', rooms }).visible, [true])
+  function back() {
+    const next = go({ event: 'back' })
+    assert.deepEqual(next.route, stack.pop())
+    assert.deepEqual(next.trail, stack)
   }
-  const text = 'K'.repeat(10) + '🙂' + 'x'.repeat(19) + '[É]' + 'z'.repeat(170)
-  const long = { ...search, rooms: [{ key, title: 'One' }], messages: [{ threadId: key, text }] }
-  assert.equal(step(long).snippets[0], '…' + 'x'.repeat(19) + '[É]' + 'z'.repeat(170))
-  assert.equal(step({ ...long, platform: 'ios' }).snippets[0], '…' + [...text].slice(2, 162).join(''))
-  assert.deepEqual(step({ ...search, query: '', find: '' }).show, [true, true])
+  go({ event: 'tab', target: 'apps' })
+  let random = seed
+  for (let i = 0; i < 12; i++) {
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0
+    const tiles = screen(phone.current).rows.filter(r => r.kind === 'tile')
+    if (stack.length && (!tiles.length || random % 3 === 0)) back()
+    else push(link(tiles[random % tiles.length]))
+  }
+  while (stack.length) back()
+  assert.equal(go({ event: 'back' }).changed, false)
+  for (const target of ['settings', 'apps']) {
+    go({ event: 'tab', target })
+    assert.equal(push({ event: 'open', target: 'connections' }).section, target)
+    if (target === 'settings') back()
+  }
+  const rows = () => screen(phone.current).rows
+  state = await connect(world, view)
+  push(link(rows().find(r => r.target === 'inspect')))
+  const tool = link(rows().find(r => r.kind === 'toolEntry' && r.title === 'post_note'))
+  const opened = push(tool)
+  assert.deepEqual(go(tool).trail, stack)
+  const bookmark = opened.href.slice(1)
+  assert.deepEqual(hash(bookmark).route, opened.route)
+  assert.equal(web.back, '#apps')
+  const grant = screen(web.route).rows.find(r => r.kind === 'grant' && r.action.botId === thread)
+  assert.equal(grant.action.tool, tool.title)
+  await act(grant, { mode: 'ask' })
+  const call = rows().find(r => r.kind === 'call')
+  const completed = await act(call, { text: JSON.stringify({ text: 'Trip' }) })
+  const review = step({ event: 'completed', target: completed, current: web.route })
+  assert.equal(review.href, '#approvals')
+  const pending = state.mcp.requests.at(-1)
+  assert.ok(screen(hash(review.href.slice(1)).route).rows.some(r => r.action.requestId === pending.id))
+  back()
+  const target = await act(rows().find(r => r.action.type === 'disconnect'), { confirmed: true })
+  const done = go({ event: 'completed', target })
+  assert.deepEqual(done.route, stack.pop())
+  assert.deepEqual(done.trail, stack)
+  await world.restart()
+  state = await world.request('state')
+  assert.ok(screen(hash(bookmark).route).rows.some(r => r.title === 'No longer available'))
+  back()
+  assert.equal(go({ event: 'tab', target: 'chat' }).thread, thread)
+  // The phone receives the delayed completion only after leaving the tool page.
+  assert.equal(go({ event: 'completed', target: completed }).changed, false)
+  assert.equal(go({ event: 'tab', target: 'chat' }).route.page, 'inbox')
+  push({ event: 'open', target: 'new' })
+  const chat = go({ event: 'open', target: 'chat', key: thread })
+  assert.deepEqual(chat.trail, [])
+  assert.equal(go({ event: 'back' }).route.page, 'inbox')
 }

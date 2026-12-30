@@ -28,7 +28,11 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
     check(!violation, violation)
   }
   const inbox = actor(saved?.inbox), vault = actor(saved?.vault), runs = new Map(), sockets = new Set()
-  vault.blockConcurrencyWhile = fn => vault.waitUntil(fn())
+  vault.blockConcurrencyWhile = fn => {
+    const task = fn()
+    vault.waitUntil(task)
+    return task
+  }
   vault.storage.get = async key => vault.storage.kv.get(key)
   inbox.getWebSockets = () => [...sockets]
   inbox.acceptWebSocket = socket => sockets.add(socket)
@@ -72,15 +76,18 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
     await drain()
     trace.push(['evict', now()])
   }
+  function snapshot() {
+    return {
+      serial, time: now(), inbox: inbox.storage.snapshot(), vault: vault.storage.snapshot(),
+      runs: new Map([...runs].map(([id, run]) => [id, run.ctx.storage.snapshot()])),
+    }
+  }
   function crash() {
     check(!stopped, 'world already stopped')
     stopped = true
     sockets.clear()
     trace.push(['crash', now()])
-    return host(upstream, fault, trace, overrides, {
-      serial, time: now(), inbox: inbox.storage.snapshot(), vault: vault.storage.snapshot(),
-      runs: new Map([...runs].map(([id, run]) => [id, run.ctx.storage.snapshot()])),
-    })
+    return host(upstream, fault, trace, overrides, snapshot())
   }
   const getRun = env.RUNS.getByName
   env.RUNS.getByName = id => {
@@ -168,6 +175,10 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
       return deny('unexpected outbound request')
     })
     if (fault.lostWriteReply && upstream.calls[before] === 'tools/call') throw dropped
+    if (response.status === 202 && upstream.calls[before] === 'notifications/initialized') {
+      const body = new ReadableStream({ cancel() { trace.push(['cancel', before]) } })
+      return new Response(body, { status: 202, headers: response.headers })
+    }
     return response
   }
   const { worker, Workspace, Run, RelayCredentials } = simulation({
@@ -175,10 +186,14 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
     signJWT: () => 'synthetic',
     'socket.open'(initial) {
       const frames = []
-      const server = { send: text => frames.push(JSON.parse(text).revision), close: () => sockets.delete(server) }
+      let code
+      const server = { send: text => frames.push(JSON.parse(text).revision), close(value) { code = value; sockets.delete(server) } }
       inbox.acceptWebSocket(server)
       server.send(initial)
-      return { status: 101, webSocket: { frames, close: server.close } }
+      return { status: 101, webSocket: { frames, async close() {
+        await workspace.webSocketClose(server)
+        check(code === 1000 && !sockets.has(server), 'socket did not close normally')
+      } } }
     },
     ...overrides,
     observe(name, phase, group, symbol) {
@@ -188,7 +203,7 @@ export function host(upstream, fault, trace, overrides = {}, saved) {
   })
   if (saved) for (const [id, snapshot] of saved.runs) runs.set(id, { ctx: actor(snapshot) })
   boot()
-  return { request, exchange, restart, crash, advance, tick, drain, dropped, inbox, uuid, evidence,
+  return { request, exchange, restart, crash, snapshot, advance, tick, drain, dropped, inbox, uuid, evidence,
     get workspace() { return workspace },
     get runContexts() { return [...runs.values()].map(run => run.ctx) },
     get pushes() { return pushes }, failAlarms(n) { alarmFailures = n },

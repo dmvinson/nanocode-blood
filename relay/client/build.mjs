@@ -16,7 +16,7 @@ function build() {
     const options = {
       absWorkingDir: import.meta.dirname,
       outdir: stage, write: false,
-      alias: { 'relay:view': `./${stage}/view.wasm` }, loader: { '.wasm': 'binary', '.png': 'dataurl' },
+      alias: { 'relay:view': `./${stage}/view.wasm` }, loader: { '.wasm': 'binary' },
       bundle: true, format: 'esm', minify: true, logOverride: { 'css-syntax-error': 'error' },
     }
     const { outputFiles } = buildSync({ ...options, entryPoints: ['web/host.mjs', 'web/relay.css'] })

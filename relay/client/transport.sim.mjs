@@ -1,125 +1,220 @@
 import assert from 'node:assert/strict'
-import { syncDecision } from './web/view.mjs'
-import { saveSnapshot, storageKey } from './web/storage.mjs'
+import { submit } from './commands.sim.mjs'
+import { storage } from './drafts.sim.mjs'
+import { clientStep, syncDecision } from './web/view.mjs'
+import { restoreSnapshot, saveSnapshot, snapshot } from './web/storage.mjs'
+import { watchRelease } from './web/release.mjs'
 
-export function journey(step, view) {
-  function expect(input, { effect, ...expected }) {
-    const result = step(input, effect)
-    for (const [key, value] of Object.entries(expected)) {
-      if (result[key] !== value) throw Error(`transport ${input.event}: expected ${key}=${value}, got ${result[key]}`)
+export async function journey(step, view, world, seed) {
+  let state, target = -1, connected = false, signedOut = false
+  const current = () => state?.revision ?? -1
+  const decide = facts => syncDecision({ current: current(), target, connected, signedOut, ...facts })
+  const transport = (event, facts, want) => step({ event, current: current(), signedOut, ...facts }, want)
+  const screen = (page = 'chat') => view({ state, thread: 'scout', page })
+  const get = async (headers = {}) => {
+    transport('refresh', {}, 'refresh')
+    const { path } = transport('begin', {}, 'request')
+    assert.equal(path, state ? `/api/state?since=${current()}` : '/api/state')
+    const response = await world.exchange(path, undefined, headers)
+    transport('refresh', { refreshing: true }, 'stop')
+    return response
+  }
+  async function deliver(response, facts = {}) {
+    const { status } = response
+    const plan = decide({ ...facts, status })
+    let reply = transport('response', { ...facts, status, plan })
+    if (reply.effect === 'snapshot' || reply.effect === 'decode') {
+      const body = await response.json()
+      const next = reply.effect === 'snapshot' ? body : undefined
+      reply = transport('response', { ...facts, status, body: true, message: body.error,
+        plan: decide({ ...facts, status, state: next }) })
+      if (next) {
+        assert.equal(reply.effect, next.revision > current() ? 'apply' : 'accept')
+        if (reply.effect === 'apply') state = next
+      }
     }
-    return result
+    if (reply.effect === 'signOut') { signedOut = true; state = undefined }
+    return reply
   }
-
-  const state = { revision: 4, bots: [], threads: [], messages: [], runs: [], pack: [], camps: [],
-    campId: '', expenses: [], note: '', memories: [], approvals: [] }
-  expect({ event: 'subscribe', protocol: 'https:' }, { effect: 'connect', route: 'wss' })
-  expect({ event: 'subscribe', apple: true, protocol: 'http:', hostname: 'remote.invalid' }, { effect: 'stop' })
-  expect({ event: 'refresh' }, { effect: 'refresh' })
-  expect({ event: 'begin' }, { path: '/api/state' })
-  expect({ event: 'response', status: 200, plan: syncDecision({ status: 200 }) }, { effect: 'snapshot' })
-  const hint = expect({ event: 'hint', revision: 6, plan: syncDecision({ event: 6 }) }, { effect: 'hint', wake: true, target: 6 })
-  const target = hint.target
-  expect({ event: 'refresh', refreshing: true }, { effect: 'stop' })
-  expect({ event: 'response', status: 200, body: true, plan: syncDecision({ status: 200, state, target }) }, { effect: 'apply', feedback: 'clearAll' })
-  expect({ event: 'poll', ok: true, plan: syncDecision({ current: 4, target, pollOK: true }) }, { effect: 'schedule', ms: 100, ready: false })
-  expect({ event: 'begin', current: 4 }, { path: '/api/state?since=4' })
-  const current = 6
-  expect({ event: 'response', status: 200, body: true, current: 4,
-    plan: syncDecision({ current: 4, target, status: 200, state: { ...state, revision: current } }) }, { effect: 'apply' })
-  expect({ event: 'response', status: 200, body: true, current,
-    plan: syncDecision({ current, target, status: 200, state }) }, { effect: 'accept' })
-  expect({ event: 'hint', revision: 5, plan: syncDecision({ current, target, event: 5 }) }, { wake: false, target })
-  expect({ event: 'poll', ok: true, plan: syncDecision({ current, target, connected: true, pollOK: true }) }, { ms: 15000, ready: true })
-  expect({ event: 'hint', revision: 9007199254740992 }, { effect: 'close' })
-  expect({ event: 'close', plan: syncDecision({ current }) }, { wake: true, ms: 3000 })
-  expect({ event: 'failure', current }, { feedback: 'syncError' })
-  expect({ event: 'poll', plan: syncDecision({ current }) }, { ms: 1200, ready: false })
-  expect({ event: 'response', current, status: 204, plan: syncDecision({ current, status: 204 }) }, { unchanged: true, feedback: 'recover' })
-
-  const send = { command: true, op: 'message.send', client: true }
-  const start = expect({ event: 'begin', ...send }, { path: '/api/command', exclusive: true, chat: true, checkCredential: false })
-  for (const op of ['message.send', 'run.retry', 'run.reassign', 'approval.decide', 'run.cancel']) {
-    expect({ event: 'begin', apple: true, ...send, op }, { checkCredential: op !== 'run.cancel' })
+  function poll(ok, ms) {
+    const plan = transport('poll', { ok, plan: decide({ pollOK: ok }) }, 'schedule')
+    assert.equal(plan.ms, ms)
+    assert.equal(plan.ready, ok && target <= current())
+    world.advance(ms)
   }
-  expect({ event: 'begin', busy: start.exclusive, ...send }, { effect: 'stop', feedback: 'notice' })
-  expect({ event: 'begin', busy: true, apple: true, ...send }, { exclusive: false, effect: 'request' })
-  const receipt = { command: true, chat: true, clientId: 'pending' }
-  const lost = { event: 'failure', ...send, chat: true, errorName: 'TimeoutError' }
-  const failure = expect({ ...lost, plan: syncDecision({ ...receipt, outbox: [{ type: send.op, clientId: 'pending' }] }) }, { feedback: 'notice' })
-  expect({ ...lost, plan: syncDecision(receipt) }, { effect: 'accept' })
-  expect({ event: 'failure', apple: true, hasNotice: true }, { feedback: '' })
-  expect({ event: 'failure', apple: true, cancelled: true }, { effect: 'stop' })
-  expect({ event: 'response', apple: true, cancelled: true, status: 200, body: true,
-    plan: syncDecision({ status: 200, state }) }, { effect: 'apply' })
-  expect({ event: 'close', cancelled: true, plan: syncDecision({ current }) }, { wake: true })
-  expect({ event: 'response', apple: true, status: 200, body: true, plan: syncDecision({ status: 200 }) },
-    { effect: 'fail', notice: 'Unable to sync' })
-  const unconfirmed = { event: 'response', apple: true, ...send, chat: true, status: 204,
-    plan: syncDecision({ ...receipt, status: 204, outbox: [{ type: send.op, clientId: 'pending' }] }) }
-  expect(unconfirmed, { effect: 'fail', feedback: 'poll' })
-  expect({ ...unconfirmed, hasNotice: true }, { feedback: '' })
-  expect({ event: 'response', apple: true, status: 204, pollFailed: true, plan: syncDecision({ status: 204 }) }, { feedback: 'clear' })
-  const tool = { command: true, mcp: true, op: 'call' }
-  expect({ event: 'begin', ...tool }, { path: '/api/mcp', ms: 90000 })
-  expect({ event: 'response', ...tool, status: 200 }, { effect: 'decode' })
-  expect({ event: 'response', ...tool, status: 200, body: true }, { effect: 'refresh' })
-  expect({ event: 'response', ...tool, apple: true, status: 200 }, { effect: 'refresh' })
-  const oauth = { event: 'response', ...tool, op: 'connect', status: 200, body: true, redirect: true }
-  expect({ ...oauth, protocol: 'http:' }, { effect: 'fail' })
-  expect({ ...oauth, protocol: 'https:' }, { effect: 'redirect' })
+  async function subscribe(origin) {
+    const { protocol, hostname } = new URL(origin)
+    const start = transport('subscribe', { apple: true, protocol, hostname })
+    if (start.effect !== 'connect') return
+    const url = new URL(start.path, origin)
+    url.protocol = `${start.route}:`
+    assert.equal(url.protocol, 'wss:', 'sent a workspace subscription over plaintext')
+    const { webSocket } = await world.exchange(url.pathname, undefined, { upgrade: 'websocket' })
+    connected = !!webSocket
+    return webSocket
+  }
+  const webSocket = await subscribe('http://remote.invalid') ?? await subscribe('https://remote.invalid')
+  const first = await get(), delayed = first.clone()
+  assert.equal((await deliver(first)).feedback, 'clearAll')
+  const compose = screen().rows.find(r => r.kind === 'compose')
+  const { command } = submit(state, compose, { clientId: world.uuid(), text: `Status ${seed}` })
+  const begin = { command: true, op: command.type, client: true }
+  const start = transport('begin', begin, 'request')
+  const queued = clientStep('drafts', { event: 'enqueue', intent: command })
+  const lost = await world.exchange(start.path, queued.command)
+  const duplicate = transport('begin', { ...begin, busy: start.exclusive })
+  if (duplicate.effect === 'request') await world.exchange(duplicate.path, { ...queued.command, clientId: world.uuid() })
+  assert.equal((await world.request('state')).runs.length, 1, 'double tap queued two runs')
+  assert.equal(lost.status, 200)
+  const receipt = { ...begin, chat: start.chat, clientId: queued.send, outbox: queued.outbox }
+  const failure = transport('failure', { ...receipt, errorName: 'TimeoutError', plan: decide(receipt) }, 'fail')
+  assert.equal(failure.feedback, 'notice')
+  const frames = webSocket.frames.slice()
+  assert.ok(frames.at(-1) > current())
+  if (seed & 1) frames.reverse()
+  for (const revision of [...frames, ...frames.toReversed()]) {
+    const hint = transport('hint', { revision, plan: decide({ event: revision }) }, 'hint')
+    assert.equal(hint.target, Math.max(target, revision))
+    target = hint.target
+    assert.equal(hint.wake, target > current())
+  }
+  poll(true, 100)
+  await deliver(await get())
+  assert.equal(current(), target)
+  assert.equal((await deliver(delayed)).effect, 'accept')
+  assert.equal((await deliver(lost)).effect, 'accept')
+  const { confirmed } = decide({ state, status: 200, outbox: receipt.outbox })
+  assert.deepEqual(confirmed, [command.clientId])
+  receipt.outbox = clientStep('drafts', { event: 'settle', outbox: receipt.outbox, confirmed }).outbox
+  transport('failure', { ...receipt, plan: decide(receipt) }, 'accept')
+  poll(true, 15000)
+  const revision = Number.MAX_SAFE_INTEGER + 1
+  const invalid = transport('hint', { revision, plan: decide({ event: revision }) })
+  if (invalid.effect === 'close') { webSocket.close(); connected = false }
+  const frameCount = webSocket.frames.length
+  const retry = transport('close', { plan: decide() }, 'schedule')
+  assert.ok(retry.wake && retry.ms === 3000)
+  world.advance(retry.ms)
+  const dropped = await get()
+  const failed = transport('failure', { errorName: 'TimeoutError', plan: decide({ status: 0 }) })
+  poll(failed.effect === 'accept', 1200)
+  const unchanged = await deliver(await get())
+  assert.ok(unchanged.unchanged && unchanged.feedback === 'recover' && failed.feedback === 'syncError')
+  await world.restart()
+  while (await world.tick()) {}
+  await deliver(await get())
+  assert.equal(webSocket.frames.length, frameCount, 'closed socket received a publication')
+  assert.equal(screen().inbox[0].detail, 'Published')
+  await deliver(dropped)
+  assert.equal(screen().inbox[0].detail, 'Published')
+  const before = current()
+  const remember = screen('memory').rows.find(r => r.action.type === 'memory.add')
+  const stale = submit(state, remember, { text: 'Pending' }).command
+  const denied = await world.exchange(start.path, stale, { origin: 'https://other.invalid' })
+  assert.equal(denied.status, 403)
+  assert.equal((await deliver(denied, { command: true, op: stale.type })).effect, 'fail')
+  assert.equal(current(), before)
+  await deliver(await world.exchange(start.path, stale), { command: true, op: stale.type })
+  assert.ok(current() > before)
 
-  expect({ event: 'check', hostname: 'localhost' }, { effect: 'check', ms: 2000 })
-  const release = 'a'.repeat(64), next = 'b'.repeat(64)
-  const check = { event: 'release', status: 200, current, release, next, idle: view({ state, page: 'chat', thread: '' }).idle,
-    plan: syncDecision({ current, target }) }
-  expect({ ...check, notice: failure.notice }, { effect: 'stop' })
-  expect({ ...check, next: 'X'.repeat(64) }, { effect: 'stop' })
-  expect({ ...check, drafts: [{ key: 'compose:test', text: false }] }, { effect: 'refresh' })
-  expect({ ...check, refreshed: true, ok: true, drafts: [{ key: 'compose:test', text: true }] }, { effect: 'stop' })
-  // Tab storage fails atomically. A release may reload only after a successful save.
-  const disk = new Map()
-  let full = false
-  const tab = { sessionStorage: {
-    setItem(key, value) {
-      if (full) throw new DOMException('Full', 'QuotaExceededError')
-      disk.set(key, value)
+  // A new release may land between the clean check and the final GET. Vary
+  // which host event wins that window; each must block a reload on its own.
+  const drafts = new Map(), outbox = new Map(), controls = new Map()
+  const meta = { content: 'a'.repeat(64) }
+  let interval, visible, delay, published = 'X'.repeat(64), reloads = 0, saves = 0, reads = 0
+  let busy = false, refreshing = false, interrupt
+  const tab = {
+    ...storage(),
+    location: { hostname: 'localhost', reload() { reloads++ } },
+    AbortSignal: { timeout: () => new AbortController().signal },
+    fetch: path => new Response(path === '/release.txt' ? published : ''),
+    setInterval(fn, ms) { interval = fn; delay = ms },
+    document: {
+      hidden: false,
+      addEventListener(name, fn) { if (name === 'visibilitychange') visible = fn },
+      querySelector(selector) {
+        if (selector === 'meta[name="relay-release"]') return meta
+        if (selector.includes('textarea:focus')) return controls.get('focus')
+        return controls.get(selector) ?? (selector.startsWith('#') ? {} : null)
+      },
     },
-    removeItem(key) { disk.delete(key) },
-  } }
-  const snapshot = { entries: [{ key: 'compose:test', text: 'draft' }, { key: 'recipient:test', text: 'first' }] }
-  assert.ok(saveSnapshot(snapshot, tab))
-  const before = disk.get(storageKey)
-  assert.deepEqual(JSON.parse(before).compose, [['compose:test', 'draft', null]])
-  snapshot.entries[0].text = 'newer draft'
-  full = true
-  assert.equal(saveSnapshot(snapshot, tab), false)
-  assert.equal(disk.get(storageKey), before)
-  assert.equal(snapshot.entries[0].text, 'newer draft')
-  full = false
-  assert.ok(saveSnapshot(snapshot, tab))
-  const saved = disk.get(storageKey)
-  assert.deepEqual(JSON.parse(saved).compose, [['compose:test', 'newer draft', null]])
-
-  // Only a recipient selection remains after the user clears the composer.
-  snapshot.entries.shift()
-  snapshot.entries[0].text = 'second'
-  const ready = { ...check, refreshed: true, ok: true, drafts: [{ key: 'recipient:test', text: false }] }
-  full = true
-  expect(ready, { effect: 'save' })
-  expect({ event: 'saved', ok: saveSnapshot(snapshot, tab) }, { effect: 'stop' })
-  assert.equal(disk.get(storageKey), saved)
-  assert.equal(snapshot.entries[0].text, 'second')
-  full = false
-  expect(ready, { effect: 'save' })
-  expect({ event: 'saved', ok: saveSnapshot(snapshot, tab) }, { effect: 'reload' })
-  assert.deepEqual(JSON.parse(disk.get(storageKey)).recipients, [['recipient:test', 'second']])
-  assert.ok(saveSnapshot({ entries: [] }, tab))
-  assert.equal(disk.size, 0)
-  expect({ ...check, lastTarget: next }, { effect: 'stop' })
-  expect({ ...check, release: next, lastTarget: next }, { effect: 'clear' })
-  expect({ event: 'response', status: 403, plan: syncDecision({ status: 403 }) }, { effect: 'signOut' })
-  expect({ event: 'close', plan: syncDecision({ signedOut: true }) }, { effect: 'stop' })
-  expect({ event: 'begin', signedOut: true }, { effect: 'stop' })
-  expect({ event: 'begin' }, { effect: 'request', path: '/api/state' })
+  }
+  function mount() {
+    watchRelease(tab, () => ({ idle: screen().idle, current: current(), signedOut, refreshing,
+      plan: decide(), busy, drafts, outbox }), async () => {
+      const response = await get()
+      interrupt?.()
+      const result = await deliver(response)
+      reads++
+      return result.unchanged
+    }, () => {
+      saves++
+      return saveSnapshot(snapshot(drafts, outbox), tab)
+    })
+  }
+  mount()
+  assert.equal(delay, 2000)
+  world.advance(delay)
+  await interval()
+  assert.equal(reads, 0, 'invalid release started an update')
+  published = 'b'.repeat(64)
+  const editor = screen().rows.find(r => r.kind === 'compose')
+  const changes = [
+    () => drafts.set(editor.editorKey, { text: 'Unsent' }),
+    () => {
+      const { command: intent } = submit(state, editor, { text: 'Unsent', clientId: world.uuid() })
+      const plan = clientStep('drafts', { event: 'enqueue', composing: true, intent })
+      outbox.set(plan.send, { command: plan.command })
+    },
+    () => { tab.document.hidden = true },
+    () => controls.set('focus', editor),
+    () => controls.set('#find', { value: 'Scout' }),
+    () => controls.set('form [name="credential"]', screen('connections').rows.find(r => r.kind === 'setup')),
+    () => controls.set('#syncError', { textContent: failed.notice }),
+    () => controls.set('#notice', { textContent: failure.notice }),
+    () => { busy = transport('begin', { command: true, op: stale.type }).exclusive },
+    () => { refreshing = transport('refresh', {}).effect === 'refresh' },
+  ]
+  let random = seed
+  while (changes.length) {
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0
+    interrupt = changes.splice(random % changes.length, 1)[0]
+    const prior = reads
+    await visible()
+    assert.equal(reads, prior + 1, 'release check did not complete the final GET')
+    assert.equal(saves, 0, `release overwrote work during ${interrupt}`)
+    assert.equal(reloads, 0)
+    controls.clear()
+    outbox.clear()
+    drafts.clear()
+    tab.document.hidden = busy = refreshing = false
+  }
+  interrupt = undefined
+  const recipient = 'recipient:writer'
+  drafts.set(recipient, 'writer')
+  for (const full of [true, false]) {
+    tab.sessionStorage.full = full
+    world.advance(delay)
+    await interval()
+    assert.equal(saves, full ? 1 : 2)
+    assert.equal(reloads, full ? 0 : 1)
+    if (full) assert.equal(tab.disk.size, 0)
+  }
+  await visible()
+  assert.equal(reloads, 1, 'old document reloaded twice')
+  drafts.clear()
+  restoreSnapshot(tab, drafts, outbox)
+  assert.equal(drafts.get(recipient), 'writer')
+  meta.content = published
+  mount()
+  await visible()
+  assert.equal(tab.sessionStorage.getItem('relay.reload'), null)
+  drafts.clear()
+  assert.ok(saveSnapshot(snapshot(drafts, outbox), tab))
+  assert.equal(tab.disk.size, 0)
+  const forbidden = await get({ origin: 'https://other.invalid' })
+  assert.equal(forbidden.status, 403)
+  assert.equal((await deliver(forbidden)).effect, 'signOut')
+  transport('close', { plan: decide() }, 'stop')
+  transport('begin', {}, 'stop')
 }

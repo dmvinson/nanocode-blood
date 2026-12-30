@@ -23,23 +23,3 @@ pub fn workspace_save_handle(commit: i32) -> i32 needs { Values, Entropy, Socket
     ws_commit(mut edit, event.updates)
     ws_projection(edit)
 }
-
-// Legacy inline storage fixture for the migration simulation.
-@export("relay_initial_state")
-pub fn initial_state_handle(fixtures: i32) -> i32 needs { Values } {
-    let state = host_json(relay.domain.initial_records(yes(fixtures)))
-    put(state, "revision", int(0))
-    put(state, "messages", arr())
-    put(state, "runs", arr())
-    state
-}
-
-@export("relay_history_context")
-pub fn history_context_handle(state: i32, thread: i32, bot: i32) -> i32 needs { Values } {
-    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
-    let context = conversation(records, text(thread), text(bot))
-    let .Some(rows) = history_rows(history_preview(state, context, text(thread)), history_names(records)) else { return host_error("Cannot cover history") }
-    let out = host_json(context)
-    put(out, "history", host_json(rows))
-    out
-}

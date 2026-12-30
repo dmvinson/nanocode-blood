@@ -7,57 +7,48 @@ priv enum RaceAction { Start, Saved, Handshake, Second, Cancel, Revoke, Crash, R
 @derive(std.Json)
 priv struct RaceInput { seed: u32, actions: Option<Vec<RaceAction>> }
 
-priv fn valid_race(actions: Vec<RaceAction>) -> bool {
-    let held = false
-    let released = false
-    let changed = false
-    let complete = false
-    let tool = false
-    for i in 0..actions.len() {
-        let action = actions[i]
-        match action {
-            .Start | .Saved | .Handshake => {
-                if i != 0 { return false }
-                held = true
-                tool = action == RaceAction.Handshake
-            },
-            .Second | .Cancel | .Revoke => {
-                if i == 0 || changed || complete || tool != (action == RaceAction.Revoke) { return false }
-                changed = true
-            },
-            .Crash => if i != 1 || actions[0] != RaceAction.Saved || actions.len() < 3 || actions[2] != RaceAction.Release { return false },
-            .Release => {
-                if !held { return false }
-                held = false
-                released = true
-            },
-            .Complete => {
-                if !released || complete { return false }
-                complete = true
-            },
-            .Restart => if !complete || i + 1 != actions.len() { return false },
-        }
+// Each order runs with and without restart. Use the same finite language
+// for replay and generation so no accepted race escapes the campaign.
+priv fn race(seed: u64) -> Vec<RaceAction> {
+    let actions: Vec<RaceAction> = match seed / 2 % 16 {
+        0 => [.Start, .Release, .Complete],
+        1 => [.Start, .Release, .Second, .Complete],
+        2 => [.Start, .Release, .Cancel, .Complete],
+        3 => [.Start, .Second, .Release, .Complete],
+        4 => [.Start, .Cancel, .Release, .Complete],
+        5 => [.Saved, .Release, .Complete],
+        6 => [.Saved, .Release, .Second, .Complete],
+        7 => [.Saved, .Release, .Cancel, .Complete],
+        8 => [.Saved, .Second, .Release, .Complete],
+        9 => [.Saved, .Cancel, .Release, .Complete],
+        10 => [.Handshake, .Release, .Complete],
+        11 => [.Handshake, .Release, .Revoke, .Complete],
+        12 => [.Handshake, .Revoke, .Release, .Complete],
+        13 => [.Saved, .Crash, .Release, .Complete],
+        14 => [.Saved, .Crash, .Release, .Second, .Complete],
+        _ => [.Saved, .Crash, .Release, .Cancel, .Complete],
     }
-    complete
+    if seed % 2 == 1 { actions.push(.Restart) }
+    move actions
 }
 
 @export("concurrent")
 pub fn concurrent(input: [u8], mut out: [u8]) -> i32 {
     let raw = std.text.from_utf8_slice(input) ?? ""
     let req = try { std.json.decode<RaceInput>(raw)? } catch { std.json.Bad { .. } => return -1 }
-    let tape = std.tape.fresh(req.seed.to_u64())
-    let actions = Vec.new<RaceAction>()
-    if req.actions is .Some(replay) { actions = replay.clone() } else {
-        let start = [RaceAction.Start, .Saved, .Handshake][tape.pick(3)]
-        let change = if start == RaceAction.Handshake { RaceAction.Revoke }
-            else if tape.bool() { RaceAction.Second } else { RaceAction.Cancel }
-        actions.push(start)
-        if tape.bool() { actions.push(change); actions.push(.Release) }
-        else { actions.push(.Release); actions.push(change) }
-        actions.push(.Complete)
-        if tape.bool() { actions.push(.Restart) }
-    }
-    let json = if valid_race(actions) { std.json.encode(actions) } else { "null" }
+    let json = if req.actions is .Some(replay) {
+        let valid = false
+        for i in 0..32 {
+            let candidate = race(i)
+            if candidate.len() != replay.len() { continue }
+            valid = true
+            for j in 0..candidate.len() {
+                if candidate[j] != replay[j] { valid = false; break }
+            }
+            if valid { break }
+        }
+        if valid { std.json.encode(replay) } else { "null" }
+    } else { std.json.encode(race(req.seed.to_u64())) }
     if json.len() <= out.len() { out.copy_from(json) }
     json.len().to_i32()
 }

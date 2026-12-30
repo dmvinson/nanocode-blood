@@ -18,6 +18,7 @@
  */
 
 import fs from "node:fs";
+import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -217,6 +218,16 @@ function runWasmWorker(turns) {
   );
   const splitResumeColdUs = (performance.now() - tResCold0) * 1000;
   const resumeSummary = JSON.parse(dec.decode(coldSummaryRaw));
+  const mainSummary = main.withBytes(snapBytes, (p, l) =>
+    main.callOut((op, oc, np) => main.ex.nc_resume_inspect(p, l, op, oc, np))
+  );
+  assert.deepEqual(resumeSummary, JSON.parse(dec.decode(mainSummary)));
+  assert.equal(gatesWritten, turns);
+  assert.equal(resumeSummary.total_gates_written, turns);
+  assert.equal(resumeSummary.turn_id, turns);
+  assert.equal(resumeSummary.phase, "Idle");
+  assert.equal(resumeSummary.last_reply, "ok");
+  assert.equal(resumeSummary.unresolved_count, 0);
 
   const inspectIters = 20;
   const tResWarm0 = performance.now();
@@ -339,7 +350,11 @@ function runMeasured(exe, args = [], captureStdoutPath = null) {
   if (captureStdoutPath) mArgs.push("--capture-stdout", captureStdoutPath);
   mArgs.push("--", exe, ...args);
   const out = execFileSync(MEASURE_BIN, mArgs, { encoding: "utf8" }).trim();
-  return JSON.parse(out);
+  const sample = JSON.parse(out);
+  if (sample.exit_code !== 0 || sample.signal !== 0) {
+    throw new Error(`${exe} ${args.join(" ")}: exit ${sample.exit_code}, signal ${sample.signal}`);
+  }
+  return sample;
 }
 
 function measureArtifacts() {
@@ -420,7 +435,7 @@ function parseBenchStdout(text) {
 
 function detectBenchModes(ncBin) {
   const probeTmp = path.join(os.tmpdir(), "nc-probe-" + process.pid);
-  const helpOut = spawnSync(ncBin, ["--help"], { encoding: "utf8", timeout: 5000 }).stdout || "";
+  const helpOut = execFileSync(ncBin, ["--help"], { encoding: "utf8", timeout: 5000 });
   const helpMentionsMode = helpOut.includes("--mode");
 
   const supportsModeFlag = (mode) => {
@@ -445,6 +460,7 @@ function detectBenchModes(ncBin) {
   const modes = [];
   for (const m of ["memory", "glog", "sqlite"]) {
     if (supportsModeFlag(m)) modes.push(m);
+    else if (helpMentionsMode) throw new Error(`bench --mode ${m} probe failed`);
   }
   if (modes.length >= 2) return { style: "flag_modes", modes };
 
@@ -460,7 +476,7 @@ function measureDurability(rounds, turns) {
   if (!fs.existsSync(ncBin)) return { available: false, reason: "dist/nanocode not found" };
 
   const detected = detectBenchModes(ncBin);
-  if (detected.style === "unavailable") return { available: false, reason: "dist/nanocode bench probe failed" };
+  if (detected.style === "unavailable") throw new Error("dist/nanocode bench probe failed");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nc-durability-bench-"));
   const perModeSamples = Object.fromEntries(detected.modes.map((m) => [m, []]));

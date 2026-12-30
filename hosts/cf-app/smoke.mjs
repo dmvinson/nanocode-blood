@@ -1,11 +1,14 @@
-// End-to-end smoke test for hosts/cf-app: starts local-server.mjs, hits ALL 9 API endpoints + UI,
-// asserts every response & invariant, and prints real measured latencies.
+// Exercise the Worker over loopback HTTP, compiled Wasm and SQLite.
 
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { createLocalServer } from "./local-server.mjs";
+import { begin, readLeaseRow } from "../cloudflare/Lease.ts";
 
-const { server } = createLocalServer();
+const { server, env, states, evict } = createLocalServer();
+delete env.ANTHROPIC_API_KEY;
+delete env.OPENAI_API_KEY;
+delete env.GEMINI_API_KEY;
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address();
 const base = "http://127.0.0.1:" + port;
@@ -19,13 +22,29 @@ async function timedFetch(label, path, init) {
   return res;
 }
 
+async function readEvents(res) {
+  assert.match(res.headers.get("content-type"), /text\/event-stream/);
+  return (await res.text()).trim().split("\n\n").map(frame => {
+    const [event, data] = frame.split("\n");
+    return { ...JSON.parse(data.slice(6)), event: event.slice(7) };
+  });
+}
+
 try {
-  // 1. GET / -> Edge Playground HTML UI
+  // The chat shell and legacy playground have separate routes.
   const uiRes = await timedFetch("GET /", "/");
   assert.equal(uiRes.status, 200);
   assert.ok((uiRes.headers.get("content-type") || "").includes("text/html"));
   const html = await uiRes.text();
-  assert.ok(html.includes("Nanocode Blood"), "UI must contain title");
+  assert.ok(html.includes("<title>nanocode-blood</title>"));
+  assert.match(html, /<script type="module" src="\/chatgpt.js">/);
+  const bundle = await timedFetch("bundle", "/chatgpt.js");
+  assert.equal(bundle.status, 200);
+  assert.match(bundle.headers.get("content-type"), /javascript/);
+  assert.ok((await bundle.text()).includes("/chat"));
+  const legacy = await timedFetch("legacy", "/legacy");
+  assert.equal(legacy.status, 200);
+  assert.match(await legacy.text(), /<title>Nanocode Blood · Edge Playground<\/title>/);
   assert.ok(!html.includes("https://cdn."), "UI must have zero external CDN requests");
 
   // 2. GET /api/health
@@ -62,6 +81,7 @@ try {
   assert.equal(turnExt.ok, true);
   assert.equal(turnExt.gates_written, 2, "External turn must write Effect + Reply gates");
   assert.equal(turnExt.mws_gate_kind, "Effect+Reply");
+  assert.equal(turnExt.checkpoint_taken, true);
 
   // 4. POST /api/session/:id/stream (SSE token-by-token + gate commit)
   const streamRes = await timedFetch("POST /stream (SSE)", "/api/session/smoke-1/stream", {
@@ -70,11 +90,13 @@ try {
     body: JSON.stringify({ prompt: "Stream summary", preset: "readonly", mode: "demo" }),
   });
   assert.equal(streamRes.status, 200);
-  assert.ok((streamRes.headers.get("content-type") || "").includes("text/event-stream"));
-  const sseBody = await streamRes.text();
-  assert.ok(sseBody.includes("event: gate"), "SSE must emit gate event");
-  assert.ok(sseBody.includes("event: token"), "SSE must emit token events");
-  assert.ok(sseBody.includes("event: done"), "SSE must emit done event");
+  const stream = await readEvents(streamRes);
+  assert.ok(!stream.some(e => e.event === "error"));
+  assert.deepEqual(stream.filter(e => e.event === "gate").map(e => e.kind), ["Reply"]);
+  assert.equal(stream.at(-1).event, "done");
+  assert.equal(stream.at(-1).ok, true);
+  assert.match(stream.at(-1).reply, /Stream summary/);
+  assert.equal(stream.filter(e => e.event === "token").map(e => e.text).join(""), stream.at(-1).reply);
 
   // 5. POST /api/session/:id/crash-recover
   const crashRes = await timedFetch("POST /crash-recover", "/api/session/smoke-crash/crash-recover", {
@@ -88,6 +110,9 @@ try {
   assert.equal(crash.replayed_tools, 0, "Crash recovery MUST NOT replay uncertain External tool");
   assert.equal(crash.unknown_outcome_injected, true);
   assert.equal(crash.stale_epoch_rejected, true);
+  assert.equal(crash.stale_hand_verdict.code, "stale_epoch");
+  assert.equal(crash.recovered_from_crash, true);
+  assert.match(crash.final_reply, /UNKNOWN_OUTCOME/);
   assert.equal(crash.epoch_after, crash.epoch_before + 1);
   assert.equal(crash.resume_inspect.phase, "AwaitingTools");
   assert.equal(crash.resume_inspect.unresolved_count, 1);
@@ -101,7 +126,11 @@ try {
   assert.equal(spillRes.status, 200);
   const spill = await spillRes.json();
   assert.equal(spill.ok, true);
+  assert.equal(spill.value_limit_bytes, 2_097_152);
   assert.equal(spill.spill_chunks, 2);
+  assert.equal(spill.reported_chunks, 2);
+  // b3sum on 2,306,867 low bytes of xorshift32, seed 0x12345678.
+  assert.equal(spill.blake3_read, "9bb65f16efbd4bf103d396dbd745403a33a37813d1a59b37b9c553286dffb638");
   assert.equal(spill.byte_exact, true);
   assert.equal(spill.blake3_written, spill.blake3_read);
 
@@ -144,21 +173,85 @@ try {
   assert.ok(vfs.bash.stdout.includes("nanocode-blood"));
   assert.equal(vfs.files[0].digest_hex.length, 64);
 
-  // 10. POST /api/auth/simulate (all 9 methods + 429/401/529 failover)
+  // Legacy playground HTTP contract only. Actual plan auth is exercised below.
   const authRes = await timedFetch("POST /auth/simulate", "/api/auth/simulate", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ session_id: "smoke-auth", inject_errors: [429, 401, 529] }),
+    body: "{}",
   });
   assert.equal(authRes.status, 200);
-  const auth = await authRes.json();
-  assert.equal(auth.ok, true);
-  assert.equal(auth.methods_count, 9);
-  assert.equal(auth.failover_trace.length, 3);
-  assert.equal(auth.final_credential.state, "healthy");
+  assert.equal((await authRes.json()).ok, true);
+
+  const session = "/api/session/chat-smoke";
+  async function request(path, body) {
+    const res = await timedFetch(path, session + path, body && {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, path);
+    return path === "/chat" ? readEvents(res) : res.json();
+  }
+  const plans = await timedFetch("plans", "/plans");
+  assert.equal(plans.status, 200);
+  assert.equal((await plans.json()).codex.state, "signed_out");
+  const denied = await request("/chat", { provider: "codex", prompt: "hello" });
+  assert.deepEqual(denied.map(e => e.event), ["auth_required", "text", "turn"]);
+  assert.equal(denied[0].provider, "codex");
+
+  const applied = await request("/liquid/apply", { extensions: [{ id: "notes", slot: "panel" }] });
+  assert.equal(applied.state.shell.layout_mode, "split");
+  assert.equal(applied.state.revision, 1);
+  await request("/liquid/state", { action: "set", key: "count", value: 7 });
+  await request("/liquid/apply", { remove_extensions: ["notes"] });
+  evict();
+  const saved = await request("/liquid");
+  assert.equal(saved.kv.count, 7);
+  assert.deepEqual(saved.extensions, []);
+  assert.equal((await request("/liquid/rollback", { to_revision: 1 })).rolled_back_to, 1);
+  assert.equal((await request("/liquid")).extensions[0].id, "notes");
+
+  // Only the external Workers AI binding is scripted. Read on a cold object.
+  const content = "x".repeat(16384) + "!";
+  const results = [];
+  env.AI = { async run(model, { messages }) {
+    const last = messages.at(-1);
+    if (last.role === "tool") {
+      results.push(last.content);
+      return Response.json({ response: "received" });
+    }
+    const name = last.content;
+    const args = { file_path: "notes.txt", ...(name === "Write" && { content }) };
+    return Response.json({ tool_calls: [{ id: name, name, arguments: args }] });
+  } };
+  for (const prompt of ["Write", "Read"]) {
+    const events = await request("/chat", { prompt, provider: "workers-ai" });
+    assert.deepEqual(events.map(e => e.event), ["tool_start", "tool_end", "text", "turn"]);
+    assert.equal(events[1].is_error, false, events[1].result);
+    assert.equal(events.at(-1).status, "completed");
+    assert.equal(events.at(-1).gates, prompt === "Write" ? 2 : 1);
+    if (prompt === "Write") evict();
+  }
+  assert.equal(results[1].length, content.length);
+  assert.equal(results[1], content);
+
+  // Another worker takes over at expiry. Neither the warm nor cold handler
+  // may contact a provider while the new holder owns the session.
+  const storage = states.get("session:chat-smoke").storage;
+  const sql = { exec: storage.sql.exec, transactionSync: storage.transactionSync };
+  begin(sql, { holder: "recovery", nowMs: readLeaseRow(sql).lease_expires_ms });
+  let calls = 0;
+  env.AI = { async run() { calls++; return Response.json({ response: "unexpected" }); } };
+  for (const boot of ["warm", "cold"]) {
+    if (boot === "cold") evict();
+    const busy = await timedFetch(boot, session + "/chat", {
+      method: "POST", body: JSON.stringify({ prompt: "blocked", provider: "workers-ai" }),
+    });
+    assert.equal(busy.status, 409, boot);
+    assert.equal((await busy.json()).error, "busy");
+    assert.equal(calls, 0);
+  }
 
   console.log(JSON.stringify({
-    status: "ALL_9_ENDPOINTS_AND_UI_PASSED",
+    status: "LOCAL_WORKER_SMOKE_PASSED",
     timings_ms: timings,
     health: {
       wasm_bytes: health.wasm_bytes,

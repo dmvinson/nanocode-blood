@@ -8,9 +8,38 @@ import { peer } from '../runtime/world.mjs'
 import { host, legacyHost } from '../runtime/world-host.mjs'
 import { accounts, endpoints, syntheticUpstream } from './upstream.mjs'
 
+const seed = Number(process.argv[2] ?? 42)
+assert.equal(seed, seed >>> 0)
+
+// Only the issuer and signature verifier are synthetic. Eviction loses the
+// hosted grant, so the second device must present the actual issued snapshot.
+function identity(upstream) {
+  let nonce
+  const model = upstream.fetch
+  upstream.env = {}
+  upstream.fetch = async (url, init) => {
+    if (url === 'https://auth.openai.com/api/accounts/oauth/revoke') return new Response(null)
+    if (url !== 'https://auth.openai.com/api/accounts/oauth/token') return model(url, init)
+    return Response.json({ id_token: 'eyJraWQiOiJzaW0ifQ.e30.fake', token_type: 'bearer', expires_in: 3600,
+      scope: 'openid offline_access resource.invoke chatgpt.tokens.use.direct', access_token: 'fake-chatgpt', refresh_token: 'synthetic' })
+  }
+  return {
+    effects: { randomUrl: n => 'a'.repeat(n), 'jose.verify': () => ({ sub: 'owner', nonce }) },
+    async begin(world) {
+      const login = new URL((await world.request('credential/login', {})).url).searchParams
+      nonce = login.get('nonce')
+      return `${login.get('redirect_uri')}?code=sim&state=${login.get('state')}&client_id=issued`
+    },
+    async login(world, device = false) {
+      return world.exchange('/api/credential/callback', { url: await this.begin(world), device })
+    },
+  }
+}
+
 // Replace the API key while discovery is suspended. The old catalog must not
 // survive, and the retry's chosen model must reach the same provider after eviction.
-{
+async function discovery(replaceFirst) {
+  const trace = []
   const upstream = syntheticUpstream('anthropic', [{ prompt: 'Route?', chunks: ['OK'] }])
   const started = Promise.withResolvers(), release = Promise.withResolvers()
   using world = legacyHost({ ...upstream, async fetch(url, init) {
@@ -25,16 +54,17 @@ import { accounts, endpoints, syntheticUpstream } from './upstream.mjs'
     assert.equal(request.headers.get('x-api-key'), upstream.key)
     return Response.json({ data: [{ id: 'retired', lifecycle: 'retired' },
       { id: 'claude-sonnet-5-5', display_name: 'Account Sonnet', lifecycle: 'active' }] })
-  } }, {}, [])
+  } }, {}, trace)
   await world.drain()
   const pick = listing => clientStep('forms', { event: 'model', provider: 'anthropic:', listing })
   const path = pick('').modelsPath
   await world.request('credential/anthropic', { key: 'old' })
   const stale = world.exchange(path)
-  await started.promise
-  await world.request('credential/anthropic', { key: upstream.key })
+  await Promise.race([started.promise, stale.then(() => assert.fail('missing discovery'))])
+  if (replaceFirst) await world.request('credential/anthropic', { key: upstream.key })
   release.resolve()
-  assert.equal((await stale).status, 409)
+  assert.equal((await stale).status, replaceFirst ? 409 : 200)
+  if (!replaceFirst) await world.request('credential/anthropic', { key: upstream.key })
   const picker = pick(await (await world.exchange(path)).text())
   assert.deepEqual(picker.choices, [{ id: 'claude-sonnet-5-5', title: 'Account Sonnet' }])
   const { command } = clientStep('forms', { event: 'submit', kind: 'profile', text: 'Scout', action: { botId: 'scout' },
@@ -45,13 +75,17 @@ import { accounts, endpoints, syntheticUpstream } from './upstream.mjs'
   while (await world.tick()) {}
   assert.equal((await world.request('state')).runs[0].status, 'completed')
   upstream.assertDone()
+  return trace
 }
+for (const before of [!!(seed & 1), !(seed & 1)]) assert.deepEqual(await discovery(before), await discovery(before))
 
 async function run(account, upstream) {
   const trace = []
-  using world = legacyHost(upstream, {}, trace)
+  const auth = identity(upstream)
+  using world = legacyHost(upstream, { duplicateParity: seed % 2 }, trace, auth.effects)
   await world.drain()
-  if (account !== 'chatgpt') {
+  if (account === 'chatgpt') assert.equal((await auth.login(world)).status, 200)
+  else {
     await world.request(`credential/${account}`, { key: upstream.key })
     await world.request('command', { type: 'bot.update', botId: 'scout', name: 'Scout', instructions: '', model: upstream.model })
   }
@@ -66,7 +100,10 @@ async function run(account, upstream) {
       assert.equal(runs[0].status, 'failed')
       assert.equal(messages.length, 1)
       assert.doesNotMatch(runs[0].text, /partial/)
-      await world.restart()
+      if (attempt === 1 + (seed % 2)) {
+        await world.restart()
+        if (account === 'chatgpt') assert.equal((await auth.login(world)).status, 200)
+      }
       await world.request('command', { type: 'run.retry', runId: runs[0].id, clientId: `retry-${attempt}` })
     } else {
       assert.equal(runs[0].status, 'completed')
@@ -80,26 +117,35 @@ async function run(account, upstream) {
 }
 
 for (const account of accounts) {
-  const upstream = syntheticUpstream(account, [
+  const faults = [
     { prompt: 'Route?', status: 429 },
     { prompt: 'Route?', chunks: ['partial'], truncate: true },
-    { prompt: 'Route?', chunks: ['North ', '🌲'] },
-  ])
+  ]
+  if (seed & 2) faults.reverse()
+  const upstream = syntheticUpstream(account, [...faults, { prompt: 'Route?', chunks: ['North ', '🌲'] }])
   const trace = await run(account, upstream)
   assert.deepEqual(await run(account, upstream.replay()), trace)
   console.log(`${account}: 429, incomplete stream and successful retry replayed`)
 }
 
 // A second client can restore the grant without refreshing this client's account.
-{
+async function recovery() {
   const upstream = syntheticUpstream('chatgpt', [{ prompt: 'second', chunks: ['success'] }])
-  let connected = false
-  upstream.env.CREDENTIALS.getByName = () => ({ accessToken: async () => connected ? upstream.key : null })
-  using world = legacyHost(upstream, {}, [])
-  const phone = peer('phone', [])
+  const auth = identity(upstream), trace = []
+  using world = legacyHost(upstream, { duplicateParity: seed % 2 }, trace, auth.effects)
+  const phone = peer('phone', trace)
   await world.drain()
+  const { snapshot } = await (await auth.login(world, true)).json()
+  assert.ok(snapshot)
+  await world.restart()
   for (const text of ['first', 'second', 'third']) {
-    connected = text === 'second'
+    const connected = text === 'second'
+    if (connected) assert.equal((await world.request('credential/restore', { snapshot })).connected, true)
+    if (text === 'third') {
+      if (seed & 1) await world.restart()
+      await world.request('credential/restore', { snapshot, disconnect: true })
+      await world.request('credential/restore', { snapshot }, 409)
+    }
     await world.request('command', { type: 'message.send', threadId: 'scout', botId: 'scout', text, clientId: text })
     while (await world.tick()) {}
     phone.receive({ status: 200, state: await world.request('state') })
@@ -109,13 +155,16 @@ for (const account of accounts) {
     assert.ok(rows.some(r => r.action.type === 'run.retry' && r.action.runId === phone.state.runs[0].id))
   }
   upstream.assertDone()
+  return trace
 }
+assert.deepEqual(await recovery(), await recovery())
 
 // A provider 401 asks for reconnection without signing out of the workspace.
 // A later workspace 401 must instead fence every outstanding client callback.
 async function chat({ account, offlineMs, lateFirst }, upstream) {
   const trace = []
-  using world = legacyHost(upstream, {}, trace)
+  const auth = identity(upstream)
+  using world = legacyHost(upstream, { duplicateParity: offlineMs % 2 }, trace, auth.effects)
   const phone = peer('phone', trace)
   const { request } = world
   const rows = () => phone.screen().rows
@@ -127,7 +176,8 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
     assert.equal((await request(save.path.slice(5), { key: upstream.key }))[account], true)
   }
   await world.drain()
-  if (account !== 'chatgpt') {
+  if (account === 'chatgpt') assert.equal((await auth.login(world)).status, 200)
+  else {
     await saveKey()
     await request('command', { type: 'bot.update', botId: 'scout', name: 'Scout', instructions: '', model: upstream.model })
   }
@@ -136,16 +186,31 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
     { clientId: world.uuid(), text, attachment }).command
   const source = '~~~???' // Standard Base64 contains both + and /.
   const completion = { event: 'file', name: 'map.txt', bytes: source.length, utf8: true }
-  const file = clientStep('media', completion)
-  assert.equal(file.effect, 'attach')
+  const writes = []
+  async function deliver(plan, intent) {
+    trace.push(['callback', plan.effect])
+    if (plan.effect === 'request') {
+      writes.push(plan.path)
+      return world.exchange(plan.path, { url: intent })
+    }
+    if (plan.effect === 'attach') {
+      // The peer queues the wire command. The composer owns the file by receipt.
+      phone.queue(intent)
+      writes.push('command')
+      const attachment = { name: plan.name, type: plan.mime, data: btoa(source) }
+      return request('command', { ...phone.next, attachment })
+    }
+  }
+  const callback = active => clientStep('accounts', { event: 'credential', action: 'callback', apple: true, active, matches: true })
   const send = compose('Route?', true)
   const draft = clientStep('drafts', { event: 'enqueue', apple: true, composing: true, intent: { ...send, attached: true } })
   assert.equal(draft.transfer, send.threadId)
   assert.equal(draft.send, send.clientId)
-  const attachment = { name: file.name, type: file.mime, data: btoa(source) }
-  const sent = await request('command', { ...send, attachment })
-  const receipt = phone.receive({ status: 200, state: sent, command: true, chat: true, clientId: send.clientId, outbox: draft.outbox })
+  const sent = await deliver(clientStep('media', completion), send)
+  assert.equal(phone.pending, 1)
+  const receipt = phone.receive({ status: 200, state: sent, command: true, chat: true, clientId: send.clientId })
   assert.deepEqual(receipt.confirmed, [send.clientId])
+  assert.equal(phone.pending, 0)
   assert.deepEqual(clientStep('drafts', { event: 'settle', apple: true, outbox: draft.outbox, confirmed: receipt.confirmed }).remove, [send.clientId])
   await settle()
   receive(await request('state'))
@@ -158,11 +223,11 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
   assert.equal(phone.state.messages[0].attachment.data, '')
   await world.restart()
   if (account === 'chatgpt') {
-    // OAuth is external. The synthetic token source supplies the next grant.
     assert.ok(rows().some(r => r.kind === 'connectChatGPT'))
-    assert.equal(clientStep('accounts', { event: 'login', apple: true, action: 'callback', status: 200 }).effect, 'complete')
+    const response = await deliver(callback(true), await auth.begin(world))
+    const login = clientStep('accounts', { event: 'login', apple: true, action: 'callback', status: response.status })
     // Account recovery does not advance the transcript revision.
-    const connected = phone.screen('chat', true).rows
+    const connected = phone.screen('chat', login.effect === 'complete' && (await response.json()).connected).rows
     assert.ok(!connected.some(r => r.kind === 'connectChatGPT' || r.detail === failed.text))
     assert.ok(connected.some(r => r.action.type === 'run.retry' && r.action.runId === failed.id))
   } else {
@@ -197,20 +262,31 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
     assert.equal(close.effect, 'schedule')
     assert.ok(offlineMs < close.ms)
     world.advance(offlineMs)
-    await request('state', undefined, 401, { authorization: 'expired' })
-    const probe = clientStep('accounts', { event: 'session', status: 401, get: true })
+    const importIntent = compose('Delayed file', true)
+    const redirect = await auth.begin(world)
+    const headers = { authorization: 'expired' }
+    const lost = await world.exchange('/api/state', undefined, headers)
+    const probe = clientStep('accounts', { event: 'session', status: lost.status, get: true })
     assert.equal(probe.effect, 'request')
-    await request(probe.path.slice('/api/'.length), undefined, 401, { authorization: 'expired' })
-    const expired = clientStep('accounts', { event: 'session', status: 401, get: true, active: true })
-    assert.equal(expired.effect, 'expire')
-    assert.equal(clientStep('accounts', { event: 'workspace', action: expired.effect }).effect, 'browser')
-    const denied = phone.receive({ status: 401 })
+    const res = await world.exchange(probe.path, undefined, headers)
+    assert.equal(res.status, 401)
+    const expired = clientStep('accounts', { event: 'session', status: res.status, get: true, active: true })
+    const workspace = clientStep('accounts', { event: 'workspace', action: expired.effect })
+    const denied = phone.receive({ status: workspace.effect === 'browser' ? res.status : 0 })
     assert.ok(denied.signOut && !denied.pollMs && !denied.reconnectMs)
     assert.equal(clientStep('transport', { event: 'close', apple: true, plan: denied }).effect, 'stop')
-    const cancel = clientStep('media', { event: 'cancelImport' })
-    assert.equal(clientStep('media', { ...completion, cancelled: cancel.effect === 'clear' }).effect, 'none')
-    assert.equal(clientStep('accounts', { event: 'credential', action: 'callback', apple: true,
-      active: !denied.signOut, matches: true }).effect, 'ignore')
+    const cancel = denied.signOut && clientStep('media', { event: 'cancelImport' })
+    const pending = phone.pending, revision = partial.revision
+    assert.deepEqual(writes, account === 'chatgpt' ? ['command', '/api/credential/callback'] : ['command'])
+    writes.length = 0
+    const callbacks = [() => deliver(clientStep('media', { ...completion, cancelled: cancel.effect === 'clear' }), importIntent),
+      () => deliver(callback(!denied.signOut), redirect)]
+    for (const complete of lateFirst ? callbacks.reverse() : callbacks) {
+      await complete()
+      assert.deepEqual(writes, [])
+      assert.equal(phone.pending, pending)
+      assert.equal((await request('state')).revision, revision)
+    }
   } finally {
     upstream.release('reply')
     await running
@@ -229,10 +305,9 @@ async function chat({ account, offlineMs, lateFirst }, upstream) {
   return trace
 }
 
-const seed = Number(process.argv[2] ?? 42)
-assert.equal(seed, seed >>> 0)
 const journeys = project('chat_journey', seed)
-assert.deepEqual(journeys.map(j => [j.account, j.lateFirst]), accounts.flatMap(a => [[a, false], [a, true]]))
+assert.deepEqual(journeys.map(({ account, lateFirst }) => [account, lateFirst]),
+  ['zen', 'anthropic', 'chatgpt'].flatMap(account => [[account, false], [account, true]]))
 for (const journey of journeys) {
   const upstream = syntheticUpstream(journey.account, journey.replies)
   const trace = await chat(journey, upstream)
@@ -256,12 +331,9 @@ async function delegate(mode) {
       ...(success || paused ? [{ prompt: task, chunks: ['South'] }] : [])]),
     syntheticUpstream('chatgpt', success ? [{ chunks: ['Take the ridge.'] }] : []),
   ]
-  const upstream = { calls, env: { CREDENTIALS: { getByName: () => ({
-    fetch: async () => Response.json([]),
-    accessToken: async () => mode === 'signed-out' ? null : peers[2].key,
-    apiKey: async account => mode === 'missing' ? null : peers[accounts.indexOf(account)].key,
-  }) } }, async fetch(url, init) {
+  const upstream = { calls, async fetch(url, init) {
     const req = new Request(url, init)
+    if (req.method === 'GET') return Response.json({ models: [], data: [] })
     const i = endpoints.indexOf(req.url)
     const body = await req.clone().json()
     calls.push([accounts[i], body.model])
@@ -275,10 +347,13 @@ async function delegate(mode) {
     return peers[i].fetch(req)
   } }
   using scope = new DisposableStack()
-  let world = scope.use(legacyHost(upstream, { publish: mode === 'publish' && 'before', duplicateParity: 0 }, trace))
+  const auth = identity(upstream)
+  let world = scope.use(legacyHost(upstream, { publish: mode === 'publish' && (seed & 1 ? 'after' : 'before'), duplicateParity: seed % 2 }, trace, auth.effects))
   const command = body => world.request('command', body)
   const settle = async () => { while (await world.tick()) {} return world.request('state') }
   await world.drain()
+  if (mode !== 'signed-out') assert.equal((await auth.login(world)).status, 200)
+  if (mode !== 'missing') for (const name of ['zen', 'anthropic']) await world.request(`credential/${name}`, { key: `fake-${name}` })
   await command({ type: 'bot.update', botId: 'scout', name: 'Scout', instructions: 'private instruction', model: 'gpt-6.3-astra' })
   const send = { type: 'message.send', botId: 'scout', threadId: 'scout', text, clientId: 'send' }
   if (mode === 'deny') {
@@ -286,18 +361,35 @@ async function delegate(mode) {
     const runId = (await command(send)).runs[0].id
     await command({ type: 'run.reassign', runId, botId: 'writer' })
     assert.equal((await settle()).runs[0].status, 'failed')
-    for (const patch of [{ threadId: group.threads.at(-1).id }, { attachment: { name: 'map.txt', type: 'text/plain', data: 'YQ==' } },
-      { text: '/agents zen:glm-5.3 gpt-6\nTask' }, { text: '/agents chatgpt:zen:glm-5.3 anthropic:other\nTask' },
-      { text: '/agents zen:a zen:a\nTask' }, { text: '/agents zen:a zen:b zen:c zen:d zen:e\nTask' }]) {
-      await command({ ...send, ...patch, clientId: world.uuid() })
-      assert.equal((await settle()).runs.at(-1).status, 'failed')
-    }
-  } else if (mode === 'clarify') {
-    for (const text of ['Use Sonnet and GLM-5.3 as subagents to compare trails', 'Spawn subagents to research this',
-      'Spawn one subagent using GLM-5.3 and Claude Sonnet 5.5 to compare trails',
-      'Scout, use five DeepSeek agents to research this', 'Spawn subagents using GLM-5.3 but not Claude Sonnet 5.5 to compare trails']) {
-      await command({ ...send, text, clientId: world.uuid() })
-      assert.match((await settle()).messages.at(-1).text, /Which models.*Claude Sonnet 5\.6.*Claude Sonnet 5\.5/)
+    const model = `zen:${String.fromCharCode(97 + seed % 20)}`
+    const invalid = [['zen:glm-5.3', 'gpt-6'], ['chatgpt:zen:glm-5.3', 'anthropic:other'], [model, model],
+      Array.from({ length: 5 + seed % 3 }, (_, i) => `${model}${i}`)]
+    const denied = [{ threadId: group.threads.at(-1).id }, { attachment: { name: 'map.txt', type: 'text/plain', data: 'YQ==' } },
+      ...invalid.map(names => ({ text: `/agents ${names.join(' ')}\n${task}` }))]
+    const ambiguous = ['Use Sonnet and GLM-5.3 as subagents to', 'Spawn subagents to',
+      'Spawn one subagent using GLM-5.3 and Claude Sonnet 5.5 to', 'Scout, use five DeepSeek agents to',
+      'Spawn subagents using GLM-5.3 but not Claude Sonnet 5.5 to']
+    // Interleave denied and ambiguous requests in one history. No child may
+    // run even when a duplicate send crosses eviction or a clarification.
+    let draw = seed
+    while (denied.length || ambiguous.length) {
+      draw = (Math.imul(draw, 1664525) + 1013904223) >>> 0
+      const index = draw % (denied.length + ambiguous.length)
+      const reject = index < denied.length
+      const patch = reject ? denied.splice(index, 1)[0] : { text: `${ambiguous.splice(index - denied.length, 1)[0]} ${task}` }
+      const message = { ...send, ...patch, clientId: world.uuid() }
+      const { runs } = await command(message)
+      if ((draw & 4) || denied.length + ambiguous.length === 5) {
+        world = scope.use(world.crash())
+        await world.drain()
+        assert.equal((await auth.login(world)).status, 200)
+      }
+      assert.equal((await command(message)).runs.length, runs.length)
+      const state = await settle()
+      assert.equal(state.runs.at(-1).status, reject ? 'failed' : 'completed')
+      if (!reject) assert.match(state.messages.at(-1).text, /Which models.*Claude Sonnet 5\.6.*Claude Sonnet 5\.5/)
+      assert.equal(calls.length, 0)
+      trace.push([index, state.runs.at(-1).status])
     }
   } else {
     const runId = (await command(send)).runs[0].id
@@ -317,6 +409,7 @@ async function delegate(mode) {
       assert.equal(failed.runs[0].status, 'failed')
       assert.equal(failed.messages.length, 1)
       await world.restart()
+      assert.equal((await auth.login(world)).status, 200)
       const retry = { type: 'run.retry', runId, clientId: 'again' }
       await command(retry)
       await command(retry)
@@ -334,14 +427,15 @@ async function delegate(mode) {
   return trace
 }
 
-for (const mode of ['deny', 'clarify', 'missing', 'signed-out', 'publish', 'retry', 'cancel', 'crash']) {
+for (const mode of ['deny', 'missing', 'signed-out', 'publish', 'retry', 'cancel', 'crash']) {
   assert.deepEqual(await delegate(mode), await delegate(mode))
   console.log(`Delegation: ${mode} replayed`)
 }
 
 // Only the named ChatGPT child and its parent may run. The task itself
 // mentions paid models, and the child's answer asks for another delegation.
-{
+async function catalog() {
+  const trace = []
   const task = 'Compare Claude Sonnet 5.6 with GLM-5.3.'
   const ordinary = 'Start a list of travel agents in Carmel'
   const upstream = syntheticUpstream('chatgpt', [
@@ -353,15 +447,16 @@ for (const mode of ['deny', 'clarify', 'missing', 'signed-out', 'publish', 'retr
   ])
   const { frames } = await import('./upstream.mjs')
   let conflict = false, listings = 0, sol = 0
-  upstream.env.CREDENTIALS.getByName = () => ({ accessToken: async () => upstream.key, async fetch(request) {
-    listings++
-    const provider = new URL(request.url).pathname.split('/').at(-1)
-    if (provider === 'chatgpt') return Response.json([{ provider, id: 'gpt-6.2-sol', title: 'GPT-6.2 Sol' }])
-    if (provider === 'zen' && conflict) return Response.json([{ provider, id: 'paid-sol', title: 'GPT-6.2 Sol' }])
-    return Response.json([])
-  } })
   const fetch = upstream.fetch
   upstream.fetch = async (url, init) => {
+    if (init?.method === 'GET') {
+      listings++
+      if (url === 'https://api.openai.com/v1/models') return Response.json({ models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', visibility: 'list' }] })
+      assert.equal(url, 'https://opencode.ai/inference/v1/models')
+      const item = { type: 'chat', name: 'GPT-6.2 Sol', id: 'paid-sol', api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/openai/v1' } },
+        capabilities: { tools: { supported: true } }, cost: { text: { input: { price: 1 } } } }
+      return Response.json({ data: conflict ? [item] : [] })
+    }
     if (!(url instanceof Request) || (await url.clone().json()).model !== 'gpt-6.2-sol') return fetch(url, init)
     assert.equal(url.url, endpoints[2])
     assert.equal(url.headers.get('authorization'), `Bearer ${upstream.key}`)
@@ -369,8 +464,11 @@ for (const mode of ['deny', 'clarify', 'missing', 'signed-out', 'publish', 'retr
     sol++
     return new Response(frames(2, '', '', '', 'Checked').map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''))
   }
-  using world = host(upstream, {}, [])
+  const auth = identity(upstream)
+  using world = host(upstream, { duplicateParity: seed % 2 }, trace, auth.effects)
   await world.drain()
+  assert.equal((await auth.login(world)).status, 200)
+  await world.request('credential/zen', { key: 'fake-zen' })
   const created = await world.request('command', { type: 'bot.create', name: 'Guide' })
   assert.equal(created.bots.length, 1)
   const send = { type: 'message.send', threadId: created.threads[0].id, botId: created.bots[0].id }
@@ -391,6 +489,10 @@ for (const mode of ['deny', 'clarify', 'missing', 'signed-out', 'publish', 'retr
   assert.equal(await ask(request), 'Discovered')
   assert.equal(sol, 1)
   conflict = true
+  if (seed & 1) {
+    await world.restart()
+    assert.equal((await auth.login(world)).status, 200)
+  }
   assert.match(await ask(request), /chatgpt:gpt-6\.2-sol.*zen:paid-sol/)
   assert.equal(sol, 1)
   const before = listings
@@ -398,4 +500,6 @@ for (const mode of ['deny', 'clarify', 'missing', 'signed-out', 'publish', 'retr
   assert.equal(sol, 2)
   assert.equal(listings, before)
   upstream.assertDone()
+  return trace
 }
+assert.deepEqual(await catalog(), await catalog())

@@ -9,37 +9,25 @@ priv enum FormsCapability {
     @std.Json(rename: "send") Send,
 }
 
-@derive(std.Json)
-priv struct FormsTarget { @std.Json(rename: "type") op: str }
-
-// Optional fields distinguish clearing a note or profile from omitting it.
+// Optional fields distinguish clearing a profile from omitting it.
 @derive(std.Json)
 priv struct Action {
-    @std.Json(rename: "type", omit_empty: true) op: Option<relay.protocol.RowCommand> = Option.None,
+    @std.Json(rename: "type", omit_empty: true) op: Option<relay.protocol.ClientCommand> = Option.None,
     @std.Json(omit_empty: true) text: Option<str> = Option.None,
     @std.Json(omit_empty: true) botId: str = "",
     @std.Json(omit_empty: true) threadId: str = "",
-    @std.Json(omit_empty: true) itemId: str = "",
-    @std.Json(omit_empty: true) expenseId: str = "",
     @std.Json(omit_empty: true) runId: str = "",
-    @std.Json(omit_empty: true) campId: str = "",
     @std.Json(omit_empty: true) memoryId: str = "",
-    @std.Json(omit_empty: true) approvalId: str = "",
     @std.Json(omit_empty: true) connectionId: str = "",
     @std.Json(omit_empty: true) tool: str = "",
     @std.Json(omit_empty: true) requestId: str = "",
-    @std.Json(omit_empty: true) done: Option<bool> = Option.None,
     @std.Json(omit_empty: true) approve: Option<bool> = Option.None,
     @std.Json(omit_empty: true) name: str = "",
     @std.Json(omit_empty: true) instructions: Option<str> = Option.None,
     @std.Json(omit_empty: true) model: Option<str> = Option.None,
     @std.Json(omit_empty: true) botIds: Vec<str> = Vec.new<str>(),
-    @std.Json(omit_empty: true) label: str = "",
-    @std.Json(omit_empty: true) cost: Option<f64> = Option.None,
-    @std.Json(omit_empty: true) clientId: str = "",
     @std.Json(omit_empty: true) mode: str = "",
     @std.Json(omit_empty: true) args: Option<std.json.Value> = Option.None,
-    @std.Json(omit_empty: true) target: Option<FormsTarget> = Option.None,
 }
 
 @derive(Copy, Eq, std.Json)
@@ -53,7 +41,7 @@ priv enum FormsEvent {
 
 @derive(Eq, std.Json)
 priv struct FormsFields {
-    text: str, amount: str = "", members: Vec<str> = Vec.new<str>(),
+    text: str, members: Vec<str> = Vec.new<str>(),
     provider: str = "", model: str = "", instructions: str = "",
 }
 
@@ -61,13 +49,12 @@ priv struct FormsFields {
 priv struct FormsInput {
     event: FormsEvent, kind: str = "", action: Action = Action {},
     query: str = "", listing: str = "", loading: bool = false,
-    text: str = "", detail: str = "", amount: str = "", attachment: bool = false,
+    text: str = "", attachment: bool = false,
     provider: str = "", model: str = "", instructions: str = "",
     recipients: Vec<str> = Vec.new<str>(), recipient: str = "",
     bots: Vec<str> = Vec.new<str>(), members: Vec<str> = Vec.new<str>(), toggle: str = "",
     selected: bool = false, mode: str = "", confirmed: bool = false,
-    busy: bool = false, clientId: str = "", previous: Action = Action {},
-    accepted: bool = false, unchanged: bool = false, currentId: str = "",
+    busy: bool = false, accepted: bool = false, unchanged: bool = false,
     submitted: Option<FormsFields>, current: Option<FormsFields>,
     page: str = "", known: Vec<str> = Vec.new<str>(), rooms: Vec<str> = Vec.new<str>(),
 }
@@ -88,7 +75,7 @@ priv struct FormsResult {
     @std.Json(omit_empty: true) source: str = "",
     @std.Json(omit_empty: true) follow: str = "",
     @std.Json(omit_empty: true) title: str = "",
-    clear: bool = false, retire: bool = false, reset: bool = false, open: str = "",
+    clear: bool = false, reset: bool = false, open: str = "",
 }
 
 priv fn forms_model(provider: str, id: str) -> bool {
@@ -158,14 +145,11 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     let result = FormsResult {}
     if req.event == FormsEvent.Complete {
         if !req.accepted { return move result }
-        let add = req.action.op == .Some(relay.protocol.RowCommand.AddItem) || req.action.op == .Some(relay.protocol.RowCommand.AddExpense)
-        result.retire = add && req.clientId != "" && req.clientId == req.currentId
-        let same = if req.submitted is .Some(_) { req.submitted == req.current } else { req.unchanged }
-        result.clear = same && (!add || result.retire)
+        result.clear = if req.submitted is .Some(_) { req.submitted == req.current } else { req.unchanged }
         if result.clear {
-            result.reset = req.kind != "profile" && req.kind != "editor"
+            result.reset = req.kind != "profile"
             if req.kind == "profile" { result.notice = "Profile saved." }
-            if req.page == "new" && (req.action.op == .Some(relay.protocol.RowCommand.CreateBot) || req.action.op == .Some(relay.protocol.RowCommand.CreateGroup)) {
+            if req.page == "new" && (req.action.op == .Some(relay.protocol.ClientCommand.CreateBot) || req.action.op == .Some(relay.protocol.ClientCommand.CreateGroup)) {
                 for id in req.rooms {
                     if !req.known.contains(id) { result.open = id.clone(); break }
                 }
@@ -188,7 +172,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     if req.event == FormsEvent.Select { return move result }
     if req.busy { return FormsResult { notice: "Another change is saving. Try again in a moment." } }
     let cmd = req.action.clone()
-    if req.kind == "profile" { cmd.op = .Some(relay.protocol.RowCommand.UpdateBot) }
+    if req.kind == "profile" { cmd.op = .Some(relay.protocol.ClientCommand.UpdateBot) }
     let op = match cmd.op { .Some(value) => value, .None => { return move result }, }
     let effect = FormsCapability.Request
     let blank = for c in req.text.chars() {
@@ -197,30 +181,25 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
     // Allow a tap to explain invalid input. Avoid parsing JSON on every keystroke.
     if req.event == FormsEvent.Ready {
         result.ready = match op {
-            .Edit => req.text != req.detail,
             .Send => req.attachment || !blank,
             .CreateGroup => !blank && !result.members.is_empty(),
-            .AddExpense => !blank && !req.amount.is_empty(),
             .CreateBot | .UpdateBot => !blank && forms_model(req.provider, clientTrim(req.model)),
-            .Remember | .AddItem | .Call => !blank,
+            .Remember | .Call => !blank,
             _ => false,
         }
         return move result
     }
     match op {
         .Send => {
-            if req.kind == "compose" {
-                if blank && !req.attachment { return move result }
-                cmd.text = Option.Some(req.text.clone())
-                cmd.botId = result.recipient.clone()
-                // The Worker rejects over 16,000 UTF-16 units, so a retry from the outbox could never succeed.
-                if !relay.protocol.fits_message(req.text) { return FormsResult { notice: "Message too long" } }
-            }
+            if blank && !req.attachment { return move result }
+            cmd.text = Option.Some(req.text.clone())
+            cmd.botId = result.recipient.clone()
+            // The Worker rejects over 16,000 UTF-16 units, so a retry from the outbox could never succeed.
+            if !relay.protocol.fits_message(req.text) { return FormsResult { notice: "Message too long" } }
             if cmd.botId == "" { return FormsResult { notice: "Choose a bot" } }
             effect = FormsCapability.Send
         },
         .Retry => { effect = FormsCapability.Send },
-        .Edit => { cmd.text = Option.Some(req.text.clone()) },
         .Remember => {
             if blank { return move result }
             cmd.text = Option.Some(req.text.clone())
@@ -233,31 +212,13 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
             if req.instructions.len() > 8000 { return FormsResult { notice: "Instructions too long" } }
             cmd.name = req.text.clone()
             cmd.model = Option.Some("${req.provider}$id")
-            if op == relay.protocol.RowCommand.UpdateBot { cmd.instructions = Option.Some(req.instructions.clone()) }
+            if op == relay.protocol.ClientCommand.UpdateBot { cmd.instructions = Option.Some(req.instructions.clone()) }
         },
         .CreateGroup => {
             if blank { return FormsResult { notice: "Name required" } }
             if result.members.is_empty() { return FormsResult { notice: "Choose a bot" } }
             cmd.name = req.text.clone()
             cmd.botIds = result.members.clone()
-        },
-        .AddItem | .AddExpense => {
-            if blank { return move result }
-            cmd.label = req.text.clone()
-            if op == relay.protocol.RowCommand.AddExpense {
-                let amount = try { std.num.parse_f64(clientTrim(req.amount))? } catch { std.Malformed { .. } => 0.0, }
-                if !amount.is_finite() || amount <= 0.0 { return FormsResult { notice: "Enter a positive amount" } }
-                cmd.cost = Option.Some(amount)
-            }
-            let old = req.previous
-            cmd.clientId = if old.op == cmd.op && old.label == cmd.label && old.cost == cmd.cost && old.clientId != "" { old.clientId.clone() } else { req.clientId.clone() }
-            if cmd.clientId == "" { return FormsResult { notice: "Missing item ID" } }
-        },
-        .Connect => {
-            if req.kind != "fixture" { return move result }
-            cmd.name = "Demo tools"
-            cmd.target = Option.Some(FormsTarget { op: "fixture" })
-            effect = FormsCapability.Mcp
         },
         .Grant => {
             if req.mode != "ask" && req.mode != "off" && !(req.selected && req.mode == "auto") { return FormsResult { notice: "Invalid permission" } }
@@ -273,8 +234,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
         },
         .Disconnect => { effect = if req.confirmed { FormsCapability.Mcp } else { FormsCapability.Confirm } },
         .Refresh | .Decide => { effect = FormsCapability.Mcp },
-        .Cancel | .Reassign | .SelectTrip | .Pack | .Toggle | .RemoveItem | .RemoveExpense |
-        .Propose | .Approve | .Simulate | .Revoke | .Share | .Read => {},
+        .Cancel | .Reassign | .Revoke | .Share => {},
     }
     result.ready = true
     if req.event == FormsEvent.Submit {

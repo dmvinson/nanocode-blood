@@ -12,11 +12,10 @@ if [ "$1" = sim ]; then
     target=arm64-apple-ios18.0-simulator
     blood_target=ios-sim-arm64
     mkdir -p "$app"
-    cp apple/Info.plist web/coast.png "$app/"
+    cp apple/Info.plist "$app/"
     output=$app/Relay
 else
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp web/coast.png "$app/Contents/Resources/"
+    mkdir -p "$app/Contents/MacOS"
     cp apple/Info.plist "$app/Contents/"
     output=$app/Contents/MacOS/Relay
 fi

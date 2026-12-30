@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { load, syncDecision } from '../client/web/view.mjs'
+import { submit } from '../client/commands.sim.mjs'
+import { peer } from './world.mjs'
 import { context, simulation } from './simulation.mjs'
 import { clock } from './clock.mjs'
 
@@ -67,28 +69,42 @@ function setup({ fixtures = '1', host = context(), pack, respond, time = timelin
 test('a launcher deployment wakes an idle client once and rollback preserves workspace data', async () => {
   const client = setup()
   const view = await load(await readFile(new URL('../client/dist/view.wasm', import.meta.url)))
-  const tiles = (state, page = 'apps') => view({ state, page, thread: 'scout' }).rows.filter(r => r.kind === 'tile')
-  const before = await client.request({ type: 'pack.add', label: 'Gloves' })
-  const poll = revision => client.workspace.fetch(new Request(`https://relay.test/api/state?since=${revision}`))
-  const defaults = tiles({ ...before, launcher: undefined })
+  const deployed = setup({ fixtures: '0' })
+  const before = await deployed.request({ type: 'bot.create', name: 'Guide' })
+  const poll = revision => deployed.workspace.fetch(new Request(`https://relay.test/api/state?since=${revision}`))
   const order = before.launcher.tiles.map(t => t.target).reverse()
   const launcher = { version: 1, tiles: order.map(target => ({ target, title: `Updated ${target}` })) }
-  const next = { ...before, launcher }
-  assert.deepEqual(tiles(next).map(r => r.target), order)
-  assert.equal(tiles(next).find(r => r.target === 'pack').detail, '0/1 packed')
-  assert.equal(view({ state: next, page: 'pack', thread: 'scout' }).title, 'Updated pack')
-  assert.deepEqual(tiles(next, 'trip').map(r => r.target), order.filter(id => id !== 'trip'))
-  for (const invalid of [{ version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
+  const web = peer('web', [])
+  const tiles = () => web.screen('apps').rows.filter(r => r.kind === 'tile')
+  const defaults = before.launcher.tiles
+  // A client still has the previous release's manifest and revision. Compose
+  // a command there, then roll back the server before it is submitted.
+  for (const layout of [launcher, undefined, { version: 2, tiles: launcher.tiles }, { version: 1, tiles: [null] },
     ...[order[0], 'settings'].map(target => ({ version: 1, tiles: launcher.tiles.with(1, { target, title: 'Other' }) }))]) {
-    assert.deepEqual(tiles({ ...next, launcher: invalid }), defaults)
+    const previous = await deployed.request()
+    const cached = { ...previous, launcher: layout }
+    web.receive({ status: 200, state: cached })
+    deployed.workspace.ctx.storage.kv.put('launcher', JSON.stringify(layout ?? null))
+    assert.deepEqual(tiles().map(({ target, title }) => ({ target, title })), layout === launcher ? launcher.tiles : defaults)
+    const memory = tiles().find(r => r.target === 'memory')
+    const count = previous.memories.length
+    assert.equal(memory.detail, count ? `${count} fact${count === 1 ? '' : 's'}` : 'Add a fact')
+    const screen = web.screen(memory.target)
+    const row = screen.rows.find(r => r.action.type === 'memory.add')
+    const text = `Fact ${count}`
+    const { command } = submit(web.state, row, { text })
+    deployed.restart()
+    const response = await poll(cached.revision)
+    const state = await response.json()
+    assert.deepEqual(state, { ...previous, revision: previous.revision + 1 })
+    web.receive({ status: response.status, state })
+    web.receive({ status: 200, state: cached })
+    assert.deepEqual(tiles().map(({ target, title }) => ({ target, title })), defaults)
+    const changed = await deployed.request(command)
+    assert.equal(changed.memories.at(-1).text, text)
+    deployed.restart()
+    assert.equal((await poll(changed.revision)).status, 204)
   }
-  // Simulate the persisted fingerprint from a different compiled launcher.
-  client.workspace.ctx.storage.kv.put('launcher', JSON.stringify(launcher))
-  client.restart()
-  const restored = await (await poll(before.revision)).json()
-  assert.deepEqual(restored, { ...before, revision: before.revision + 1 })
-  client.restart()
-  assert.equal((await poll(restored.revision)).status, 204)
 
   const live = setup({ fixtures: '0', respond: () => stream('Hello!', null) })
   const fresh = await live.request()
@@ -114,16 +130,25 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
   assert.deepEqual(answered.messages.map(m => [m.author, m.text]), [['user', 'Hi'], [created.bots[0].id, 'Hello!']])
   live.restart()
   assert.deepEqual(await live.request(send), answered)
-  for (const type of ['executor.read', 'trip.select', 'pack.create', 'expense.add', 'note.edit', 'send.propose', 'approval.decide', 'send.simulate']) {
-    assert.deepEqual(await live.request({ type }, 'command', 400), { error: 'Invalid command' })
-  }
-
+  await client.request({ type: 'pack.add', label: 'Gloves' })
+  await client.request({ type: 'expense.add', label: 'Map', cost: 4 })
   await client.request({ type: 'bot.update', botId: 'scout', name: 'Custom', instructions: 'Keep me', model: 'gpt-5' })
   await client.request({ type: 'send.propose' })
   const group = await client.request({ type: 'message.send', threadId: 'big-sur', botId: 'scout', text: 'Keep this' })
   const upgraded = setup({ fixtures: '0', host: client.workspace.ctx })
   const current = await upgraded.request()
   assert.deepEqual(current, { ...group, revision: group.revision + 1, launcher: fresh.launcher, mcp: fresh.mcp, approvals: [] })
+  const itemId = group.pack[0].id, approvalId = group.approvals.at(-1).id
+  for (const command of [
+    { type: 'executor.read' }, { type: 'trip.select', campId: group.camps[0].id }, { type: 'pack.create' },
+    { type: 'pack.add', label: 'Hat' }, { type: 'pack.remove', itemId }, { type: 'pack.toggle', itemId, done: true },
+    { type: 'expense.add', label: 'Hat', cost: 5 }, { type: 'expense.remove', expenseId: group.expenses.find(e => e.label === 'Map').id },
+    { type: 'note.edit', text: 'Changed' }, { type: 'send.propose' }, { type: 'approval.decide', approvalId, approve: true },
+    { type: 'send.simulate', approvalId },
+  ]) {
+    assert.deepEqual(await upgraded.request(command, 'command', 400), { error: 'Invalid command' })
+    assert.deepEqual(await upgraded.request(), current)
+  }
   upgraded.restart()
   assert.deepEqual(await upgraded.request(), current)
   client.restart()

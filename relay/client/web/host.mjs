@@ -1,4 +1,5 @@
 import { load, syncDecision, clientStep } from './view.mjs'
+import { watchRelease } from './release.mjs'
 import { composerMedia } from './media.mjs'
 import { saveEnqueue, saveSnapshot, restoreSnapshot, snapshot } from './storage.mjs'
 import wasm from 'relay:view'
@@ -227,12 +228,11 @@ function form(row, bots) {
   const ids = kind === 'group' ? bots.map(bot => bot.id) : []
   let members = clientStep('forms', { event: 'select', bots: ids, members: drafts.get(key)?.members }).members
   node.onreset = () => { members = [] }
-  const input = el(['compose', 'editor', 'call'].includes(kind) ? 'textarea' : 'input', '')
+  const input = el(['compose', 'call'].includes(kind) ? 'textarea' : 'input', '')
   input.placeholder = input.ariaLabel = title
   input.value = drafts.get(key)?.text ?? row.detail
-  let cost
   node.oninput = () => {
-    drafts.set(key, { text: input.value, amount: cost?.value, intent: drafts.get(key)?.intent, members,
+    drafts.set(key, { text: input.value, members,
       provider: node.elements.provider?.value, model: node.elements.model?.value,
       attachment: drafts.get(key)?.attachment })
     if (kind === 'compose') {
@@ -240,7 +240,7 @@ function form(row, bots) {
       filter()
     }
   }
-  input.required = kind !== 'editor'
+  input.required = true
   if (kind === 'group')
     for (const bot of bots) {
       const label = el('label', '', bot.name)
@@ -272,20 +272,7 @@ function form(row, bots) {
     node.classList.add('setup')
     modelFields(node, drafts.get(key) ?? clientStep('forms', { event: 'model' }))
   }
-  if (kind === 'cost') {
-    cost = el('input', '')
-    Object.assign(cost, {
-      type: 'number',
-      value: drafts.get(key)?.amount ?? '',
-      step: '0.01',
-      min: '0.01',
-      required: true,
-      placeholder: '$0.00',
-      ariaLabel: 'Amount',
-    })
-    node.append(cost)
-  }
-  const button = el('button', 'primary', kind === 'compose' ? '↑' : kind === 'editor' ? 'Save' : 'Add')
+  const button = el('button', 'primary', kind === 'compose' ? '↑' : 'Add')
   button.dataset.command = action.type
   if (kind === 'call') {
     button.textContent = title
@@ -311,23 +298,18 @@ function form(row, bots) {
     if (button.disabled) return
     const { command, effect, notice } = clientStep('forms', { event: 'submit', kind, action, busy,
       attachment: !!drafts.get(key)?.attachment,
-      text: input.value, amount: cost?.value, members, bots: ids, recipients,
+      text: input.value, members, bots: ids, recipients,
       provider: node.elements.provider?.value, model: node.elements.model?.value,
-      recipient: recipients.length > 1 ? node.querySelector('select').value : undefined, previous: drafts.get(key)?.intent,
-      clientId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-') })
+      recipient: recipients.length > 1 ? node.querySelector('select').value : undefined })
     if (notice) $('#notice').textContent = notice
     if (!command) return
     if (effect === 'send') return send(command, input)
-    if (command.clientId)
-      drafts.set(key, { text: input.value, amount: cost?.value, intent: command })
     const sent = drafts.get(key)
     const known = page === 'new' ? state.threads.map(room => room.id) : []
     const accepted = await request(command, effect === 'mcp')
     const current = drafts.get(key)
     const done = clientStep('forms', { event: 'complete', kind, action, accepted, unchanged: current === sent,
-      page, known, rooms: page === 'new' ? state.threads.map(room => room.id) : [],
-      clientId: command.clientId, currentId: current?.intent?.clientId })
-    if (done.retire) delete current.intent
+      page, known, rooms: page === 'new' ? state.threads.map(room => room.id) : [] })
     if (done.clear) {
       drafts.delete(key)
       // Sync can move or replace the submitting form before it returns.
@@ -407,24 +389,9 @@ function widget(r, bots) {
     node.dataset.focusKey = node.href
     node.ariaCurrent = String(selected)
   }
-  if (kind === 'choice') {
-    node.dataset.focusKey = JSON.stringify(action)
-    node.ariaPressed = String(selected)
-  }
-  if (kind === 'check') {
-    node.dataset.focusKey = JSON.stringify([action.type, action.itemId])
-    node.role = 'checkbox'
-    node.ariaChecked = String(selected)
-  }
-  if (kind === 'remove') {
-    node.dataset.focusKey = JSON.stringify(action)
-    node.ariaLabel = title
-    node.textContent = '×'
-    return node
-  }
   if (kind === 'thread' || kind === 'message') node.append(avatar(title))
   if (kind === 'tile')
-    node.append(el('span', 'glyph', { connections: '⌘', memory: '▤', approvals: '☑', trip: '◬', pack: '☑', expenses: '▤', notes: '▥' }[target]))
+    node.append(el('span', 'glyph', { connections: '⌘', memory: '▤', approvals: '☑' }[target]))
   const text = el('div', 'copy')
   if (kind !== 'mine') text.append(el('b', '', title))
   if (kind === 'message' && r.blocks) {
@@ -588,12 +555,7 @@ function render(trace) {
   sync($('#inbox'), screen.inbox, screen.bots)
   sync(
     $('#rows'),
-    screen.rows.filter((r) => !['tool', 'compose'].includes(r.kind)),
-    screen.bots,
-  )
-  sync(
-    $('#tools'),
-    screen.rows.filter((r) => r.kind === 'tool'),
+    screen.rows.filter((r) => r.kind !== 'compose'),
     screen.bots,
   )
   sync(
@@ -846,42 +808,6 @@ function subscribe() {
   }
 }
 
-const release = $('meta[name="relay-release"]').content
-let checking = false
-async function checkRelease() {
-  const start = clientStep('transport', { event: 'check', checking, hidden: document.hidden, signedOut })
-  if (start.effect !== 'check') return
-  checking = true
-  try {
-    const response = await fetch(start.path, {
-      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(start.timeout),
-    })
-    const next = await response.text()
-    // Fail closed without per-tab storage. A stale document must not retry the same navigation.
-    const key = 'relay.reload'
-    const last = JSON.parse(sessionStorage.getItem(key) || 'null')
-    const evaluate = (refreshed, ok) => clientStep('transport', { event: 'release', release, next, status: response.status,
-      lastTarget: last?.target, lastFrom: last?.from, refreshed, ok, idle, current: state?.revision,
-      signedOut, refreshing, plan: decide(), busy, pending: !!outbox.size, hidden: document.hidden,
-      editing: !!$('dialog[open], input:focus, textarea:focus, select:focus, input:checked, .media[data-active]'),
-      searching: !!($('#search').value || $('#find').value), syncError: !!$('#syncError').textContent,
-      notice: $('#notice').textContent, credential: !!$('form [name="credential"]'),
-      drafts: Array.from(drafts, ([key, draft]) => ({ key, text: !!draft.text })) })
-    const plan = evaluate(false)
-    if (plan.effect === 'clear') sessionStorage.removeItem(key)
-    if (plan.effect !== 'refresh') return
-    // A missed socket event can hide an active run. Recheck local edits after the GET too.
-    if (evaluate(true, await refresh()).effect !== 'save') return
-    if (clientStep('transport', { event: 'saved', ok: saveChat() }).effect !== 'reload') return
-    sessionStorage.setItem(key, JSON.stringify({ from: release, target: next }))
-    location.reload()
-  } catch {
-    // Offline, sign-in redirect, timeout or unavailable storage. Leave this tab untouched.
-  } finally {
-    checking = false
-  }
-}
-
 $('#search').oninput = $('#find').oninput = filter
 onhashchange = () => render()
 const preferences = $('#preferences')
@@ -929,7 +855,7 @@ preferences.onclose = () => { preferences.querySelector('details').open = false 
 preferences.addEventListener('toggle', () => {
   if (preferences.open && !signedOut && $('#connection').hidden) checkAccounts()
 })
-// Both Worker and standalone deployments use Access over HTTPS. The HTTP demo has no session.
+// Cloudflare Access sessions require HTTPS.
 $('#signOut').hidden = location.protocol !== 'https:'
 $('#signOut').onclick = () => {
   if (!confirm('Sign out of all apps in this Cloudflare Access session? Unsent Relay drafts in this tab will be lost.')) return
@@ -978,8 +904,8 @@ try {
     if (document.hidden) $('.compose')?.cancelMedia('leave')
     else if (!signedOut) checkAccounts()
   })
-  setInterval(checkRelease, clientStep('transport', { event: 'check', hostname: location.hostname }).ms)
-  document.addEventListener('visibilitychange', checkRelease)
+  watchRelease(window, () => ({ idle, current: state?.revision, signedOut, refreshing,
+    plan: decide(), busy, drafts, outbox }), refresh, saveChat)
 } catch (error) {
   record('Blood load', loadStart, 'failed')
   $('#notice').textContent = error.message

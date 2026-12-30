@@ -15,13 +15,12 @@ import { defaultBaseUrl, resolveWireProvider } from "../../ts/Contracts.ts";
 import { NanocodeResumeWasm, NanocodeWasm } from "../../ts/index.ts";
 import { memoryCas } from "../../cloudflare/Cas.ts";
 import { begin, readLeaseRow, release, validateHandExecute } from "../../cloudflare/Lease.ts";
-import { createWasmWorkspaceFs, runWorkspaceBash } from "../../cloudflare/LoaderCells.ts";
+import { createSqlWorkspaceFs, runWorkspaceBash } from "../../cloudflare/LoaderCells.ts";
 import {
   BOARD_STATE_SLOT,
   EpochFenceError,
   ROOT_STATE_SLOT,
   VALUE_LIMIT_BYTES,
-  VFS_STATE_SLOT,
   initMwsSchema,
   queryRaw,
   readBlobWithSpill,
@@ -192,7 +191,6 @@ export class NanocodeAgentDO {
   private warmHolder = "";
   private gatesSinceKeyframe = 0;
   private boardStateCache: Uint8Array | null = null;
-  private vfsStateCache: Uint8Array | null = null;
   private coldStartUs = 0;
 
   constructor(state: DurableObjectStateLike, env: CfAppEnv) {
@@ -295,6 +293,21 @@ export class NanocodeAgentDO {
     return { status: 200, body: demoFinalSse(summary) };
   }
 
+  private sessionLease(sessionId: string, turnId: string) {
+    const holder = "do:boot:" + sessionId;
+    const row = readLeaseRow(this.sql);
+    // Avoid a lease write on warm turns, but never trust a cached epoch alone.
+    if (!row.deleted && row.epoch === this.warmEpoch && row.holder === holder && row.lease_expires_ms > Date.now()) {
+      return { status: "leased" as const, epoch: row.epoch };
+    }
+    const lease = begin(this.sql, { holder, turnId, ttlMs: 600_000, reuseEpoch: row.epoch });
+    if (lease.status === "leased") {
+      this.warmEpoch = lease.epoch;
+      this.warmHolder = holder;
+    }
+    return lease;
+  }
+
   private async runTurnInternal(
     sessionId: string,
     body: {
@@ -315,20 +328,10 @@ export class NanocodeAgentDO {
     const preset: "readonly" | "external" = body.preset === "external" ? "external" : "readonly";
     const mode: "demo" | "live" = body.mode === "live" ? "live" : "demo";
     const turnId = "turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-    // Pin the DO's boot epoch while hot in RAM (saves 2 SQLite lease writes per warm turn;
-    // epoch increments ONLY on cold DO boot or crash recovery!).
-    let activeEpoch = this.warmEpoch;
-    if (activeEpoch === null) {
-      const bootHolder = "do:boot:" + sessionId;
-      const lease = begin(this.sql, { holder: bootHolder, turnId, ttlMs: 600_000 });
-      if (lease.status !== "leased") {
-        return { ok: false, error: "lease unavailable: " + lease.status, status: lease.status };
-      }
-      activeEpoch = lease.epoch;
-      this.warmEpoch = activeEpoch;
-      this.warmHolder = bootHolder;
+    const lease = this.sessionLease(sessionId, turnId);
+    if (lease.status !== "leased") {
+      return { ok: false, error: "lease unavailable: " + lease.status, status: lease.status };
     }
-    const lease = { epoch: activeEpoch, holder: this.warmHolder };
 
     let wasmUs = 0;
     let sqlUs = 0;
@@ -998,8 +1001,8 @@ export class NanocodeAgentDO {
         call_id: toolOp.call_id,
         tool_name: "Bash",
         effect_class: "External",
+        nowMs: tRecover + 30,
       },
-      tRecover + 30,
     );
 
     release(this.sql, { epoch: epochAfter, holder: "worker-recovery-alarm", clearCrashCount: true });
@@ -1033,17 +1036,19 @@ export class NanocodeAgentDO {
   private async handleSpillTest(sessionId: string): Promise<Response> {
     const payloadBytes = 2_306_867;
     const payload = new Uint8Array(payloadBytes);
+    let seed = 0x12345678;
     for (let i = 0; i < payloadBytes; i++) {
-      payload[i] = ((i * 131) ^ (i >>> 8) ^ 0x5a) & 0xff;
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      payload[i] = seed;
     }
 
     const blake3Written = blake3Hex(payload);
     const spillSlot = -99;
 
     const tW0 = performance.now();
-    const writeMeta = writeBlobWithSpill(this.sql, spillSlot, payload, {
-      valueLimit: VALUE_LIMIT_BYTES,
-    });
+    const writeMeta = writeBlobWithSpill(this.sql, spillSlot, payload);
     const writeMs = round1(performance.now() - tW0);
 
     const countRows = queryRaw(
@@ -1058,21 +1063,10 @@ export class NanocodeAgentDO {
     const readMs = round1(performance.now() - tR0);
 
     const blake3Read = blake3Hex(restored);
-    let byteExact = restored.byteLength === payload.byteLength && blake3Read === blake3Written;
-    if (byteExact) {
-      for (let i = 0; i < payload.byteLength; i += 4093) {
-        if (restored[i] !== payload[i]) {
-          byteExact = false;
-          break;
-        }
-      }
-      if (restored[payload.byteLength - 1] !== payload[payload.byteLength - 1]) {
-        byteExact = false;
-      }
-    }
+    const byteExact = restored.byteLength === payload.byteLength && payload.every((b, i) => restored[i] === b);
 
     return Response.json({
-      ok: byteExact && chunkCount === 2,
+      ok: byteExact && chunkCount === Math.ceil(payloadBytes / VALUE_LIMIT_BYTES) && blake3Read === blake3Written,
       session_id: sessionId,
       payload_bytes: payloadBytes,
       payload_mib: Number((payloadBytes / (1024 * 1024)).toFixed(2)),
@@ -1239,17 +1233,17 @@ export class NanocodeAgentDO {
       const ep1 = c1.task?.lease_epoch ?? 1;
       trace.push({ op: "claim (worker-a)", ok: c1.ok, detail: "claimed " + c1.task?.id + " at lease_epoch=" + ep1 });
 
-      const bad = apply({ kind: "complete", id: "t1", owner: "worker-a", lease_epoch: ep1 + 99, text: "stale" });
+      const bad = apply({ kind: "complete", id: "t1", owner: "worker-a", lease_epoch: ep1 + 99, text: "stale", now_ms: 1100 });
       trace.push({ op: "complete t1 (stale epoch=" + (ep1 + 99) + ")", ok: !bad.ok, detail: "rejected: " + bad.error });
 
-      const ok1 = apply({ kind: "complete", id: "t1", owner: "worker-a", lease_epoch: ep1, text: "446 KB wasm built" });
+      const ok1 = apply({ kind: "complete", id: "t1", owner: "worker-a", lease_epoch: ep1, text: "446 KB wasm built", now_ms: 1200 });
       trace.push({ op: "complete t1 (epoch=" + ep1 + ")", ok: ok1.ok, detail: "t1 completed; t2 unblocked" });
 
       const c2 = apply({ kind: "claim", owner: "worker-b", lease_ms: 15_000, now_ms: 2000 });
       const ep2 = c2.task?.lease_epoch ?? 2;
       trace.push({ op: "claim (worker-b)", ok: c2.ok, detail: "unblocked & claimed " + c2.task?.id + " at lease_epoch=" + ep2 });
 
-      const ok2 = apply({ kind: "complete", id: "t2", owner: "worker-b", lease_epoch: ep2, text: "50/50 gates verified" });
+      const ok2 = apply({ kind: "complete", id: "t2", owner: "worker-b", lease_epoch: ep2, text: "50/50 gates verified", now_ms: 2100 });
       trace.push({ op: "complete t2 (epoch=" + ep2 + ")", ok: ok2.ok, detail: "t2 completed; t3 unblocked" });
 
       const listRep = apply({ kind: "list" });
@@ -1276,18 +1270,7 @@ export class NanocodeAgentDO {
 
   private async handleVfsOp(vfsId: string, body: Record<string, unknown>): Promise<Response> {
     const { wasm } = await this.ensureWasm();
-    let state = this.vfsStateCache ?? readBlobWithSpill(this.sql, VFS_STATE_SLOT);
-
-    const wasmFs = createWasmWorkspaceFs({
-      vfs: (st, c) => wasm.vfs(st, c),
-      getState: () => state,
-      setState: (next) => {
-        state = next;
-        this.vfsStateCache = next;
-        writeBlobWithSpill(this.sql, VFS_STATE_SLOT, next);
-      },
-      cas: this.cas,
-    });
+    const wasmFs = createSqlWorkspaceFs(wasm, this.sql);
 
     const kind = String(body.kind ?? "manifest");
 
@@ -1296,7 +1279,7 @@ export class NanocodeAgentDO {
       await wasmFs.write("src/hello.ts", "export const engine = 'nanocode-blood';\nexport const gates = 1;\n");
       await wasmFs.write("config.json", '{"mws":true,"keyframe_every":128,"value_limit":2097152}\n');
       const bashRes = await runWorkspaceBash("ls / && grep nanocode src/hello.ts && wc src/hello.ts", wasmFs, this.cas);
-      const manifest = wasm.vfs(state, { kind: "manifest" } as VfsCommand).reply;
+      const manifest = await wasmFs.command!({ kind: "manifest" });
       return Response.json({
         ok: bashRes.exit_code === 0,
         vfs_id: vfsId,
@@ -1309,7 +1292,7 @@ export class NanocodeAgentDO {
     if (kind === "bash") {
       const command = String(body.command ?? "ls /");
       const bashRes = await runWorkspaceBash(command, wasmFs, this.cas);
-      const manifest = wasm.vfs(state, { kind: "manifest" } as VfsCommand).reply;
+      const manifest = await wasmFs.command!({ kind: "manifest" });
       return Response.json({
         ok: bashRes.exit_code === 0,
         vfs_id: vfsId,
@@ -1318,11 +1301,8 @@ export class NanocodeAgentDO {
       });
     }
 
-    const { state: nextState, reply } = wasm.vfs(state, body as VfsCommand);
-    state = nextState;
-    this.vfsStateCache = nextState;
-    writeBlobWithSpill(this.sql, VFS_STATE_SLOT, nextState);
-    const manifest = wasm.vfs(state, { kind: "manifest" } as VfsCommand).reply;
+    const reply = await wasmFs.command!(body as VfsCommand);
+    const manifest = await wasmFs.command!({ kind: "manifest" });
     return Response.json({
       ok: reply.ok,
       vfs_id: vfsId,
@@ -1376,13 +1356,8 @@ export class NanocodeAgentDO {
         history?: Array<{ role: "user" | "assistant"; content: string }>;
       };
       const visitorId = request.headers.get("x-nanocode-visitor") || sessionId;
-      let activeEpoch = this.warmEpoch;
-      if (activeEpoch === null) {
-        const lease = begin(this.sql, { holder: "do:chat:" + sessionId, turnId: "chat-" + Date.now(), ttlMs: 600_000 });
-        activeEpoch = lease.status === "leased" ? lease.epoch : 1;
-        this.warmEpoch = activeEpoch;
-        this.warmHolder = "do:chat:" + sessionId;
-      }
+      const lease = this.sessionLease(sessionId, "chat-" + Date.now());
+      if (lease.status !== "leased") return Response.json({ error: lease.status }, { status: 409 });
       return runRealChatStream({
         sessionId,
         req: {
@@ -1395,7 +1370,7 @@ export class NanocodeAgentDO {
         wasm,
         sql: this.sql,
         liquid: this.liquid,
-        epoch: activeEpoch,
+        epoch: lease.epoch,
         ai: this.env.AI,
         loader: this.env.LOADER,
         planAccount: createRemotePlanAccount(this.env.NANOCODE_DO, visitorId),

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
-import { host } from '../runtime/world-host.mjs'
+import { legacyHost } from '../runtime/world-host.mjs'
+import { clientStep } from './web/view.mjs'
 
 // Only the remote service is scripted. Exercise the public callback route,
 // workspace storage and discovery, including eviction during consent.
 export async function oauth(view, trace) {
   const issuer = 'https://login.test', resource = 'https://notes.test/private'
   let exchanges = 0
-  using world = host({ calls: [], async fetch(url, options) {
+  const fields = { name: 'Calendar', endpoint: 'https://calendar.invalid/mcp' }
+  using world = legacyHost({ calls: [], async fetch(url, options) {
     if (url === 'https://notes.test/.well-known/oauth-protected-resource/private')
       return Response.json({ resource, authorization_servers: [issuer] })
     if (url === `${issuer}/.well-known/oauth-authorization-server`)
@@ -16,9 +18,12 @@ export async function oauth(view, trace) {
       exchanges++
       return Response.json({ access_token: 'synthetic-token', token_type: 'Bearer', expires_in: 3600 })
     }
-    assert.equal(url, resource)
-    if (!options.headers.authorization) return new Response(null, { status: 401 })
-    assert.equal(options.headers.authorization, 'Bearer synthetic-token')
+    if (url === fields.endpoint) assert.ok(!options.headers.authorization)
+    else {
+      assert.equal(url, resource)
+      if (!options.headers.authorization) return new Response(null, { status: 401 })
+      assert.equal(options.headers.authorization, 'Bearer synthetic-token')
+    }
     const { method, id } = JSON.parse(options.body)
     if (method === 'notifications/initialized') return new Response(null, { status: 202 })
     const result = method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} } }
@@ -26,13 +31,35 @@ export async function oauth(view, trace) {
     return Response.json({ jsonrpc: '2.0', id, result })
   } }, {}, trace, { randomUrl: () => 'v'.repeat(43) })
   await world.drain()
+  const input = { state: await world.request('state'), page: 'connections', thread: 'scout' }
+  assert.ok(view(input).rows.some(r => r.kind === 'setup'))
+  const plan = clientStep('accounts', { event: 'setup', transport: 'http', auth: 'none' })
+  const command = { type: plan.effect, name: fields.name, target: { type: plan.target, url: fields.endpoint, auth: { type: 'none' } } }
+  await world.request('mcp', command)
+  const after = await world.request('state')
+  assert.equal(after.mcp.connections[0].name, fields.name)
   for (const native of [true, false]) {
     const name = native ? 'Phone' : 'Web'
     const screen = view({ state: await world.request('state'), page: 'connections', thread: 'scout' })
     assert.ok(screen.rows.some(row => row.kind === 'setup'))
     for (const cancel of [true, false]) {
-      const { authorizeUrl } = await world.request('mcp', { type: 'connect', native, name,
-        target: { type: 'http', url: resource, auth: { type: 'oauth', clientId: 'relay' } } })
+      const setup = clientStep('accounts', { event: 'setup', transport: 'http', auth: 'oauth', apple: native, present: true })
+      assert.equal(setup.effect, 'connect')
+      assert.equal(setup.native, native)
+      const facts = { apple: native, command: true, op: setup.effect, mcp: true }
+      const begin = clientStep('transport', { ...facts, event: 'begin' })
+      assert.equal(begin.ms, 90000)
+      const responsePlan = await world.exchange(begin.path, { type: setup.effect, native, name,
+        target: { type: setup.target, url: resource, auth: { type: 'oauth', [setup.field]: 'relay' } } })
+      const reply = { ...facts, event: 'response', status: responsePlan.status }
+      assert.equal(clientStep('transport', reply).effect, native ? 'refresh' : 'decode')
+      const { authorizeUrl } = await responsePlan.json()
+      const url = new URL(authorizeUrl)
+      const redirect = () => clientStep('transport', { ...reply, body: true, redirect: true,
+        protocol: url.protocol, hasHost: !!url.host }).effect
+      assert.equal(redirect(), 'redirect')
+      url.protocol = 'http:'
+      assert.equal(redirect(), 'fail')
       const params = new URL(authorizeUrl).searchParams
       assert.equal(params.get('redirect_uri'), 'http://localhost/mcp-callback')
       await world.restart()
@@ -53,4 +80,5 @@ export async function oauth(view, trace) {
     }
   }
   assert.equal(exchanges, 2)
+  return { ...input, after, fields, command, effect: 'mcp', index: 0 }
 }

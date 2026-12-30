@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { check, host } from './world-host.mjs'
 import { peer } from './world.mjs'
-import { submit } from '../client/commands.sim.mjs'
 import { main } from './replay.mjs'
 
 const names = ['phone', 'desktop', 'web']
@@ -18,23 +17,23 @@ export async function runHistory(plan) {
     const { input: { op, peer: p }, owner } = step
     const client = clients[p]
     const receive = state => client.receive({ status: 200, state })
-    function command(page, type, fields, select = () => true) {
-      const row = client.screen(page).rows.find(r => r.action.type === type && select(r))
-      check(row, `missing ${type} action`)
-      return submit(client.state, row, fields).command
-    }
+    // Fixture-only commands go to the backend, never through shipped forms.
     switch (op) {
       case 'Edit':
         notes[i + 1] = `${names[p]} ${world.uuid()}`
-        drafts[p] = command('notes', 'note.edit', { text: notes[i + 1] })
+        drafts[p] = { type: 'note.edit', text: notes[i + 1] }
         break
       case 'Commit':
         receive(await world.request('command', drafts[p]))
         drafts[p] = undefined
         break
-      case 'Propose': receive(await world.request('command', command('notes', 'send.propose'))); break
-      case 'Approve': receive(await world.request('command', command('approvals', 'approval.decide', {}, r => r.action.approve))); break
-      case 'Send': receive(await world.request('command', command('approvals', 'send.simulate'))); break
+      case 'Propose': receive(await world.request('command', { type: 'send.propose' })); break
+      case 'Approve': case 'Send': {
+        const approvalId = client.state.approvals.at(-1).id
+        receive(await world.request('command', op === 'Approve'
+          ? { type: 'approval.decide', approvalId, approve: true } : { type: 'send.simulate', approvalId }))
+        break
+      }
       case 'Read': held[p] = await world.request('state'); break
       case 'Deliver': receive(held[p]); held[p] = undefined; break
       case 'Partition': {

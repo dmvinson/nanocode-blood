@@ -27,12 +27,6 @@ priv fn launcher(fixtures: bool) -> str {
     std.json.encode(Launcher { tiles })
 }
 
-// The platform stores the header separately from the append-only transcript.
-// Decode the header before joining it to the owner response.
-priv fn app_records(header: i32) -> Option<relay.domain.Records> needs { Values } {
-    try { .Some(std.json.decode<relay.domain.Records>(json(header))?) } catch { std.json.Bad { .. } => .None }
-}
-
 priv fn app_apply(mut records: relay.domain.Records, cmd: i32) -> str needs { Values, Entropy } {
     let kind = field(cmd, "type")
     if kind == "note.edit" && !is_string(get(cmd, "text")) { return "Missing note" }
@@ -78,9 +72,4 @@ priv fn conversation(records: relay.domain.Records, threadId: str, botId: str) -
         }
     }
     move context
-}
-
-priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values } {
-    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
-    host_json(conversation(records, threadId, botId))
 }

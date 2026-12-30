@@ -60,7 +60,7 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, C
             break
         }
     }
-    let reply = mcp_execute(cmd, ws_bots(edit), "$origin/mcp-callback", "")
+    let reply = mcp_execute(cmd, ws_bots(edit), "$origin/mcp-callback")
     if deciding { Values.remove(local, "deciding:$id") }
     if reply < 0 {
         record("mcp", "failed", 0, now() - started)

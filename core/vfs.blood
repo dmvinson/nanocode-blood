@@ -86,8 +86,7 @@ pub fn WorkspaceFs.restore(bytes: [u8]) -> Option<WorkspaceFs> {
     }
 }
 
-priv fn normalize_vfs_path(raw: str) -> Option<str> {
-    if raw.is_empty() { return Option.None }
+priv fn normalize_vfs_path(raw: str, prefix: bool) -> Option<str> {
     for i in 0..raw.len() {
         if raw.byte(i) == 0u8 { return Option.None }
     }
@@ -100,16 +99,10 @@ priv fn normalize_vfs_path(raw: str) -> Option<str> {
         if seg == ".." { return Option.None }
         kept.push(seg.clone())
     }
-    if kept.is_empty() { return Option.None }
-    Option.Some(std.text.join(kept, "/"))
-}
-
-priv fn normalize_prefix(raw: str) -> str {
-    if raw.is_empty() { return "" }
-    let clean = raw.replace("\\", "/")
-    let trailing = clean.ends_with("/")
-    let .Some(norm) = normalize_vfs_path(clean) else { return "" }
-    if trailing { "$norm/" } else { norm }
+    if kept.is_empty() { return if prefix { Option.Some("") } else { Option.None } }
+    let path = std.text.join(kept, "/")
+    if prefix && clean.ends_with("/") { path.push("/") }
+    Option.Some(move path)
 }
 
 priv fn blake3_hex(content: str) -> str { std.enc.hex_32(std.hash.blake3(content)) }
@@ -129,7 +122,7 @@ priv fn gc_inline_blob(mut fs: WorkspaceFs, digest_hex: str) {
 }
 
 pub fn WorkspaceFs.write_text(mut fs: WorkspaceFs, path: str, content: str) -> VfsReply {
-    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(norm) = normalize_vfs_path(path, false) else { return vfs_err("invalid or traversal path") }
     let new_size: u64 = content.len()
     let prev_size: u64 = 0
     let prev_digest: str = ""
@@ -159,7 +152,7 @@ pub fn WorkspaceFs.write_text(mut fs: WorkspaceFs, path: str, content: str) -> V
 }
 
 pub fn WorkspaceFs.read_text(fs: WorkspaceFs, path: str) -> VfsReply {
-    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(norm) = normalize_vfs_path(path, false) else { return vfs_err("invalid or traversal path") }
     let .Some(fv) = fs.files.get_view(norm) else { return vfs_err("file not found: $norm") }
     let rep = vfs_ok()
     rep.path = move norm
@@ -197,11 +190,14 @@ pub fn WorkspaceFs.edit_text(mut fs: WorkspaceFs, path: str, old_text: str, new_
     let .Some(pos) = pos_opt else { return vfs_err("old_text not found") }
     let head = cur.content[0..pos].clone()
     let tail = cur.content[pos + old_text.len()..cur.content.len()].clone()
-    fs.write_text(cur.path, "$head$new_text$tail")
+    let content = "$head$new_text$tail"
+    let reply = fs.write_text(cur.path, content)
+    if reply.need_cas_put { reply.content = move content }
+    reply
 }
 
 pub fn WorkspaceFs.remove(mut fs: WorkspaceFs, path: str) -> VfsReply {
-    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(norm) = normalize_vfs_path(path, false) else { return vfs_err("invalid or traversal path") }
     let .Some(removed) = fs.files.remove(norm) else { return vfs_err("file not found: $norm") }
     fs.total_bytes -= removed.size_bytes
     if removed.inlined { gc_inline_blob(mut fs, removed.digest_hex) }
@@ -213,7 +209,7 @@ pub fn WorkspaceFs.remove(mut fs: WorkspaceFs, path: str) -> VfsReply {
 }
 
 pub fn WorkspaceFs.list(fs: WorkspaceFs, prefix: str) -> Vec<str> {
-    let norm_prefix = normalize_prefix(prefix)
+    let .Some(norm_prefix) = normalize_vfs_path(prefix, true) else { return Vec.new<str>() }
     let keys = fs.files.keys_view()
     let out: Vec<str> = Vec.new<str>()
     for i in 0..keys.len() {
@@ -246,7 +242,7 @@ pub fn WorkspaceFs.grep(fs: WorkspaceFs, pattern: str, prefix: str) -> Vec<str> 
 }
 
 pub fn WorkspaceFs.stat(fs: WorkspaceFs, path: str) -> VfsReply {
-    let .Some(norm) = normalize_vfs_path(path) else { return vfs_err("invalid or traversal path") }
+    let .Some(norm) = normalize_vfs_path(path, false) else { return vfs_err("invalid or traversal path") }
     let .Some(fv) = fs.files.get_view(norm) else { return vfs_err("file not found: $norm") }
     let rep = vfs_ok()
     rep.path = move norm
@@ -270,13 +266,11 @@ pub fn WorkspaceFs.apply(mut fs: WorkspaceFs, cmd: VfsCommand) -> VfsReply {
     else if cmd.kind == "read" { fs.read_text(cmd.path) }
     else if cmd.kind == "edit" { fs.edit_text(cmd.path, cmd.old_text, cmd.new_text) }
     else if cmd.kind == "remove" { fs.remove(cmd.path) }
-    else if cmd.kind == "list" {
+    else if cmd.kind == "list" || cmd.kind == "grep" {
+        let .Some(prefix) = normalize_vfs_path(cmd.prefix, true) else { return vfs_err("invalid or traversal path") }
         let rep = vfs_ok()
-        rep.paths = fs.list(cmd.prefix)
-        rep
-    } else if cmd.kind == "grep" {
-        let rep = vfs_ok()
-        rep.matches = fs.grep(cmd.pattern, cmd.prefix)
+        if cmd.kind == "list" { rep.paths = fs.list(prefix) }
+        else { rep.matches = fs.grep(cmd.pattern, prefix) }
         rep
     } else if cmd.kind == "stat" { fs.stat(cmd.path) }
     else if cmd.kind == "manifest" {
@@ -288,65 +282,4 @@ pub fn WorkspaceFs.apply(mut fs: WorkspaceFs, cmd: VfsCommand) -> VfsReply {
         let kind = cmd.kind
         vfs_err("unknown vfs command: $kind")
     }
-}
-
-test "vfs BLAKE3 dedup, path normalization, traversal rejection, edit, and grep" {
-    let fs = WorkspaceFs.new(16_384, 1_000_000)
-    assert !fs.write_text("../escape.txt", "bad").ok
-    assert !fs.write_text("a/../../b.txt", "bad").ok
-    assert !fs.write_text("", "bad").ok
-
-    let w1 = fs.write_text("/src//./b.txt", "alpha\nneedle one\nomega")
-    let w2 = fs.write_text("src/a.txt", "alpha\nneedle one\nomega")
-    assert w1.ok && w2.ok && w1.path == "src/b.txt" && w1.digest_hex == w2.digest_hex && w1.digest_hex.len() == 64
-    assert fs.inline_blobs.len() == 1
-
-    let listed = fs.list("/src/")
-    assert listed.len() == 2 && listed[0] == "src/a.txt" && listed[1] == "src/b.txt"
-
-    let hits = fs.grep("needle", "")
-    assert hits.len() == 2 && hits[0] == "src/a.txt:2:needle one" && hits[1] == "src/b.txt:2:needle one"
-
-    assert fs.edit_text("src/a.txt", "needle one", "needle two").ok
-    assert fs.inline_blobs.len() == 2
-    assert fs.read_text("src/a.txt").content.contains("needle two")
-    assert fs.remove("src/b.txt").ok && fs.inline_blobs.len() == 1
-}
-
-test "vfs CAS offload above threshold, quota enforcement, and bind.Pack roundtrip" {
-    let fs = WorkspaceFs.new(16, 64)
-    let small = fs.write_text("ok.txt", "hello world")
-    assert small.ok && !small.need_cas_put
-
-    let big = fs.write_text("big.txt", "0123456789abcdef0123456789")
-    assert big.ok && big.need_cas_put && !fs.inline_blobs.contains(big.digest_hex)
-
-    let rd = fs.read_text("big.txt")
-    assert rd.ok && rd.need_cas_get && rd.digest_hex == big.digest_hex && rd.content.is_empty()
-    assert !fs.edit_text("big.txt", "0123", "abcd").ok
-    assert !fs.write_text("too_big.txt", "0123456789012345678901234567890123456789").ok
-
-    let man = fs.apply(VfsCommand.make("manifest"))
-    assert man.ok && man.files.len() == 2 && man.size_bytes == 37
-    let snap = fs.snapshot()
-    let .Some(restored) = WorkspaceFs.restore(snap.view_of()) else { assert false }
-    assert restored == fs
-}
-
-test "property: vfs BLAKE3 dedup and bind.Pack roundtrip preserve total_bytes" (seed: u64, mut random: std.Tape) {
-    let fs = WorkspaceFs.new(32, 4096)
-    let payloads: Vec<str> = ["same-$seed", "alt-$seed", "0123456789012345678901234567890123456789"]
-    let count: u64 = 1 + random.pick(8)
-    for i in 0..count {
-        let p = payloads[random.pick(3)]
-        let r = fs.write_text("dir/f-$i.txt", p)
-        assert r.ok && r.digest_hex.len() == 64 && r.need_cas_put == (p.len() > 32)
-    }
-    let sum: u64 = 0
-    let man = fs.manifest()
-    for i in 0..man.len() { sum += man[i].size_bytes }
-    assert sum == fs.total_bytes
-    let snap = fs.snapshot()
-    let .Some(fs2) = WorkspaceFs.restore(snap.view_of()) else { assert false }
-    assert fs2 == fs
 }

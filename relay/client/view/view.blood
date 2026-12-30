@@ -41,7 +41,6 @@ priv fn membership(ids: Vec<str>) -> Set<str> {
 
 priv fn render(req: Request) -> Screen {
     let s = req.state
-    let demo = s.mcp.fixtures
     let page = req.page
     let tid = if s.threads.any({ room => room.id == req.thread }) { req.thread.clone() }
         else if s.threads.is_empty() { "" } else { s.threads[0].id.clone() }
@@ -50,13 +49,10 @@ priv fn render(req: Request) -> Screen {
         let status = s.runs[i].status
         if status != "completed" && status != "failed" && status != "cancelled" { v.idle = false }
     }
-    if demo {
-        for i in 0..s.approvals.len() { if s.approvals[i].status == "pending" { v.pending += 1 } }
-    }
     for i in 0..s.mcp.requests.len() { if s.mcp.requests[i].status == "pending" { v.pending += 1 } }
     inbox(mut v, s, tid)
-    if page == "apps" || demo_page(page) {
-        if demo { demo_apps(mut v, s, page) } else { apps(mut v, s) }
+    if page == "apps" {
+        apps(mut v, s)
     } else if page == "connections" {
         connections(mut v, s)
     } else if page == "inspect" {
@@ -65,9 +61,9 @@ priv fn render(req: Request) -> Screen {
         approvals(mut v, s)
     } else if page == "new" {
         v.title = if s.bots.is_empty() { "Create your first bot" } else { "New conversation" }
-        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateBot) } })
+        v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateBot) } })
         if !s.bots.is_empty() {
-            v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateGroup) } })
+            v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.ClientCommand.CreateGroup) } })
         }
     } else if page == "memory" {
         memories(mut v, s)

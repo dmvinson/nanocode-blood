@@ -14,7 +14,7 @@
  * Extracts 5 evenly-spaced PNG frames per video into <out-dir>/frames/.
  *
  * Usage:
- *   node scripts/record-videos.mjs [--url http://127.0.0.1:8787] [--out-dir ./videos] [--only playground|cli|all]
+ *   node scripts/record-videos.mjs [--url http://127.0.0.1:8787/legacy] [--out-dir ./videos] [--only playground|cli|all]
  */
 
 import fs from "node:fs";
@@ -29,7 +29,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 function parseArgs(argv) {
   const opts = {
-    url: "http://127.0.0.1:8787",
+    url: "http://127.0.0.1:8787/legacy",
     outDir: path.join(REPO_ROOT, "videos"),
     only: "all",
   };
@@ -99,7 +99,7 @@ function transcodeWebmToMp4(webmPath, mp4Path) {
 
 function extractFiveFrames(mp4Path, framesDir, stem) {
   fs.mkdirSync(framesDir, { recursive: true });
-  const probe = spawnSync(
+  const probe = execFileSync(
     "ffprobe",
     [
       "-v", "error",
@@ -109,7 +109,8 @@ function extractFiveFrames(mp4Path, framesDir, stem) {
     ],
     { encoding: "utf8" }
   );
-  const duration = Math.max(0.5, parseFloat((probe.stdout || "5").trim()) || 5);
+  const duration = Number(probe.trim());
+  if (!Number.isFinite(duration) || duration <= 0) throw new Error("Invalid video duration: " + probe);
   const frames = [];
   // 5 evenly-spaced timestamps: 10%, 30%, 50%, 70%, 90% of duration
   const fracs = [0.1, 0.3, 0.5, 0.7, 0.9];
@@ -161,42 +162,12 @@ function runPythonPlaywright(pyBin, scriptText, argsObj) {
 // Video 1: Cloudflare Edge Playground
 // ---------------------------------------------------------------------------
 const PLAYGROUND_PY = `
-import json, os, re, sys, time
-from playwright.sync_api import sync_playwright
+import json, sys
+from playwright.sync_api import expect, sync_playwright
 
 cfg = json.loads(sys.argv[1])
 url = cfg["url"]
 video_dir = cfg["video_dir"]
-
-def try_click(page, label, selectors, pause_ms=1800):
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible():
-                loc.scroll_into_view_if_needed()
-                loc.click(timeout=5000)
-                # Wait briefly for async work / network / spinner to settle
-                page.wait_for_timeout(400)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except Exception:
-                    pass
-                # Also wait while button is disabled (running async demo)
-                t0 = time.time()
-                while time.time() - t0 < 20:
-                    try:
-                        if not loc.is_disabled():
-                            break
-                    except Exception:
-                        break
-                    page.wait_for_timeout(250)
-                page.wait_for_timeout(pause_ms)
-                print(f"[playground] clicked: {label} ({sel})", flush=True)
-                return True
-        except Exception as e:
-            continue
-    print(f"[playground] skipped (not found): {label}", flush=True)
-    return False
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
@@ -212,32 +183,36 @@ with sync_playwright() as p:
     page.wait_for_timeout(1200)
 
     steps = [
-        ("Tab 1: Preset Read-Only", ["#btn-preset-ro"], 400),
-        ("Tab 1: Run Read-Only Turn (1 MWS gate)", ["#btn-run-turn"], 1600),
-        ("Tab 1: Preset External Tool", ["#btn-preset-ext"], 400),
-        ("Tab 1: Run External Tool Turn (Effect + Reply)", ["#btn-run-turn"], 1600),
-        ("Tab 1: Stream SSE Turn", ["#btn-stream-turn"], 1800),
-        ("Tab 2: Switch to Durability Benchmark", ["button.tab[data-tab='bench']"], 400),
-        ("Tab 2: Run 50-Turn Interleaved Benchmark", ["#btn-run-bench"], 2400),
-        ("Tab 3: Switch to Crash Recovery & Fencing", ["button.tab[data-tab='crash']"], 400),
-        ("Tab 3: Simulate DO Eviction & Split-WASM Recovery", ["#btn-run-crash"], 2400),
-        ("Tab 4: Switch to Board DAG & Leases", ["button.tab[data-tab='board']"], 400),
-        ("Tab 4: Run Full Claim / Fence / Complete / Unblock Demo", ["#btn-board-demo"], 2000),
-        ("Tab 5: Switch to VFS & Code Mode", ["button.tab[data-tab='vfs']"], 400),
-        ("Tab 5: Seed Demo Workspace", ["#btn-vfs-demo"], 1200),
-        ("Tab 5: Run Workspace Bash", ["#btn-vfs-bash"], 1600),
-        ("Tab 6: Switch to Auth Pool & 2.2 MiB Spill", ["button.tab[data-tab='auth']"], 400),
-        ("Tab 6: Simulate 429 / 401 / 529 Failover", ["#btn-auth-sim"], 1800),
-        ("Tab 6: Run 2.2 MiB SQLite mws_spill Test", ["#btn-spill-test"], 2000),
+        ("Tab 1: Preset Read-Only", "#btn-preset-ro", 400),
+        ("Tab 1: Run Read-Only Turn (1 MWS gate)", "#btn-run-turn", 1600),
+        ("Tab 1: Preset External Tool", "#btn-preset-ext", 400),
+        ("Tab 1: Run External Tool Turn (Effect + Reply)", "#btn-run-turn", 1600),
+        ("Tab 1: Stream SSE Turn", "#btn-stream-turn", 1800),
+        ("Tab 2: Switch to Durability Benchmark", "button.tab[data-tab='bench']", 400),
+        ("Tab 2: Run 50-Turn Interleaved Benchmark", "#btn-run-bench", 2400),
+        ("Tab 3: Switch to Crash Recovery & Fencing", "button.tab[data-tab='crash']", 400),
+        ("Tab 3: Simulate DO Eviction & Split-WASM Recovery", "#btn-run-crash", 2400),
+        ("Tab 4: Switch to Board DAG & Leases", "button.tab[data-tab='board']", 400),
+        ("Tab 4: Run Full Claim / Fence / Complete / Unblock Demo", "#btn-board-demo", 2000),
+        ("Tab 5: Switch to VFS & Code Mode", "button.tab[data-tab='vfs']", 400),
+        ("Tab 5: Seed Demo Workspace", "#btn-vfs-demo", 1200),
+        ("Tab 5: Run Workspace Bash", "#btn-vfs-bash", 1600),
+        ("Tab 6: Switch to Auth Pool & 2.2 MiB Spill", "button.tab[data-tab='auth']", 400),
+        ("Tab 6: Simulate 429 / 401 / 529 Failover", "#btn-auth-sim", 1800),
+        ("Tab 6: Run 2.2 MiB SQLite mws_spill Test", "#btn-spill-test", 2000),
     ]
 
     completed = []
-    for label, sels, pause in steps:
-        if try_click(page, label, sels, pause):
-            completed.append(label)
-
-    if page_errors:
-        raise RuntimeError("Browser pageerror(s): " + "; ".join(page_errors))
+    for label, selector, pause in steps:
+        print(f"[playground] running: {label} ({selector})", flush=True)
+        button = page.locator(selector)
+        button.click(timeout=5000)
+        expect(button).to_be_enabled(timeout=20000)
+        page.wait_for_timeout(pause)
+        page.wait_for_load_state("networkidle", timeout=15000)
+        if page_errors:
+            raise RuntimeError("Browser pageerror(s): " + "; ".join(page_errors))
+        completed.append(label)
 
     page.wait_for_timeout(1000)
     video_path = page.video.path()
@@ -250,7 +225,7 @@ with sync_playwright() as p:
 // Video 2: CLI & Head-to-Head Benchmarks Showcase
 // ---------------------------------------------------------------------------
 const CLI_PY = `
-import json, sys, time
+import json, sys
 from playwright.sync_api import sync_playwright
 
 cfg = json.loads(sys.argv[1])
@@ -272,13 +247,14 @@ with sync_playwright() as p:
 
     completed = []
     for step in steps:
-        btn = page.locator(f".step-btn[data-step='{step}']").first
-        btn.click()
-        # Wait until status-chip transitions back to idle
-        page.wait_for_function(
-            "() => document.getElementById('status-chip')?.dataset.state === 'idle'",
+        btn = page.locator(f".step-btn[data-step='{step}']")
+        btn.click(timeout=5000)
+        state = page.wait_for_function(
+            "() => document.querySelector('#status-chip:is([data-state=idle], [data-state=failed])')?.dataset.state",
             timeout=90000,
-        )
+        ).json_value()
+        if state != "idle" or "done" not in btn.get_attribute("class").split():
+            raise RuntimeError(f"CLI showcase step failed: {step}")
         print(f"[cli-showcase] completed step: {step}", flush=True)
         completed.append(step)
         page.wait_for_timeout(1700 if step != "compare" else 2200)

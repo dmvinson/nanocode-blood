@@ -244,6 +244,7 @@ pub fn Engine.command(mut e: Engine, cmd: Command) {
         if cmd.id.is_empty() || cmd.id == e.active_prompt_id {
             e.phase = Phase.Idle
             e.turn_gate = TurnGate.Open
+            e.steers.clear()
             e.pending_tools.clear()
             e.completed_tools = Map.new<str, Message>()
             e.unresolved.clear()
@@ -260,7 +261,9 @@ pub fn Engine.command(mut e: Engine, cmd: Command) {
         }
     } else if cmd.kind == "yield" {
         if e.phase != Phase.Idle {
-            e.phase = Phase.Yielded
+            // A tool batch is already suspended. Keep accepting results and
+            // let the alarm reconcile any missing calls before resuming.
+            if e.phase != Phase.AwaitingTools { e.phase = Phase.Yielded }
             e.set_alarm(cmd.now_ms)
             e.emit_event("turn.yielded", "")
         }
@@ -416,6 +419,9 @@ pub fn Engine.complete(mut e: Engine, comp: Completion) {
             e.dispatch_model(comp.now_ms)
         }
     } else if comp.kind == "tool" {
+        // Some hosts identify results only by call id. When supplied, the
+        // operation must have been issued after the current model request.
+        if comp.op_id != 0 && (comp.op_id <= e.active_op_id || comp.op_id >= e.next_op_id) { return }
         if e.phase == Phase.AwaitingTools {
             e.handle_tool_result(comp)
         }
@@ -507,6 +513,16 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
     e.turn_tokens += parsed.usage.total_tokens()
     e.total_cost_usd += step_cost
     e.turn_cost_usd += step_cost
+    // Results are keyed by call id. Reject an ambiguous batch before any
+    // built-in or external operation can execute.
+    let ids = Set.new<str>()
+    for i in 0..parsed.tool_calls.len() {
+        let id = parsed.tool_calls[i].id
+        if id.is_empty() || !ids.insert(id.clone()) {
+            e.finish_turn("malformed model response", comp.now_ms)
+            return
+        }
+    }
     e.messages.push(Message {
         seq: e.head.next(),
         role: Role.Assistant,
@@ -521,9 +537,19 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
         uncertain: false,
     })
 
+    // Message sequence advances at a gate. Count only unsaved rounds, keeping
+    // step_count turn-wide for max_steps and the external recovery key.
+    let rounds: u64 = 0
+    let cursor = e.messages.len()
+    while cursor > 0 && rounds < e.step_count {
+        cursor -= 1
+        if e.messages[cursor].seq <= e.head.last { break }
+        if e.messages[cursor].role == Role.Assistant { rounds += 1 }
+    }
+    let risk_hit = e.at_risk.exceeded(e.turn_tokens, rounds)
     if parsed.tool_calls.is_empty() {
         if !e.steers.is_empty() {
-            if e.at_risk.exceeded(e.turn_tokens, e.step_count) {
+            if risk_hit {
                 let gp = empty_gate_payload()
                 gp.text = parsed.text.clone()
                 gp.usage = e.turn_usage
@@ -538,8 +564,8 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
         return
     }
 
-    // Collect executable tool calls, handling built-in subagent tools inline.
-    e.pending_tools = Vec.new<ToolCall>()
+    // Keep a single call order, including built-ins that complete inline.
+    e.pending_tools = parsed.tool_calls.clone()
     e.completed_tools = Map.new<str, Message>()
     let has_external = false
     for i in 0..parsed.tool_calls.len() {
@@ -550,14 +576,7 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
         if e.tool_effect(tc.name) == EffectClass.External {
             has_external = true
         }
-        e.pending_tools.push(tc.clone())
     }
-    if e.pending_tools.is_empty() {
-        e.advance(comp.now_ms)
-        return
-    }
-
-    let risk_hit = e.at_risk.exceeded(e.turn_tokens, e.step_count)
 
     // TRUE Minimum-Write-Set Gate Decision:
     // - External effect -> 1 Effect gate (Pending -> Gated -> Executing)
@@ -568,6 +587,7 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
         let unres: Vec<UnresolvedCall> = Vec.new<UnresolvedCall>()
         for i in 0..e.pending_tools.len() {
             let tc = e.pending_tools[i]
+            if e.completed_tools.contains(tc.id) { continue }
             if e.tool_effect(tc.name) == EffectClass.External {
                 let khex = recovery_key_hex(
                     e.session_key,
@@ -608,9 +628,14 @@ priv fn Engine.handle_model_http(mut e: Engine, comp: Completion) {
         e.turn_tokens = 0
     }
 
+    if e.completed_tools.len() == e.pending_tools.len() {
+        e.finish_tool_batch(comp.now_ms)
+        return
+    }
     e.phase = Phase.AwaitingTools
     for i in 0..e.pending_tools.len() {
         let tc = e.pending_tools[i]
+        if e.completed_tools.contains(tc.id) { continue }
         let op = make_op("tool")
         op.op_id = e.alloc_op()
         op.call_id = tc.id.clone()
@@ -931,7 +956,7 @@ priv fn Engine.try_handle_builtin_subagent_tool(mut e: Engine, tc: ToolCall) -> 
         e.close_subagent_tree(aid)
         "{\"closed\":$aid}"
     }
-    e.messages.push(Message {
+    e.completed_tools.insert(tc.id.clone(), Message {
         seq: e.head.next(),
         role: Role.Tool,
         text: result_json,

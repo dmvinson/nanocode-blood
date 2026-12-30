@@ -24,9 +24,9 @@ for (let n = 0; n <= 128; n++) for (let count = 0; count <= Math.min(8, n); coun
     checked++
   }
 }
-console.log(`Blood retention: ${checked} input tuples verified`)
+console.log(`Bounded eviction check passed: ${checked} tuples assuming ≤128 entries, ≤8 ambient, newest first`)
 
-async function replay(seed) {
+async function replay(seed, approve) {
   let rng = seed, serial = 0, writes = 0, maxBytes = 0
   const pick = n => ((rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0) >>> 8) % n
   const { now, advance, timeout } = clock(1_800_000_000_000)
@@ -126,7 +126,6 @@ async function replay(seed) {
   await deliver()
   const waiting = (await read('state')).runs.at(-1)
   assert.equal(waiting.status, 'waiting')
-  const approve = !!pick(2)
   await read('mcp', { type: 'decide', requestId: waiting.requestId, approve })
   const finish = workspace.finish.bind(workspace)
   workspace.progress = async () => { throw Error(secret) }
@@ -177,6 +176,8 @@ async function replay(seed) {
 
 const seed = Number(process.argv[2] ?? 42)
 assert.ok(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff)
-const [first, second] = await Promise.all([replay(seed), replay(seed)])
-assert.deepEqual(first, second)
-console.log(`Diagnostics seed ${seed}: identical traces on replay`)
+for (const approve of [false, true]) {
+  const [first, second] = await Promise.all([replay(seed, approve), replay(seed, approve)])
+  assert.deepEqual(first, second)
+  console.log(`Diagnostics seed ${seed}, approve=${approve}: identical traces on replay`)
+}

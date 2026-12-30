@@ -97,7 +97,7 @@ priv fn mcp_invoke(op: McpOperation, bots: Vec<str>, target: i32, invocationKey:
     mcp_reply(move request)
 }
 
-priv fn mcp_execute(cmd: i32, bots: Vec<str>, redirectUri: str, invocationKey: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
+priv fn mcp_execute(cmd: i32, bots: Vec<str>, redirectUri: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let kind = field(cmd, "type")
     if kind == "connect" || kind == "oauth.callback" {
         let result = if kind == "connect" { mcp_connect(cmd, redirectUri) } else { mcp_callback(field(cmd, "url")).0 }
@@ -112,7 +112,7 @@ priv fn mcp_execute(cmd: i32, bots: Vec<str>, redirectUri: str, invocationKey: s
         _ => return host_error("Invalid MCP command"),
     }
     let id = if op is .Decide { request, .. } { field(kv("mcp:request:$request"), "connectionId") } else { field(cmd, "connectionId") }
-    mcp_queue(id, op, bots, invocationKey)
+    mcp_queue(id, op, bots, "")
 }
 
 priv fn mcp_queue(id: str, op: McpOperation, bots: Vec<str>, invocationKey: str) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {

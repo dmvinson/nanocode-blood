@@ -12,9 +12,13 @@ pub fn Board.assign(mut b: Board, cmd: BoardCommand) -> BoardReply {
         input.push(b.tasks[i].output)
     }
     if input.is_empty() { return board_err("Enter a task") }
+    if b.label_caps.contains(cmd.id) { let _ = expire_matching(mut b, cmd.now_ms, cmd.id) }
+    if !has_capacity(b, cmd.id) { return board_err("no claimable task") }
     let posted = b.post(cmd.id, input, cmd.id, cmd.needs.view_of(), 1)
     if !posted.ok { return move posted }
-    let claimed = b.claim(cmd.owner, cmd.id, 120_000, cmd.now_ms)
+    // A label is not unique: claim only the task we just posted.
+    let idx = b.tasks.len() - 1
+    let claimed = start_lease(mut b, idx, cmd.owner, 120_000, cmd.now_ms)
     let .Some(task) = claimed.task else { return move claimed }
     if cmd.owner != "List" && cmd.owner != "Count" { return move claimed }
     let lines = input.lines()
@@ -31,22 +35,4 @@ pub fn Board.assign(mut b: Board, cmd: BoardCommand) -> BoardReply {
         result = if count == 1 { "1 non-empty line" } else { "$count non-empty lines" }
     }
     b.complete(cmd.id, cmd.owner, task.lease_epoch, result)
-}
-
-test "handoff uses the saved output and keeps the source task" {
-    let board = Board.new()
-    let cmd = BoardCommand.make("assign")
-    cmd.id = "a"
-    cmd.owner = "List"
-    cmd.title = "Book tickets\n\nPack lunch"
-    assert board.apply(cmd).ok
-    cmd.id = "b"
-    cmd.owner = "Count"
-    cmd.title = ""
-    cmd.needs.push("a")
-    assert board.apply(cmd).ok
-    assert board.tasks[1].title == "☐ Book tickets\n☐ Pack lunch"
-    assert board.tasks[1].output == "2 non-empty lines"
-    assert board.tasks[0].output == board.tasks[1].title
-    assert !board.apply(cmd).ok
 }

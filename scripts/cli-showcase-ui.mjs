@@ -106,12 +106,11 @@ function runCommandSequence(commands, sendEvent) {
       });
       child.on("error", (err) => {
         sendEvent("stderr", { text: "spawn error: " + err.message + "\n" });
-        sendEvent("exit", { code: 127, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 });
-        next();
       });
       child.on("close", (code) => {
-        sendEvent("exit", { code: code ?? 0, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 });
-        next();
+        sendEvent("exit", { code: code ?? 1, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 });
+        if (code === 0) next();
+        else resolve();
       });
     }
     next();
@@ -143,7 +142,7 @@ function getCommandsForStep(step) {
         { exe: DIST_BIN, args: ["board", "post", "--db", BOARD_DB, "--id", "t1", "--title", "Compile Blood core", "--label", "eng"], display: 'dist/nanocode board post --id t1 --title "Compile Blood core" --label eng' },
         { exe: DIST_BIN, args: ["board", "post", "--db", BOARD_DB, "--id", "t2", "--title", "Deploy CF Worker", "--label", "edge", "--needs", "t1"], display: 'dist/nanocode board post --id t2 --title "Deploy CF Worker" --needs t1' },
         { exe: DIST_BIN, args: ["board", "claim", "--db", BOARD_DB, "--owner", "worker-1"], display: "dist/nanocode board claim --owner worker-1" },
-        { exe: DIST_BIN, args: ["board", "complete", "--db", BOARD_DB, "--id", "t1", "--owner", "worker-1", "--epoch", "1", "--text", "0 unsafe, 446 KB wasm"], display: "dist/nanocode board complete --id t1 --owner worker-1 --epoch 1" },
+        { exe: DIST_BIN, args: ["board", "complete", "--db", BOARD_DB, "--id", "t1", "--owner", "worker-1", "--epoch", "1", "--output", "0 unsafe, 446 KB wasm"], display: 'dist/nanocode board complete --id t1 --owner worker-1 --epoch 1 --output "0 unsafe, 446 KB wasm"' },
         { exe: DIST_BIN, args: ["board", "list", "--db", BOARD_DB], display: "dist/nanocode board list" },
       ];
     case "bench":
@@ -545,6 +544,7 @@ function runStep(step) {
     es.addEventListener("exit", (e) => {
       const d = JSON.parse(e.data);
       appendSpan("t-meta", "[exit=" + d.code + " • " + d.elapsed_ms + " ms]" + String.fromCharCode(10));
+      if (d.code !== 0) es.onerror();
     });
     es.addEventListener("done", async (e) => {
       const d = JSON.parse(e.data);
@@ -559,8 +559,9 @@ function runStep(step) {
     es.onerror = () => {
       es.close();
       currentES = null;
-      statusChip.textContent = "Done: " + step;
-      statusChip.dataset.state = "idle";
+      if (btn) btn.classList.remove("active", "done");
+      statusChip.textContent = "Failed: " + step;
+      statusChip.dataset.state = "failed";
       resolve();
     };
   });

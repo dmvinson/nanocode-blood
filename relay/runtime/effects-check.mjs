@@ -3,9 +3,11 @@
 // from the same world, including after suspensions and actor reconstruction.
 import assert from 'node:assert/strict'
 import { context, simulation } from './simulation.mjs'
-import { cancellation, identity, notification, stdio } from './effects-boundaries.mjs'
+import { cancellation, identity, stdio } from './effects-boundaries.mjs'
 import { blood } from './inventory.mjs'
 import { run } from './world.mjs'
+import { legacyHost } from './world-host.mjs'
+import { syntheticUpstream } from '../provider/upstream.mjs'
 
 const request = () => new Request('https://relay.test/api/command', {
   method: 'POST', body: JSON.stringify({ type: 'pack.add', label: 'Gloves' }),
@@ -13,9 +15,11 @@ const request = () => new Request('https://relay.test/api/command', {
 
 async function replay(id, time, status) {
   const trace = [], calls = [], signatures = [], deadlines = []
-  const { Workspace, invoke } = simulation({
+  let serial = 0
+  const { Workspace, Run } = simulation({
     now: () => time,
-    uuid: () => id,
+    uuid: () => serial++ ? `${id}-${serial}` : id,
+    sleep: async () => {},
     signJWT(_, header, claims) { signatures.push([header.kid, claims.iat]); return id },
     timeout(ms) { deadlines.push(ms); return new AbortController().signal },
     async fetch(req) {
@@ -29,7 +33,17 @@ async function replay(id, time, status) {
   const state = await (await new Workspace(ctx, env).fetch(request())).json()
   assert.deepEqual(state.pack, [{ id, label: 'Gloves', done: false }])
   ctx.storage.kv.put('apns', [{ token: id, registration: id }])
-  const outcome = await invoke(new Workspace(ctx, env), 'notify', ['thread'])
+  const deliveries = []
+  ctx.waitUntil = task => deliveries.push(task)
+  const workspace = new Workspace(ctx, env)
+  const run = new Run(context(), env)
+  env.WORKSPACES = { getByName: () => workspace }
+  env.RUNS = { getByName: () => run }
+  await workspace.fetch(new Request('https://relay.test/api/command', { method: 'POST',
+    body: JSON.stringify({ type: 'message.send', threadId: 'scout', botId: 'scout', text: id }) }))
+  await workspace.alarm()
+  await run.alarm()
+  const [outcome] = await Promise.all(deliveries)
   assert.deepEqual(signatures, [[id, Math.floor(time / 1000)]])
   assert.deepEqual(deadlines, [10000])
   assert.deepEqual(calls, [[`/3/device/${id}`, `bearer ${id}`]])
@@ -47,22 +61,36 @@ async function replay(id, time, status) {
 const pair = () => Promise.all([replay('east', 1800000000123, 410), replay('west', 1900000000456, 200)])
 assert.deepEqual(await pair(), await pair())
 
-// A missing provider must escape the kernel rather than becoming an
-// application error handle. KV failures must still abort the transaction.
-assert.throws(() => simulation({ fecht() {} }), /Invalid world binding: fecht/)
-assert.throws(() => simulation({ now: null }), /Invalid world binding: now/)
-const { Workspace: MissingClock } = simulation({})
-await assert.rejects(new MissingClock(context(), {}).fetch(request()), /Unbound world effect: now/)
-const { Workspace: BadClock } = simulation({ now: () => NaN })
-await assert.rejects(new BadClock(context(), {}).fetch(request()), /Invalid world result: now/)
-const events = []
-const { Workspace } = simulation({
-  now: () => 1234,
-  'kv.get'() { throw Error('storage unavailable') },
-  observe(name, phase) { if (name === 'kv.get') events.push(phase) },
-})
-await assert.rejects(new Workspace(context(), { RELAY_FIXTURES: '1' }).fetch(request()), /storage unavailable/)
-assert.deepEqual(events, ['start', 'throw'])
+// Lose the submit response and deploy a broken host before dispatch. The
+// alarm must survive failed startup and the client's retry after rollback.
+const send = { type: 'message.send', threadId: 'scout', botId: 'scout', text: 'startup', clientId: 'phone' }
+const upstream = syntheticUpstream('chatgpt', [{ prompt: send.text, chunks: ['ready'] }])
+using original = legacyHost(upstream, {}, [])
+const queued = await original.request('command', send)
+const saved = original.snapshot()
+for (const [fault, expected] of [
+  [{ fecht() {} }, /Invalid world binding: fecht/], [{ now: null }, /Invalid world binding: now/],
+  [{ now: () => NaN }, /Invalid world result: now/],
+  [{ 'kv.get'() { throw Error('storage unavailable') } }, /storage unavailable/],
+]) {
+  const trace = []
+  await assert.rejects(async () => {
+    using world = legacyHost(upstream, {}, trace, fault, saved)
+    await world.request('command', send)
+  }, expected)
+  if (fault['kv.get']) assert.ok(trace.some(([phase, name]) => phase === 'throw' && name === 'kv.get'))
+  assert.equal(upstream.calls.length, 0)
+}
+const unbound = simulation({})
+await assert.rejects(new unbound.Workspace(context(saved.inbox), {}).fetch(new Request('https://relay.test/api/command', {
+  method: 'POST', body: JSON.stringify(send),
+})), /Unbound world effect: now/)
+using restored = legacyHost(upstream, {}, [], {}, saved)
+assert.deepEqual(await restored.request('command', send), queued)
+while (await restored.tick()) {}
+const final = await restored.request('command', send)
+assert.deepEqual(final.runs.map(r => r.status), ['completed'])
+assert.deepEqual(final.messages.map(m => m.text), ['startup', 'ready'])
 
 // Require one designated witness per injectable operation. A successful call
 // elsewhere cannot cover a skipped boundary or a rejected operation here.
@@ -115,10 +143,9 @@ for (const [symbol, owner] of owners)
 const scenarios = [
   ['world', observe => run(42, [], observe), `abort.new aborted alarm.delete alarm.set alarm.start any background
     bound cancel deferred env fetch fetchAllSettled isLocal json kv.delete kv.get kv.list kv.put local now read
-    reader resolve rpc rpc.start settle signJWT signal socket.broadcast socket.open timeout uuid`],
+    reader resolve rpc rpc.start settle signJWT signal socket.broadcast socket.open socket.close body.cancel timeout uuid`],
   ['identity', identity, 'assets do.fetch exclusive jose.verify jwt.verify randomUrl sleep'],
-  ['cancellation', cancellation, 'abort alarm.get socket.close waitUntil'],
-  ['notification', notification, 'body.cancel'],
+  ['cancellation', cancellation, 'abort alarm.get waitUntil'],
   ['stdio', stdio, `container container.destroy container.exec container.start pipes sandbox.run service writer.close writer.write`],
 ]
 const assigned = scenarios.flatMap(([, , names]) => names.split(/\s+/))

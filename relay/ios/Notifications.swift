@@ -1,6 +1,14 @@
 import SwiftUI
 import UserNotifications
 
+private func requestAlerts() async throws -> Bool {
+  #if RELAY_PARITY
+    return false
+  #else
+    return try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+  #endif
+}
+
 #if os(macOS)
 @MainActor @Observable final class CompletionAlerts {
   private(set) var enabled = UserDefaults.standard.bool(forKey: "completionAlerts") {
@@ -14,9 +22,8 @@ import UserNotifications
 
   func toggle(model: Model) async {
     if enabled { disable(); return }
-    let center = UNUserNotificationCenter.current()
     do {
-      enabled = try await center.requestAuthorization(options: [.alert, .sound])
+      enabled = try await requestAlerts()
       if !enabled { model.notice = "Allow notifications for Relay in System Settings." }
     } catch { model.notice = error.localizedDescription }
   }
@@ -93,7 +100,7 @@ import UIKit
 
   func enable(model: Model) async {
     guard step(["event": "enable"], model: model) == "authorize" else { return }
-    let allowed = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+    let allowed = try? await requestAlerts()
     step(["event": "authorization", "allowed": allowed == true], model: model)
   }
 

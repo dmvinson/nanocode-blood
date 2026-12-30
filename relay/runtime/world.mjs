@@ -255,7 +255,10 @@ export async function run(seed, faults, observe, createHost = legacyHost) {
     check(final.mcp.requests.length === 1 && final.mcp.requests[0].status === outcome, 'durable tool outcome')
     check(final.messages[1].text === (outcome === 'completed' ? 'Posted Trip.' : `post_note: ${outcome}. Check Approvals before retrying.`), 'reply describes actual effect')
     check(frames.frames.at(-1) === final.revision, 'socket advertises final revision')
-    frames.close()
+    await frames.close()
+    const cancelled = trace.filter(([kind]) => kind === 'cancel').map(([, index]) => index)
+    check(cancelled.length > 0 && cancelled.length === count('notifications/initialized') &&
+      new Set(cancelled).size === cancelled.length, 'MCP notification body must be cancelled exactly once')
   }
   async function reconnect() {
     const reconnect = web.receive({ status: 0, connected: false })
@@ -264,7 +267,7 @@ export async function run(seed, faults, observe, createHost = legacyHost) {
     const fresh = await socket()
     evidence.reopened = fresh !== frames && fresh.frames[0] === final.revision
     decisionWeb = web.receive({ event: fresh.frames[0], connected: true })
-    fresh.close()
+    await fresh.close()
   }
   function deliver() {
     for (const event of frames.frames.reverse()) decisionWeb = web.receive({ event, connected: true })
@@ -328,5 +331,6 @@ export async function run(seed, faults, observe, createHost = legacyHost) {
     writes: count('tools/call'), replies: final.messages.length - 1,
   })
   for (const name of coverage.eligible) check(coverage.observed.includes(name), `Missing fault witness: ${name}`)
+  coverage.actions = plan.faults
   return { trace, calls: upstream.calls, outcome, events, messages: final.messages, rows, coverage }
 }

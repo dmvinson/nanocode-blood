@@ -1,161 +1,199 @@
 import assert from 'node:assert/strict'
-import { restoreSnapshot, saveEnqueue, saveSnapshot, snapshot, storageKey } from './web/storage.mjs'
+import { submit } from './commands.sim.mjs'
 import { syncDecision } from './web/view.mjs'
+import { restoreSnapshot, saveEnqueue, saveSnapshot, snapshot, storageKey } from './web/storage.mjs'
 
-function check(condition, message) {
-  if (!condition) throw Error(message)
-}
-
-export function journey(step) {
-  const intent = { type: 'message.send', threadId: 'room', botId: 'bot', text: 'first', clientId: 'a' }
-  const key = 'compose:room'
-  const queued = step({ event: 'enqueue', composing: true, intent })
-  check(queued.send === 'a' && queued.append && queued.clear[0] === key, 'compose clears on enqueue')
-  const web = { outbox: queued.outbox, composed: ['a'] }
-  const repeated = step({ event: 'enqueue', ...web, intent: { ...intent, clientId: 'b' } })
-  check(repeated.send === 'a' && repeated.outbox.length === 1, 'repeat reuses receipt')
-  const failure = { event: 'complete', ...web, clientId: 'a', visible: true, error: 'offline' }
-  const edited = [{ key, text: 'second' }]
-  check(!step({ ...failure, entries: edited }).entries.length, 'in-flight edit wins')
-  const failed = step(failure)
-  check(failed.error === 'offline' && failed.hideNotice && failed.entries[0].text === 'first', 'restore failed text')
-  const saved = step({ event: 'save', ...web, entries: [...failed.entries,
-    { key: 'recipient:room', text: 'bot' }, { key: 'editor', text: 'temporary' }] }, 'write')
-  check(saved.entries.length === 2, 'only chat fields survive')
-  const restored = step({ event: 'restore', outbox: saved.outbox, entries: saved.entries, composed: ['a'] })
-  check(restored.error && restored.entries.length === 2 && restored.entries[0].clientId === 'a', 'restart retains ownership')
-  const confirm = { event: 'settle', outbox: restored.outbox, composed: ['a'], confirmed: ['a'] }
-  check(!step({ ...confirm, entries: edited }).clear.length, 'late receipt preserves edit')
-  const delivered = step({ ...confirm, entries: restored.entries })
-  check(!delivered.outbox.length && delivered.clear[0] === key, 'receipt clears restored text')
-  check(!step({ ...failure, outbox: delivered.outbox }).error, 'late failure cannot undo receipt')
-  check(!step({ event: 'enqueue', intent, retry: true, outbox: delivered.outbox }).send, 'retired retry rejected')
-
-  // A document can disappear between any two requests. Only serialized tab data survives.
-  let committed = null, full = false
-  const tab = { sessionStorage: {
-    getItem: key => key === storageKey ? committed : null,
+export function storage() {
+  const disk = new Map()
+  return { disk, sessionStorage: {
+    getItem: key => disk.get(key) ?? null,
+    removeItem: key => disk.delete(key),
     setItem(key, value) {
-      if (full) throw new DOMException('Full', 'QuotaExceededError')
-      if (key === storageKey) committed = value
+      if (this.full) throw new DOMException('Full', 'QuotaExceededError')
+      disk.set(key, value)
     },
   } }
-  function reopen() {
-    const drafts = new Map(), outbox = new Map()
+}
+
+export async function journey(step, view, world, seed) {
+  const tab = storage(), drafts = new Map(), outbox = new Map()
+  const local = () => snapshot(drafts, outbox)
+  const reopen = () => {
+    drafts.clear()
+    outbox.clear()
     restoreSnapshot(tab, drafts, outbox)
-    return { drafts, outbox, state: () => snapshot(drafts, outbox) }
   }
-  const current = { entries: [{ key, text: intent.text }], outbox: [], composed: [] }
-  assert.ok(saveSnapshot(current, tab))
-  const draft = committed
-  full = true
-  for (const attempt of [queued, step({ event: 'enqueue', intent }),
-    step({ event: 'enqueue', intent: { type: 'run.retry', runId: 'r', clientId: 'c' } })]) {
-    assert.equal(saveEnqueue(current, attempt, tab), false)
-    assert.equal(committed, draft)
-    assert.equal(current.entries[0].text, intent.text)
-    assert.equal(current.outbox.length, 0)
+  const initial = await world.request('state')
+  const thread = initial.bots[seed % initial.bots.length].id
+  const chat = (state, room = thread) => view({ state, thread: room, page: 'chat' })
+  const composer = chat(initial).rows.find(r => r.kind === 'compose')
+  const key = composer.editorKey
+  const text = `Trip ${seed}`
+  const { command: intent } = submit(initial, composer, { text, clientId: world.uuid() })
+  const { clientId } = intent
+  drafts.set(key, { text })
+  drafts.set('editor', { text: 'temporary' })
+  drafts.set(`recipient:${thread}`, thread)
+  assert.ok(saveSnapshot(local(), tab))
+  const stage = (intent, composing = true) => {
+    const plan = step({ event: 'enqueue', ...local(), composing, intent })
+    assert.equal(plan.send, intent.clientId)
+    assert.ok(plan.append)
+    const before = tab.disk.get(storageKey)
+    tab.sessionStorage.full = true
+    assert.equal(saveEnqueue(local(), plan, tab), false)
+    assert.equal(tab.disk.get(storageKey), before)
+    tab.sessionStorage.full = false
+    assert.ok(saveEnqueue(local(), plan, tab))
+    assert.deepEqual(JSON.parse(tab.disk.get(storageKey)).compose, [])
+    reopen()
+    assert.ok(outbox.has(plan.send))
+    return plan
   }
-  full = false
-  assert.ok(saveEnqueue(current, queued, tab))
-  assert.deepEqual(JSON.parse(committed).compose, [])
-  const pending = committed
-  let page = reopen()
-  assert.deepEqual([...page.outbox.keys()], ['a'])
-  assert.deepEqual(page.outbox.get('a').command, intent)
-  assert.match(page.outbox.get('a').error, /confirm/)
-  assert.deepEqual(page.drafts.get(key), { text: 'first', clientId: 'a' })
-  assert.deepEqual(page.state().composed, ['a'])
-  full = true
-  page.drafts.set(key, { text: 'volatile' })
-  const extra = { ...intent, clientId: 'b', text: 'unsaved' }
-  page.outbox.set('b', { command: extra })
-  assert.equal(saveSnapshot(page.state(), tab), false)
-  assert.equal(committed, pending)
-  assert.equal(page.outbox.size, 2)
-  page = reopen()
-  assert.deepEqual(page.state().outbox, [intent])
-  assert.equal(page.drafts.get(key).text, 'first')
-  const replay = step({ event: 'enqueue', ...page.state(), intent: page.outbox.get('a').command, retry: true })
-  check(replay.send === 'a' && !replay.append, 'retry after lost ACK must reuse the committed ID')
-  assert.ok(saveEnqueue(page.state(), replay, tab))
-  assert.equal(committed, pending)
-  full = false
-  page.drafts.set(key, { text: 'edited' })
-  assert.ok(saveSnapshot(page.state(), tab))
-  const message = { id: 'm', author: 'user', threadId: 'room', text: 'first', clientId: 'a' }
-  const state = { revision: 4, bots: [], threads: [], messages: [message], runs: [], pack: [], camps: [],
-    campId: '', expenses: [], note: '', memories: [], approvals: [] }
-  // Receipt retirement itself can fail to persist. The next snapshot must reconcile it again.
-  for (const quota of [true, false]) {
-    full = quota
-    const decision = syncDecision({ current: 5, status: 200, state, outbox: page.state().outbox })
+  const queued = stage(intent)
+  assert.deepEqual(queued.clear, [key])
+  assert.equal(drafts.has('editor'), false)
+  assert.equal(drafts.get(`recipient:${thread}`), thread)
+  assert.deepEqual(drafts.get(key), { text, clientId })
+  assert.match(outbox.get(clientId).error, /confirm/)
+  const repeated = step({ event: 'enqueue', ...local(), intent: { ...intent, clientId: world.uuid() } })
+  assert.equal(repeated.send, clientId)
+  assert.ok(!repeated.append)
+  const failure = () => step({ event: 'complete', ...local(), clientId, visible: true, error: 'offline' })
+  drafts.delete(key)
+  if (seed & 1) drafts.set(key, { text: 'edited' })
+  const failed = failure()
+  assert.ok(failed.hideNotice && failed.error === 'offline')
+  assert.deepEqual(failed.entries, seed & 1 ? [] : [{ key, text, clientId }])
+  for (const entry of failed.entries) drafts.set(entry.key, { text: entry.text, clientId: entry.clientId })
+  assert.ok(saveSnapshot(local(), tab))
+  const posted = await world.request('command', queued.command)
+  await world.restart() // POST reply lost after durable commit
+  reopen()
+  const retry = () => step({ event: 'enqueue', ...local(), intent, retry: true })
+  const resend = retry()
+  assert.equal(resend.send, clientId)
+  assert.ok(!resend.append)
+  tab.sessionStorage.full = true
+  const pending = tab.disk.get(storageKey)
+  drafts.set(key, { text: 'volatile' })
+  assert.equal(saveSnapshot(local(), tab), false)
+  assert.ok(saveEnqueue(local(), resend, tab))
+  assert.equal(tab.disk.get(storageKey), pending)
+  reopen()
+  assert.equal(drafts.get(key).text, seed & 1 ? 'edited' : text)
+  tab.sessionStorage.full = false
+  assert.deepEqual(await world.request('command', resend.command), posted)
+  assert.equal(posted.messages.filter(m => m.clientId === clientId).length, 1)
+  // A → B → A is a new generation even when its bytes match the old one.
+  if (seed & 1) drafts.set(key, { text })
+  assert.ok(saveSnapshot(local(), tab))
+  const cancel = chat(posted).rows.find(r => r.action.type === 'run.cancel')
+  const cancelled = await world.request('command', submit(posted, cancel, {}).command)
+  for (const full of [true, false]) {
+    const decision = syncDecision({ current: cancelled.revision, status: 200, state: posted, outbox: local().outbox })
     assert.equal(decision.apply, false)
-    assert.deepEqual(decision.confirmed, ['a'])
-    const plan = step({ event: 'settle', ...page.state(), confirmed: decision.confirmed })
-    assert.deepEqual(plan.remove, ['a'])
-    assert.deepEqual(plan.clear, [])
-    for (const id of plan.remove) page.outbox.delete(id)
-    assert.equal(saveSnapshot(page.state(), tab), !quota)
-    assert.equal(step({ ...failure, ...page.state() }).error, '')
-    page = reopen()
-    assert.equal(page.outbox.size, quota ? 1 : 0)
-    assert.equal(page.drafts.get(key).text, 'edited')
+    assert.deepEqual(decision.confirmed, [clientId])
+    const plan = step({ event: 'settle', ...local(), confirmed: decision.confirmed })
+    assert.deepEqual(plan.remove, [clientId])
+    assert.deepEqual(plan.clear, seed & 1 ? [] : [key])
+    for (const id of plan.remove) outbox.delete(id)
+    for (const k of plan.clear) drafts.delete(k)
+    tab.sessionStorage.full = full
+    assert.equal(saveSnapshot(local(), tab), !full)
+    assert.equal(failure().error, '')
+    reopen()
+    assert.equal(outbox.size, Number(full))
+    assert.equal(drafts.get(key)?.text, full || seed & 1 ? text : undefined)
   }
-  assert.equal(step({ event: 'enqueue', ...page.state(), intent, retry: true }).send, '')
+  assert.equal(retry().send, '')
 
-  const photo = { ...intent, text: '', attached: true }
-  // A file-only composer must survive quota failure and tab reload. A retry
-  // belongs to its receipt, even with another attachment in the same room.
-  const attachment = { name: 'plan.txt', type: 'text/plain', data: btoa('first file') }
-  page.drafts.set(key, { attachment })
-  assert.ok(saveSnapshot(page.state(), tab))
-  page = reopen()
-  assert.deepEqual(page.drafts.get(key).attachment, attachment)
-  assert.ok(!JSON.stringify(page.state()).includes(attachment.data))
-  const upload = step({ event: 'enqueue', ...page.state(), composing: true, intent: photo })
-  assert.equal(upload.transfer, 'room')
-  full = true
-  assert.equal(saveEnqueue(page.state(), upload, tab), false)
-  assert.deepEqual(reopen().drafts.get(key).attachment, attachment)
-  full = false
-  assert.ok(saveEnqueue(page.state(), upload, tab))
-  page = reopen()
-  assert.equal(page.drafts.has(key), false)
-  assert.deepEqual(page.outbox.get('a').attachment, attachment)
-  const newer = { ...attachment, data: btoa('second file') }
-  const duplicate = JSON.parse(committed)
-  duplicate.pending.push([intent, 'a', true, newer])
-  committed = JSON.stringify(duplicate)
-  page = reopen()
-  assert.deepEqual(page.outbox.get('a').attachment, attachment)
-  assert.equal(page.drafts.has(key), false)
-  page.drafts.set(key, { attachment: newer })
-  const again = step({ ...page.state(), event: 'enqueue', retry: true, intent: page.outbox.get('a').command })
-  assert.equal(again.send, 'a')
-  assert.ok(saveEnqueue(page.state(), again, tab))
-  page = reopen()
-  assert.deepEqual(page.outbox.get('a').attachment, attachment)
-  assert.deepEqual(page.drafts.get(key).attachment, newer)
-  assert.equal(step({ event: 'enqueue', composing: true, outbox: [intent],
-    intent: { ...intent, attached: true, clientId: 'another' } }).send, 'another')
+  const file = { name: 'plan.txt', type: 'text/plain', data: btoa(`first file ${seed}`) }
+  drafts.set(key, { attachment: file })
+  assert.ok(saveSnapshot(local(), tab))
+  reopen()
+  assert.deepEqual(drafts.get(key).attachment, file)
+  assert.ok(!JSON.stringify(local()).includes(file.data))
+  const upload = submit(cancelled, composer, { text: '', attachment: true, clientId: world.uuid() }).command
+  assert.equal(stage({ ...upload, attached: true }).transfer, thread)
+  const newer = { ...file, data: btoa('replacement') }
+  const duplicate = JSON.parse(tab.disk.get(storageKey))
+  duplicate.pending.push([upload, upload.clientId, true, newer])
+  tab.disk.set(storageKey, JSON.stringify(duplicate))
+  reopen()
+  assert.ok(!drafts.has(key))
+  drafts.set(key, { attachment: newer })
+  const again = step({ event: 'enqueue', ...local(), retry: true, intent: upload })
+  assert.equal(again.send, upload.clientId)
+  assert.ok(saveEnqueue(local(), again, tab))
+  reopen()
+  assert.deepEqual(drafts.get(key).attachment, newer)
+  const attachment = outbox.get(again.send).attachment
+  assert.deepEqual(attachment, file)
+  const sent = await world.request('command', { ...again.command, attachment })
+  assert.equal(chat(sent).inbox[0].detail, file.name)
+  await nativeReceipts(step, world, chat, initial, sent, thread, file)
+}
 
-  const apple = { apple: true, composing: true, event: 'enqueue', intent: photo }
-  const file = step(apple)
-  check(file.transfer === 'room' && file.clear[0] === key, 'transfer attachment once')
-  check(step({ event: 'complete', apple: true, clientId: 'a' }).refresh, 'lost response requests sync')
-  const disk = step({ event: 'save', apple: true, outbox: file.outbox, files: ['other'] })
-  const restart = step({ event: 'restore', apple: true, outbox: disk.outbox, files: disk.files })
-  check(restart.files[0] === 'other' && restart.outbox[0].attached && !restart.entries.length, 'file stays pending')
-  const retry = { ...apple, composing: false, intent: { ...photo, attached: false }, retry: true, outbox: restart.outbox }
-  const resent = step(retry)
-  check(resent.send === 'a' && !resent.transfer && !resent.append, 'retry original file with empty composer')
-  check(!step({ ...retry, outbox: [{ ...photo, sending: true }] }).send, 'block concurrent retry')
-  const discarded = step({ event: 'discard', apple: true, outbox: resent.outbox, clientId: 'a' })
-  check(!discarded.outbox.length && discarded.remove[0] === 'a', 'discard retires attachment')
-  step({ event: 'save', apple: true, outbox: discarded.outbox }, 'remove')
-  step({ event: 'save', apple: true, signedOut: true }, 'none')
-  check(!step({ ...apple, signedOut: true }).send, 'no send after expiry')
-  const run = step({ event: 'enqueue', intent: { type: 'run.retry', runId: 'r', clientId: 'c' } })
-  check(step({ event: 'settle', outbox: run.outbox, missing: ['c'] }).remove[0] === 'c', 'retire missing run')
+async function nativeReceipts(step, world, chat, initial, state, thread, file) {
+  const apple = input => step({ apple: true, ...input })
+  const action = (state, type, fields = {}, room = thread) => submit(state,
+    chat(state, room).rows.find(r => type === 'message.send' ? r.kind === 'compose' : r.action.type === type),
+    { clientId: world.uuid(), ...fields }).command
+  const retry = action(state, 'run.retry')
+  const staged = apple({ event: 'enqueue', intent: retry })
+  const saved = apple({ event: 'save', outbox: staged.outbox, requiring: staged.send })
+  assert.equal(saved.storage, 'write')
+  await world.restart()
+  const restored = apple({ event: 'restore', outbox: saved.outbox })
+  const replay = apple({ event: 'enqueue', outbox: restored.outbox, retry: true, intent: retry })
+  const inFlight = replay.outbox.map(item => ({ ...item, sending: true }))
+  const receive = (state, outbox) => syncDecision({ status: 200, state, outbox })
+  // A first GET left in the network predates this run. It may retire an
+  // orphan from disk, but never an RPC that is still being sent.
+  const orphan = receive(initial, restored.outbox)
+  assert.deepEqual(orphan.missing, [retry.clientId])
+  assert.deepEqual(apple({ event: 'settle', outbox: restored.outbox, missing: orphan.missing }).remove, orphan.missing)
+  assert.deepEqual(receive(initial, inFlight).missing, [])
+  const retried = await world.request('command', replay.command)
+  assert.deepEqual(receive(state, inFlight).confirmed, [])
+  assert.deepEqual(receive(retried, inFlight).confirmed, [retry.clientId])
+  const cancelled = await world.request('command', action(retried, 'run.cancel'))
+  const next = action(cancelled, 'run.retry')
+  const queued = apple({ event: 'enqueue', intent: next })
+  assert.deepEqual(receive(retried, queued.outbox).confirmed, [])
+  const latest = await world.request('command', queued.command)
+  assert.deepEqual(receive(latest, queued.outbox).confirmed, [next.clientId])
+  assert.deepEqual(receive(latest, inFlight).confirmed, [])
+
+  // Two devices chose the same ID for different rooms. A lost error must
+  // not let the other device's message acknowledge this attachment.
+  const intent = action(latest, 'message.send', { text: 'Map', attachment: true })
+  const { clientId } = intent
+  const other = initial.bots.find(b => b.id !== thread).id
+  const filePlan = apple({ event: 'enqueue', composing: true, intent: { ...intent, attached: true } })
+  assert.equal(filePlan.transfer, thread)
+  assert.deepEqual(filePlan.clear, [`compose:${thread}`])
+  const disk = apple({ event: 'save', outbox: filePlan.outbox, files: [other], requiring: clientId })
+  const cold = apple({ event: 'restore', outbox: disk.outbox, files: disk.files })
+  assert.deepEqual(cold.files, [other])
+  assert.ok(cold.outbox[0].attached && !cold.entries.length)
+  const resend = apple({ event: 'enqueue', outbox: cold.outbox, retry: true, intent })
+  assert.ok(!resend.append && !resend.transfer && resend.send === clientId)
+  const pending = resend.outbox.map(item => ({ ...item, sending: true }))
+  const otherDevice = await world.request('command', action(latest, 'message.send', { text: 'Other', clientId }, other))
+  assert.deepEqual(receive(otherDevice, pending).confirmed, [])
+  assert.equal(apple({ event: 'enqueue', intent, retry: true, outbox: pending }).send, '')
+  const discard = outbox => apple({ event: 'discard', outbox, clientId })
+  assert.deepEqual(discard(pending).remove, [])
+  await world.request('command', { ...resend.command, attachment: file }, 409)
+  assert.ok(apple({ event: 'complete', clientId }).refresh)
+  assert.deepEqual(receive(await world.request('state'), cold.outbox).confirmed, [])
+  const discarded = discard(cold.outbox)
+  assert.deepEqual(discarded.remove, [clientId])
+  assert.equal(apple({ event: 'save', outbox: discarded.outbox }).storage, 'remove')
+  const expired = await world.exchange('/api/state', undefined, { authorization: '' })
+  const { signOut: signedOut } = syncDecision({ status: expired.status })
+  assert.equal(apple({ event: 'save', signedOut }).storage, 'none')
+  assert.equal(apple({ event: 'enqueue', signedOut, intent }).send, '')
 }

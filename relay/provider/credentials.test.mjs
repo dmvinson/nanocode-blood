@@ -9,11 +9,23 @@ const redirect = 'http://127.0.0.1:1455/auth/callback'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 const { publicKey, privateKey } = await generateKeyPair('RS256')
 const jwks = { keys: [{ ...await exportJWK(publicKey), kid: 'fixture', alg: 'RS256' }] }
+const issued = 2200000000
 const modules = await workerModules({
+  define: { Date: 'Clock' },
+  banner: { js: `class Clock extends Date {
+    static now() { return ${issued * 1000} }
+    constructor(...args) { super(...(args.length ? args : [Clock.now()])) }
+  }` },
   stdin: { resolveDir: import.meta.dirname, contents: `
     import { invoke } from '../runtime/dist/bridge.mjs'
-    export { RelayCredentials } from '../runtime/dist/worker.mjs'
+    import { RelayCredentials as Credentials } from '../runtime/dist/worker.mjs'
+    export class RelayCredentials extends Credentials {
+      async burst() { return Promise.all(Array.from({ length: 5 }, () => this.accessToken())) }
+    }
     export default { async fetch(request, env) {
+      if (new URL(request.url).pathname === '/burst') {
+        return Response.json(await env.CREDENTIALS.getByName('chatgpt').burst())
+      }
       if (new URL(request.url).pathname === '/access') {
         return Response.json(await env.CREDENTIALS.getByName('chatgpt').accessToken())
       }
@@ -27,27 +39,34 @@ function fixture(t) {
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules, compatibilityDate: '2026-06-01',
     durableObjects: { CREDENTIALS: { className: 'RelayCredentials', useSQLite: true } },
-    async outboundService(req) {
-      if (req.url === `${issuer}/.well-known/jwks.json`) return mock.jwks?.() ?? Response.json(jwks)
-      if (req.url === `${issuer}/api/accounts/oauth/revoke`) return new Response(null)
-      assert.equal(req.url, `${issuer}/api/accounts/oauth/token`)
-      const fields = new URLSearchParams(await req.text())
-      assert.equal(fields.get('client_id'), 'issued')
-      if (fields.get('grant_type') === 'refresh_token') {
-        assert.equal(fields.has('scope'), false)
-        mock.refreshes.push(fields.get('refresh_token'))
-        return mock.refresh()
-      }
-      mock.exchanges++
-      assert.equal(fields.get('redirect_uri'), redirect)
-      const id_token = await new SignJWT({ iss: issuer, aud: 'issued', sub: 'owner', nonce: mock.nonce,
-        exp: Math.floor(Date.now() / 1000) + 600, ...mock.claims })
-        .setIssuedAt().setProtectedHeader({ alg: 'RS256', kid: 'fixture' }).sign(mock.key)
-      return Response.json({ token_type: 'Bearer', access_token: 'old', refresh_token: 'first',
-        expires_in: 60, scope: mock.scope, id_token })
-    },
+    outboundService: req => issuerResponse(req).catch(error => {
+      mock.error ??= error
+      return new Response(null, { status: 500 })
+    }),
   }))
-  t.after(() => mf.dispose())
+  async function issuerResponse(req) {
+    if (req.url === `${issuer}/.well-known/jwks.json`) return mock.jwks?.() ?? Response.json(jwks)
+    if (req.url === `${issuer}/api/accounts/oauth/revoke`) return new Response(null)
+    assert.equal(req.url, `${issuer}/api/accounts/oauth/token`)
+    const fields = new URLSearchParams(await req.text())
+    assert.equal(fields.get('client_id'), 'issued')
+    if (fields.get('grant_type') === 'refresh_token') {
+      assert.equal(fields.has('scope'), false)
+      mock.refreshes.push(fields.get('refresh_token'))
+      return mock.refresh()
+    }
+    mock.exchanges++
+    assert.equal(fields.get('redirect_uri'), redirect)
+    const id_token = await new SignJWT({ iss: issuer, aud: 'issued', sub: 'owner', nonce: mock.nonce,
+      exp: issued + 600, ...mock.claims })
+      .setIssuedAt(issued).setProtectedHeader({ alg: 'RS256', kid: 'fixture' }).sign(mock.key)
+    return Response.json({ token_type: 'Bearer', access_token: 'old', refresh_token: 'first',
+      expires_in: 60, scope: mock.scope, id_token })
+  }
+  t.after(async () => {
+    await mf.dispose()
+    if (mock.error) throw mock.error
+  })
   const request = (path, method = 'GET', url) => mf.dispatchFetch(`https://relay.test${path}`, {
     method, body: url && JSON.stringify({ url }),
   })
@@ -65,6 +84,7 @@ function fixture(t) {
     connected: async () => (await (await request('/api/credential')).json()).connected,
     disconnect: () => request('/api/credential', 'DELETE'),
     access: async () => (await request('/access')).json(),
+    burst: async () => (await request('/burst')).json(),
   }
 }
 
@@ -121,13 +141,10 @@ test('rejects forged, expired, mismatched and under-scoped grants', async t => {
 })
 
 test('shares a failed refresh across concurrent requests and retries later', async t => {
-  const { mock, start, finish, access } = fixture(t)
+  const { mock, start, finish, access, burst } = fixture(t)
   assert.equal(await finish((await start()).callback + '&client_id=issued'), 200)
-  mock.refresh = async () => {
-    await new Promise(resolve => setTimeout(resolve, 100))
-    return Response.json({}, { status: 503 })
-  }
-  assert.deepEqual(await Promise.all(Array.from({ length: 5 }, access)), Array(5).fill(null))
+  mock.refresh = () => Response.json({}, { status: 503 })
+  assert.deepEqual(await burst(), Array(5).fill(null))
   assert.deepEqual(mock.refreshes, ['first'])
   mock.refresh = () => Response.json({ token_type: 'Bearer', access_token: 'new', refresh_token: 'second', expires_in: 3600 })
   assert.equal(await access(), 'new')
@@ -155,7 +172,7 @@ for (const sub of ['owner', 'someone-else']) {
   test(`rechecks rotated identity (${sub}) after JWKS outage without replaying the spent token`, async t => {
     const { mock, start, finish, access, connected } = fixture(t)
     assert.equal(await finish((await start()).callback + '&client_id=issued'), 200)
-    const id_token = await new SignJWT({ iss: issuer, aud: 'issued', sub }).setIssuedAt().setExpirationTime('10m')
+    const id_token = await new SignJWT({ iss: issuer, aud: 'issued', sub }).setIssuedAt(issued).setExpirationTime(issued + 600)
       .setProtectedHeader({ alg: 'RS256', kid: 'rotated' }).sign(privateKey)
     mock.refresh = () => Response.json({ token_type: 'Bearer', access_token: 'new', refresh_token: 'second', expires_in: 3600, id_token })
     mock.jwks = () => Response.json({}, { status: 503 })

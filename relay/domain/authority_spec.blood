@@ -22,9 +22,10 @@ test "grant and delivery conformance" {
                     let cmd = Command { kind: op.clone(), botId: bots[target].clone(), memoryId: id.clone(),
                         name: "", botIds: [], itemId: "", done: .None, campId: "", text: "", approvalId: "",
                         approve: .None, label: "", cost: 0.0, expenseId: "", uid: "", items: .None }
-                    let valid = id == "m" && (target == 1 || target == 2)
-                    assert apply(mut r, cmd).is_empty() == valid
-                    if valid { allowed[target] = op == "memory.share" }
+                    let error = if target == 3 { "Unknown recipient" } else if id != "m" { "Unknown memory" }
+                        else if target == 0 { "Cannot change memory owner" } else { "" }
+                    assert apply(mut r, cmd) == error
+                    if error.is_empty() { allowed[target] = op == "memory.share" }
                     assert r.memories.len() == 1
                     let count = (if allowed[1] { 1u64 } else { 0u64 }) + (if allowed[2] { 1u64 } else { 0u64 })
                     assert r.memories[0].sharedWith.len() == count
@@ -75,7 +76,10 @@ test "grant and delivery conformance" {
                     let replay = source == 3 && action == 3
                     let eligible = action >= 4 || (id == "send-0" && (note == "A" || replay))
                     let dest: i32 = if eligible { edges[source][action] } else { -1 }
-                    assert apply(mut r, cmd).is_empty() == (dest >= 0)
+                    let error = if dest >= 0 { "" } else if id != "send-0" { "Unknown approval" }
+                        else if note != "A" { "Draft changed" } else if action == 3 { "Approval required" }
+                        else if source != 0 { "Already resolved" } else { "Choose a decision" }
+                    assert apply(mut r, cmd) == error
                     assert r.note == (if action == 4 { "C" } else { note })
                     assert r.approvals.len() == 1
                     assert r.approvals[0].id == "send-0" && r.approvals[0].text == body

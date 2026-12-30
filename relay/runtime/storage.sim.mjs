@@ -59,6 +59,7 @@ async function simulate({ fault, site, run, after, op, resend }) {
   const request = (...args) => world.request(...args)
   const tick = () => world.tick()
   const restart = () => world.restart()
+  let witnessed
   async function interrupt(ctx, action) {
     // This actor's pending work must neither block the crash nor reach the
     // reopened store, even if its continuation runs in the same Bun process.
@@ -67,6 +68,7 @@ async function simulate({ fault, site, run, after, op, resend }) {
     ctx.waitUntil(late)
     const stop = ctx.storage.interrupt(site, after, op)
     await assert.rejects(action, error => error === stop)
+    witnessed = fault === 'Full' ? `Full:${site}` : fault
     world = scope.use(world.crash())
     gate.resolve()
     await late
@@ -129,15 +131,18 @@ async function simulate({ fault, site, run, after, op, resend }) {
       assert.deepEqual(kv.get(site), {})
     }
     kv.put(site, original) // operator restores the known-good record
+    witnessed = fault
   } else if (fault === 'LegacyRows') {
     kv.delete(site)
     const task = kv.get('run:0')
     delete task.messageId // old rows rely on the durable assignment
     kv.put('run:0', task)
+    witnessed = fault
   } else if (fault === 'Downgrade') {
     // A pre-graph writer advanced the rows but left the old image behind.
     assert.notEqual(previous, kv.get(site))
     kv.put(site, previous)
+    witnessed = fault
   }
   await restart()
   assert.deepEqual(await request('state'), queued)
@@ -206,16 +211,20 @@ async function simulate({ fault, site, run, after, op, resend }) {
   assert.deepEqual(await request('state'), final)
   assert.deepEqual(await send(), final)
   assert.equal(await tick(), false)
-  return { trace, calls: upstream.calls, final, rows: rows(), run: runKV.list({ prefix: '' }) }
+  return { witnessed, trace, calls: upstream.calls, final, rows: rows(), run: runKV.list({ prefix: '' }) }
 }
 
-assert.deepEqual(plans.map(plan => plan.fault), [
-  'Full', 'CorruptImage', 'LegacyRows', 'Downgrade', 'BeforeOutput', 'AfterOutput',
+const recovered = []
+const replay = project('storage', seed)
+for (const [index, plan] of plans.entries()) {
+  console.log(`Replay: bun runtime/storage.sim.mjs ${seed}`, JSON.stringify(plan))
+  const result = await simulate(plan)
+  assert.deepEqual([replay[index], await simulate(replay[index])], [plan, result])
+  recovered.push(result.witnessed)
+}
+assert.deepEqual(recovered, [
+  'Full:client:storage', 'Full:ws:actor:1', 'Full:message:0', 'Full:run:0', 'Full:state',
+  'CorruptImage', 'LegacyRows', 'Downgrade', 'BeforeOutput', 'AfterOutput',
   'LegacyOutput', 'CorruptReceipt', 'AfterPublish', 'CorruptOutput', 'CorruptClient',
   'BeforeSubmit', 'AfterSubmit', 'AfterCleanup',
 ])
-assert.deepEqual(project('storage', seed), plans)
-for (const plan of plans) {
-  console.log(`Replay: bun runtime/storage.sim.mjs ${seed}`, JSON.stringify(plan))
-  assert.deepEqual(await simulate(plan), await simulate(plan))
-}

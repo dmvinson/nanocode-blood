@@ -1,13 +1,5 @@
 namespace relay.kernel
 
-@export("relay_mcp_execute")
-pub fn handle_mcp(cmd: i32, bots: i32, redirect: i32, key: i32) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
-    mcp_execute(cmd, mcp_strings(bots), text(redirect), text(key))
-}
-
-@export("relay_mcp_snapshot")
-pub fn handle_mcp_snapshot() -> i32 needs { Values, StorageRead, Environment } { mcp_snapshot() }
-
 @export("relay_mcp_transport")
 pub fn handle_transport(target: i32, request: i32) -> i32 needs { Values, Clock, Network, ActorState, Environment, Dispatch, Streams } {
     if !mcp_available(target) { return host_error("Unknown stdio server") }
@@ -20,22 +12,4 @@ pub fn handle_begin(target: i32, redirect: i32) -> i32 needs { Values, Clock, En
 pub fn handle_complete(pending: i32, callbackUrl: i32) -> i32 needs { Values, Clock, Network, Streams } {
     let .Some(flow) = mcp_decode<McpPending>(pending) else { return host_error("Invalid OAuth callback") }
     mcp_complete(flow, text(callbackUrl))
-}
-
-@export("relay_app_apply")
-pub fn handle_apply(state: i32, cmd: i32) -> i32 needs { Values, Entropy } {
-    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
-    let error = app_apply(mut records, cmd)
-    if !error.is_empty() { return host_error(error) }
-    Values.sync_assign(state, host_json(records))
-}
-@export("relay_allowed")
-pub fn handle_allowed(kind: i32, fixtures: i32) -> i32 needs { Values } { flag(allowed(text(kind), yes(fixtures)) is .Some(_)) }
-
-@export("relay_history_search")
-pub fn handle_search(state: i32, thread: i32, bot: i32, args: i32) -> i32 needs { Values } {
-    let .Some(records) = app_records(state) else { return host_error("Invalid plugin response") }
-    let context = conversation(records, text(thread), text(bot))
-    let turns = history_preview(state, context, text(thread))
-    hist_retrieve(turns, "history_search", args)
 }

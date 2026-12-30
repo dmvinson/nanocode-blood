@@ -1,0 +1,105 @@
+namespace nanocode
+
+test "workspace history: editing shared files across quota and CAS boundaries" (seed: u64, mut tape: std.Tape) {
+    let fs = WorkspaceFs.new(16, 64)
+    let model = Map.new<str, str>()
+    let cas = Map.new<str, str>()
+    let keys: Vec<str> = ["src/a", "src/b", "src/c", "src2/d"]
+    let aliases: Vec<str> = ["/src//./a", "src\\b", "src/./c", "//src2/d"]
+    let nul: Vec<u8> = [97u8, 0u8, 98u8]
+    let invalid: Vec<str> = ["", "../a", "src/../../a", "src\\..\\b", std.text.from_utf8_slice(nul.view_of()) ?? ""]
+    let values: Vec<str> = ["a\nfind\nfind", "0123456789abcdef", "0123456789abcdef!", "", "β-$seed", "find"]
+    let actions: Vec<str> = ["write", "write", "remove", "edit", "read", "stat", "list", "grep"]
+    for step in 0..80u64 {
+        let .Some(next) = WorkspaceFs.restore(fs.snapshot().view_of()) else { assert false }
+        assert next == fs
+        fs = move next
+        let index = if step < 5 { step % 4 } else { tape.pick(4) }
+        let key = keys[index]
+        let kind = if step < 5 { "write" } else { actions[tape.pick(actions.len())].clone() }
+        let c = VfsCommand.make(kind)
+        let bad = step >= 5 && tape.pick(5) == 0
+        c.path = if bad { invalid[tape.pick(invalid.len())].clone() } else { aliases[index].clone() }
+        c.prefix = if bad { "../src" } else { "/src/" }
+        c.pattern = "find"
+        c.old_text = "find"
+        let replacement = if step % 2 == 0 { "done" } else { "expanded-contents" }
+        c.new_text = replacement.clone()
+        c.content = if step < 4 { values[1].clone() } else if step == 4 { values[2].clone() } else { values[tape.pick(values.len())].clone() }
+        let old = model.get_cloned(key) ?? ""
+        let present = model.contains(key)
+        let ok = !bad
+        let reply = fs.apply(c)
+        if kind == "write" || kind == "edit" {
+            let body = c.content.clone()
+            if kind == "edit" {
+                ok = ok && old.len() <= 16 && old.ends_with("find")
+                body = if old == "find" { replacement.clone() } else if old == "a\ndone\nfind" { "a\ndone\n$replacement" } else { "a\n$replacement\nfind" }
+                if !bad && old.len() > 16 { assert reply.need_cas_get }
+            }
+            let used = body.len()
+            for j in 0..keys.len() {
+                if j != index { used += (model.get_cloned(keys[j]) ?? "").len() }
+            }
+            ok = ok && used <= 64
+            if ok {
+                assert reply.path == key && reply.size_bytes == body.len()
+                assert reply.need_cas_put == (body.len() > 16)
+                assert reply.digest_hex == std.enc.hex_32(std.hash.blake3(body))
+                if reply.need_cas_put {
+                    let upload = if kind == "edit" { reply.content.clone() } else { c.content.clone() }
+                    assert upload == body
+                    cas.insert(reply.digest_hex.clone(), move upload)
+                }
+                model.insert(key.clone(), move body)
+            }
+        } else if kind == "list" || kind == "grep" {
+            let paths: Vec<str> = Vec.new<str>()
+            let hits: Vec<str> = Vec.new<str>()
+            for j in 0..3u64 {
+                let p = keys[j]
+                let .Some(value) = model.get_view(p) else { continue }
+                paths.push(p.clone())
+                if value.len() > 16 { continue }
+                if value == "find" { hits.push("$p:1:find") }
+                if value == "a\nfind\nfind" { hits.push("$p:2:find") }
+                if value.ends_with("\nfind") { hits.push("$p:3:find") }
+            }
+            if ok && kind == "list" { assert reply.paths == paths }
+            if ok && kind == "grep" { assert reply.matches == hits }
+        } else {
+            ok = ok && present
+            if ok && kind == "remove" { let _ = model.remove(key) }
+            if ok { assert reply.path == key && reply.size_bytes == old.len() }
+        }
+        assert reply.ok == ok
+        let manifest = fs.apply(VfsCommand.make("manifest"))
+        assert manifest.ok && manifest.files.len() == model.len()
+        let unique = Set.new<str>()
+        let total: u64 = 0
+        let pos: u64 = 0
+        for j in 0..keys.len() {
+            let p = keys[j]
+            let .Some(value) = model.get_cloned(p) else { continue }
+            let file = manifest.files[pos]
+            assert file.path == p && file.size_bytes == value.len()
+            assert file.inlined == (value.len() <= 16)
+            let read = VfsCommand.make("read")
+            read.path = p.clone()
+            let r = fs.apply(read)
+            assert r.ok && r.digest_hex == file.digest_hex && r.digest_hex.len() == 64
+            assert r.need_cas_get == !file.inlined
+            if file.inlined {
+                let _ = unique.insert(value.clone())
+                assert r.content == value
+            } else {
+                assert r.content.is_empty() && !fs.inline_blobs.contains(r.digest_hex)
+                assert cas.get_cloned(r.digest_hex) == Option.Some(value.clone())
+            }
+            total += value.len()
+            pos += 1
+        }
+        assert manifest.size_bytes == total && fs.total_bytes == total
+        assert fs.inline_blobs.len() == unique.len()
+    }
+}

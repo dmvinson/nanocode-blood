@@ -15,8 +15,12 @@ test "draft authority and private recall" (seed: u64, mut t: std.Tape) {
     let pending = ""
     let approved = ""
     let sent = Set.new<str>()
-    let count = 0u64
+    let rejected = Set.new<str>()
+    let drafts = Vec.new<str>()
+    let returned = false
+    let steps = 0u64
     for _ in 0..64 {
+        let count = drafts.len()
         let kind = actions[t.pick(6)].clone()
         let text = if t.pick(2) == 0 { "A" } else { "B" }
         let id = if count > 0 && t.pick(2) == 0 { "send-${count - 1}" } else { "send-${t.pick(count + 1)}" }
@@ -30,10 +34,13 @@ test "draft authority and private recall" (seed: u64, mut t: std.Tape) {
             if draft != text { pending = ""; approved = ""; draft = text.clone() }
         } else if kind == "send.propose" {
             assert ok
-            if pending.is_empty() && approved.is_empty() { pending = "send-$count"; count += 1 }
+            if pending.is_empty() && approved.is_empty() { pending = "send-$count"; drafts.push(draft.clone()) }
         } else if kind == "approval.decide" {
             assert ok == (pending == id)
-            if ok { pending = ""; if allow { approved = id.clone() } }
+            if pending == id {
+                pending = ""
+                if allow { approved = id.clone() } else { let _ = rejected.insert(id.clone()) }
+            }
         } else if kind == "send.simulate" {
             assert ok == (approved == id || sent.contains(id))
             if approved == id { let _ = sent.insert(id.clone()); approved = "" }
@@ -42,14 +49,19 @@ test "draft authority and private recall" (seed: u64, mut t: std.Tape) {
             shared = kind == "memory.share"
         }
         assert r.note == draft
-        assert r.approvals.len() == count
-        for a in r.approvals {
-            assert (a.status == "sent") == sent.contains(a.id)
-            assert (a.status == "approved") == (a.id == approved)
-            assert (a.status == "pending") == (a.id == pending)
+        assert r.approvals.len() == drafts.len()
+        for i in 0..drafts.len() {
+            let key = "send-$i"
+            let status = if key == pending { "pending" } else if key == approved { "approved" }
+                else if sent.contains(key) { "sent" } else if rejected.contains(key) { "rejected" } else { "invalidated" }
+            if status == "invalidated" && drafts[i] == draft { returned = true }
+            assert r.approvals[i].id == key && r.approvals[i].status == status
+            assert r.approvals[i].text == "Simulated send from owner@relay.test to big-sur@relay.test\n\n${drafts[i]}"
         }
         assert recall(r, "group", "b").is_empty()
         assert recall(r, "b", "b").len() == (if shared { 1u64 } else { 0u64 })
         assert recall(r, "a", "a").len() == 1
+        steps += 1
     }
+    let _ = dbg("seed=$seed commands=$steps returned=$returned")
 }

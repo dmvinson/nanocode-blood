@@ -13,6 +13,8 @@ int main(void) {
     const char *cmd = "{\"kind\":\"prompt\",\"id\":\"c1\",\"text\":\"hello from C\",\"now_ms\":1000}";
     uint8_t out[65536];
     uint64_t needed = 0;
+    assert(nc_command(h, (const uint8_t *)cmd, strlen(cmd), out, 1, &needed) == -1);
+    assert(needed > 1 && needed < sizeof(out));
     assert(nc_command(h, (const uint8_t *)cmd, strlen(cmd), out, sizeof(out), &needed) == 0);
     out[needed < sizeof(out) ? needed : sizeof(out) - 1] = 0;
     assert(strstr((const char *)out, "\"kind\":\"http\"") != NULL);
@@ -29,7 +31,19 @@ int main(void) {
     assert(strstr((const char *)out, "\"turn_gate\":\"Pending\"") != NULL);
 
     uint64_t h2 = nc_restore(snap, snap_len);
-    assert(h2 != 0 && nc_close(h2) == 0);
+    assert(h2 != 0);
+    const char *completion = "{\"kind\":\"http\",\"op_id\":1,\"status\":200,\"now_ms\":1001,"
+        "\"body\":\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"ok\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"}";
+    uint64_t batch = 0, retry = 0;
+    assert(nc_complete(h2, (const uint8_t *)completion, strlen(completion), out, 1, &batch) == -1);
+    assert(batch > 2 && batch < sizeof(out));
+    assert(nc_poll(h2, out, batch - 1, &retry) == -1 && retry == batch);
+    assert(nc_poll(h2, out, batch, &retry) == 0 && retry == batch);
+    out[batch] = 0;
+    assert(strstr((const char *)out, "\"kind\":\"persist\"") != NULL);
+    assert(strstr((const char *)out, "\"kind\":\"done\"") != NULL);
+    assert(nc_poll(h2, out, sizeof(out), &retry) == 0 && retry == 2 && !memcmp(out, "[]", 2));
+    assert(nc_close(h2) == 0);
 
     const char *bcmd = "{\"kind\":\"post\",\"id\":\"t1\",\"title\":\"ship\",\"label\":\"core\"}";
     uint64_t blen = 0;
