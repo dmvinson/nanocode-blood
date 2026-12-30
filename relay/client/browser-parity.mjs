@@ -117,11 +117,13 @@ async function dispatch(op, { fields, command, effect, index, thread }) {
   }
   assert.deepEqual(body, expected, op)
   if (effect === 'send') {
+    // Copy and Quote are already present while the request is in flight.
+    const retryReady = `Array.from(document.querySelectorAll('#outbox .pending button')).some(b => b.textContent === 'Retry send')`
     await browser('reload')
     reply.resolve()
-    await browser('wait', '#outbox .pending button')
+    await browser('wait', '--fn', retryReady)
     assert.deepEqual(await submit('find', 'role', 'button', 'click', '--name', 'Retry send'), body)
-    await browser('wait', '#outbox .pending button')
+    await browser('wait', '--fn', retryReady)
     reply = undefined
     if (command.attachment) await browser('find', 'role', 'button', 'click', '--name', 'Dismiss')
     else assert.deepEqual(await submit('find', 'role', 'button', 'click', '--name', 'Retry send'), body)
