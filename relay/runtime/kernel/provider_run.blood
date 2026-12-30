@@ -37,6 +37,7 @@ priv struct ProviderRun {
     assignment: i32, signal: i32, events: i32, output: ProviderOutput,
     step: i32, content: str = "", updated: f64 = 0.0, stale: bool = false,
     escaped: str = "", escaped_step: str = "",
+    child: bool = false,
     reconnect: Option<Provider> = .None,
 }
 
@@ -60,6 +61,7 @@ priv fn run_cancel() -> i32 needs { Values, StorageWrite, ActorState, Schedule, 
     let controller = get(ActorState.sync_local(), "controller")
     if controller > 1 { let _ = Streams.sync_abort(controller) }
     save("done", flag(true))
+    drop_key("delegation")
     Schedule.wait_alarm_delete()
 }
 
@@ -118,6 +120,15 @@ priv fn provider_append(mut plain: str, mut escaped: str, value: str, raw: str) 
 }
 
 priv fn provider_delta(mut run: ProviderRun, value: str, pack: bool = false, utf16: i32 = 0) -> i32 needs { Values, Clock, Dispatch } {
+    if run.child {
+        if run.output.text.len() > 8192 { return 0 }
+        let room = 8192 - run.output.text.len()
+        if value.len() > room {
+            run.output.text.push(value[0..value.floor_char_boundary(room)])
+            run.output.text.push(" [truncated]")
+        } else { run.output.text.push(value) }
+        return 0
+    }
     if pack { run.output.pack = true } else {
         if !run.output.timing.first.is_some() { run.output.timing.first = .Some(now()) }
         let raw = if utf16 > 1 { json(utf16) } else { "" }

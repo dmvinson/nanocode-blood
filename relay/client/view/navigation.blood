@@ -23,7 +23,7 @@ priv struct NavItem { kind: str, title: str }
 @derive(std.Json)
 priv struct NavRequest {
     event: NavigationEvent, platform: str = "web", current: NavRoute = NavRoute {},
-    trail: Vec<NavRoute> = [], thread: str = "scout", target: str = "", key: str = "",
+    trail: Vec<NavRoute> = [], thread: str = "", target: str = "", key: str = "",
     kind: str = "", title: str = "", previous: Option<str>,
     query: str = "", queryIndex: str = "", find: str = "", rooms: Vec<NavRoom> = [], messages: Vec<NavMessage> = [], items: Vec<NavItem> = [],
 }
@@ -164,6 +164,8 @@ priv fn navigate(req: NavRequest) -> NavResult {
         .Tab => { if section == "chat" && req.target == "chat" { next.page = "inbox" } },
         .Back => {
             if !req.trail.is_empty() { next = req.trail[req.trail.len() - 1].clone() }
+            else if phone && req.current.page == "chat" { next.page = "inbox" }
+            else if phone && (req.current.page == "inbox" || req.current.page == "apps" || req.current.page == "settings") { return NavResult {} }
             else { next.page = if req.current.page == "new" { "inbox" } else { section.clone() } }
             key = next.connection.clone()
         },

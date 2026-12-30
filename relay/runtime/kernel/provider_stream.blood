@@ -16,11 +16,7 @@ priv fn provider_endpoint(account: Provider, token: str) -> (str, std.json.Value
     (move url, headers.finish())
 }
 
-priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, body: str) -> i32 needs { Values, Clock, Network, Dispatch, Streams } {
-    let label = provider_label(account)
-    let timeout = Clock.sync_timeout(int(120000))
-    let signal = Streams.sync_any(run.signal, timeout)
-    if yes(Streams.sync_aborted(signal)) { return host_error("Aborted") }
+priv fn provider_request(account: Provider, token: i32, body: str, signal: i32) -> (i32, i32) needs { Values } {
     let (url, headers) = provider_endpoint(account, text(token))
     let init = obj()
     setstr(init, "method", "POST")
@@ -28,7 +24,20 @@ priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: P
     put(init, "signal", signal)
     put(init, "headers", host_json(headers))
     setstr(init, "body", body)
-    let res = Network.wait_fetch(js(url), init)
+    (js(url), init)
+}
+
+priv fn provider_step(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, body: str) -> i32 needs { Values, Clock, Network, Dispatch, Streams } {
+    let timeout = Clock.sync_timeout(int(120000))
+    let signal = Streams.sync_any(run.signal, timeout)
+    if yes(Streams.sync_aborted(signal)) { return host_error("Aborted") }
+    let (url, init) = provider_request(account, token, body, signal)
+    let res = Network.wait_fetch(url, init)
+    provider_receive(mut run, mut reply, account, token, res, signal, timeout)
+}
+
+priv fn provider_receive(mut run: ProviderRun, mut reply: ProviderReply, account: Provider, token: i32, res: i32, signal: i32, timeout: i32) -> i32 needs { Values, Clock, Dispatch, Streams } {
+    let label = provider_label(account)
     if res < 0 {
         if yes(Streams.sync_aborted(timeout)) && !yes(Streams.sync_aborted(run.signal)) { return host_error("${label} request timed out") }
         if account == Provider.ChatGPT { return res }

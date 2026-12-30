@@ -115,7 +115,7 @@ test('Big Sur: handoff grants only a shortlist, never DM history or group recall
 })
 
 test('Bots get their own DM and no group inherits private facts', async () => {
-  const s = await initialState()
+  const s = await initialState(true)
   await applyCommand(s, { type: 'bot.create', name: 'Guide' })
   const botId = s.bots.at(-1).id
   await applyCommand(s, { type: 'memory.add', botId, text: 'Cabin code' })

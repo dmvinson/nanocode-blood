@@ -3,7 +3,7 @@ import { blood, inventory } from '../runtime/inventory.mjs'
 import { isDeepStrictEqual } from 'node:util'
 import { dlopen, suffix } from 'bun:ffi'
 import { bind, load, clientStep } from './web/view.mjs'
-import { check, host } from '../runtime/world-host.mjs'
+import { check, host, legacyHost } from '../runtime/world-host.mjs'
 import { exercise } from './commands.sim.mjs'
 import { oauth } from './oauth.sim.mjs'
 
@@ -92,7 +92,7 @@ const cases = Object.fromEntries([...commands].map(op => {
   return [op, input]
 }))
 {
-  using live = host({}, {}, [])
+  using live = legacyHost({}, {}, [])
   await live.drain()
   const state = await live.request('state')
   for (const [op, page] of Object.entries({ 'mcp.setup': 'connections', 'app.search': 'apps',

@@ -90,19 +90,35 @@ test('a launcher deployment wakes an idle client once and rollback preserves wor
   client.restart()
   assert.equal((await poll(restored.revision)).status, 204)
 
-  const live = setup({ fixtures: '0' })
+  const live = setup({ fixtures: '0', respond: () => stream('Hello!', null) })
   const fresh = await live.request()
   assert.deepEqual(fresh.launcher, { version: 1, tiles: [
     { target: 'connections', title: 'Connections' },
     { target: 'memory', title: 'Saved facts' },
     { target: 'approvals', title: 'Approvals' },
   ] })
-  assert.deepEqual(fresh.threads.map(t => t.id), ['scout', 'writer'])
-  for (const key of ['camps', 'expenses', 'pack', 'memories', 'approvals']) assert.deepEqual(fresh[key], [])
+  for (const key of ['bots', 'threads', 'camps', 'expenses', 'pack', 'memories', 'approvals']) assert.deepEqual(fresh[key], [])
+  const empty = view({ state: fresh, page: 'chat', thread: 'scout' })
+  assert.deepEqual(empty.inbox, [])
+  assert.deepEqual(empty.rows.map(row => row.target), ['new'])
+  const form = view({ state: fresh, page: 'new', thread: '' })
+  assert.deepEqual(form.rows.map(row => row.action.type), ['bot.create'])
+  const created = await live.request({ ...form.rows[0].action, name: 'Guide' })
+  const chat = view({ state: created, page: 'chat', thread: '' })
+  assert.equal(chat.inbox.find(row => row.selected).key, created.bots[0].id)
+  const send = { ...chat.rows.find(row => row.kind === 'compose').action, text: 'Hi', clientId: 'first' }
+  await live.request(send)
+  await live.workspace.alarm()
+  await live.latest().alarm()
+  const answered = await live.request()
+  assert.deepEqual(answered.messages.map(m => [m.author, m.text]), [['user', 'Hi'], [created.bots[0].id, 'Hello!']])
+  live.restart()
+  assert.deepEqual(await live.request(send), answered)
   for (const type of ['executor.read', 'trip.select', 'pack.create', 'expense.add', 'note.edit', 'send.propose', 'approval.decide', 'send.simulate']) {
     assert.deepEqual(await live.request({ type }, 'command', 400), { error: 'Invalid command' })
   }
 
+  await client.request({ type: 'bot.update', botId: 'scout', name: 'Custom', instructions: 'Keep me', model: 'gpt-5' })
   await client.request({ type: 'send.propose' })
   const group = await client.request({ type: 'message.send', threadId: 'big-sur', botId: 'scout', text: 'Keep this' })
   const upgraded = setup({ fixtures: '0', host: client.workspace.ctx })

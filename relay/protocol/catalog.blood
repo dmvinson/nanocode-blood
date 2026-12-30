@@ -1,0 +1,25 @@
+namespace relay.protocol
+
+@derive(std.Json)
+pub struct ModelChoice {
+    pub provider: str,
+    pub id: str,
+    pub title: str,
+}
+
+pub fn default_model() -> str { "gpt-6.3-astra" }
+
+// Offline suggestions, not an assertion of account access. Custom IDs remain valid.
+pub fn model_catalog() -> Vec<ModelChoice> {
+    [
+        ModelChoice { provider: "chatgpt", id: default_model(), title: "GPT-6.3 Astra" },
+        ModelChoice { provider: "chatgpt", id: "gpt-6.2-astra", title: "GPT-6.2 Astra" },
+        ModelChoice { provider: "chatgpt", id: "gpt-6.1-sol", title: "GPT-6.1 Sol" },
+        ModelChoice { provider: "chatgpt", id: "gpt-6.1-terra", title: "GPT-6.1 Terra" },
+        ModelChoice { provider: "zen", id: "glm-5.3", title: "GLM-5.3" },
+        ModelChoice { provider: "zen", id: "kimi-k3", title: "Kimi K3" },
+        ModelChoice { provider: "anthropic", id: "claude-sonnet-5-6", title: "Claude Sonnet 5.6" },
+        ModelChoice { provider: "anthropic", id: "claude-sonnet-5-5", title: "Claude Sonnet 5.5" },
+        ModelChoice { provider: "anthropic", id: "claude-haiku-5-5", title: "Claude Haiku 5.5" },
+    ]
+}

@@ -20,7 +20,7 @@ let view,
   state,
   idle = false,
   page,
-  thread = 'scout',
+  thread = '',
   busy = false,
   signedOut = false,
   chatGPTConnected = false,
@@ -107,7 +107,7 @@ function profile(bot) {
     label.append(field)
     editor.append(label)
   }
-  modelFields(editor, draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' }))
+  modelFields(editor, draft ?? clientStep('forms', { event: 'model', model: bot.model ?? '' }), node)
   editor.oninput = () => drafts.set(key, Object.fromEntries(new FormData(editor)))
   editor.onsubmit = async (event) => {
     event.preventDefault()
@@ -132,27 +132,92 @@ function profile(bot) {
   return node
 }
 
-function modelFields(editor, saved) {
+function modelFields(editor, saved, profile) {
   editor.append($('#modelSettings').content.cloneNode(true))
   const { provider, model } = editor.elements
+  const row = editor.querySelector('.modelRow')
+  const dialog = editor.querySelector('.modelPicker')
+  const search = dialog.querySelector('input')
+  const list = dialog.querySelector('.choices')
+  let listing = '', pending
   provider.value = saved.provider
   model.value = saved.model
-  function selectModels() {
-    const fields = clientStep('forms', { event: 'model', provider: provider.value })
-    const id = provider.value.slice(0, -1) || 'chatgpt'
-    const list = $(`#${id}-models`)
-    model.setAttribute('list', list.id)
-    model.required = fields.required
-    model.maxLength = fields.limit
-    model.placeholder = model.required ? `e.g. ${list.options[0].value}` : 'Default model'
-  }
-  selectModels()
-  provider.onchange = () => {
-    model.value = ''
-    selectModels()
+  function choose(id) {
+    model.value = id
+    dialog.close()
+    renderModels()
     editor.oninput()
   }
-  editor.onreset = () => queueMicrotask(selectModels)
+  function renderModels() {
+    const fields = clientStep('forms', { event: 'model', provider: provider.value, model: model.value,
+      query: search.value, listing, loading: !!pending })
+    row.querySelector('span').textContent = fields.title
+    dialog.querySelector('strong').textContent = provider.selectedOptions[0].text
+    list.replaceChildren()
+    if (fields.follow) {
+      const follow = el('button', 'follow', 'Follow default')
+      follow.type = 'button'
+      follow.append(el('small', '', fields.follow))
+      follow.ariaPressed = String(model.value === '')
+      follow.onclick = () => choose('')
+      list.append(follow)
+    }
+    list.append(el('p', '', fields.source))
+    for (const choice of fields.choices ?? []) {
+      const button = el('button', '', choice.title)
+      button.type = 'button'
+      button.ariaPressed = String(choice.id === model.value)
+      button.onclick = () => choose(choice.id)
+      list.append(button)
+    }
+    if (fields.notice) list.append(el('p', '', fields.notice))
+    search.onkeydown = event => {
+      if (event.key !== 'Enter' || event.isComposing) return
+      event.preventDefault()
+      if (fields.submitID != null) choose(fields.submitID)
+    }
+    return fields
+  }
+  renderModels()
+  if (profile) profile.ontoggle = () => {
+    if (profile.open && renderModels().resolveTitle) discover()
+  }
+  row.onclick = () => {
+    search.value = ''
+    dialog.showModal()
+    discover()
+  }
+  async function discover() {
+    pending?.abort()
+    listing = ''
+    const request = pending = new AbortController()
+    const { modelsPath } = renderModels()
+    let data = ''
+    try {
+      const response = await fetch(modelsPath, { cache: 'no-store', redirect: 'error', signal: request.signal })
+      if (response.ok) data = await response.text()
+    } catch { /* Blood shows offline suggestions. */ }
+    if (pending !== request || !dialog.isConnected) return
+    pending = undefined
+    listing = data
+    renderModels()
+  }
+  dialog.onclose = () => { if (!dialog.open) { pending?.abort(); pending = undefined } }
+  dialog.querySelector('button').onclick = () => dialog.close()
+  search.oninput = event => {
+    event.stopPropagation()
+    renderModels()
+  }
+  provider.onchange = () => {
+    pending?.abort()
+    pending = undefined
+    listing = ''
+    model.value = ''
+    search.value = ''
+    renderModels()
+    editor.oninput()
+  }
+  editor.onreset = () => queueMicrotask(() => { model.value = ''; renderModels() })
 }
 
 function form(row, bots) {
@@ -487,6 +552,7 @@ function render(trace) {
   idle = false
   try {
     screen = view({ state, thread, chatGPTConnected, ...nav.route })
+    thread = screen.inbox.find(room => room.selected)?.key ?? ''
   } finally {
     record('Blood render', start, screen ? 'ok' : 'failed', trace)
   }
@@ -496,22 +562,24 @@ function render(trace) {
   if (nav.clearFind) $('#find').value = ''
   if (changed) scroll.scrollTop = 0
   lastRoute = hash
+  const chatHref = thread === nav.thread ? nav.href : clientStep('navigation', { event: 'open', target: 'chat', thread }).href
   if (nav.showSettings) {
-    history.replaceState(null, '', nav.href)
+    history.replaceState(null, '', chatHref)
     lastRoute = location.hash.slice(1)
     preferences.showModal()
   }
   $('main').hidden = false
   $('main').className = (library ? 'library ' : '') + page
+  $('main').classList.toggle('firstBot', !screen.bots.length)
   $('#apps').ariaCurrent = String(library)
   $('#messages').ariaCurrent = String(chat)
-  $('#messages').href = nav.href
+  $('#messages').href = chatHref
   $('#approvals').textContent = 'Approvals' + (screen.pending ? ` (${screen.pending})` : '')
   $('#settings').textContent = screen.pending ? `Settings (${screen.pending})` : 'Settings'
   $('#back').href = nav.back
   $('h1').textContent = screen.title
   $('#find').hidden = page !== 'apps'
-  $('#profiles').hidden = page !== 'new'
+  $('#profiles').hidden = page !== 'new' || !screen.bots.length
   if (page === 'new')
     sync(
       $('#profiles div'),

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { check, host } from './world-host.mjs'
+import { check, legacyHost } from './world-host.mjs'
 import { clientStep, load, syncDecision } from '../client/web/view.mjs'
 import { submit } from '../client/commands.sim.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
@@ -76,7 +76,7 @@ export function peer(name, trace) {
   }
 }
 
-export async function run(seed, faults, observe, createHost = host) {
+export async function run(seed, faults, observe, createHost = legacyHost) {
   const plan = schedule(seed, faults)
   const { inject: fault, account } = plan
   const upstream = syntheticUpstream(account)

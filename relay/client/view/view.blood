@@ -43,7 +43,8 @@ priv fn render(req: Request) -> Screen {
     let s = req.state
     let demo = s.mcp.fixtures
     let page = req.page
-    let tid = req.thread
+    let tid = if s.threads.any({ room => room.id == req.thread }) { req.thread.clone() }
+        else if s.threads.is_empty() { "" } else { s.threads[0].id.clone() }
     let v = Screen { title: "Messages", inbox: Vec.new<Row>(), rows: Vec.new<Row>(), bots: s.bots.clone(), pending: 0 }
     for i in 0..s.runs.len() {
         let status = s.runs[i].status
@@ -63,11 +64,15 @@ priv fn render(req: Request) -> Screen {
     } else if page == "approvals" {
         approvals(mut v, s)
     } else if page == "new" {
-        v.title = "New conversation"
+        v.title = if s.bots.is_empty() { "Create your first bot" } else { "New conversation" }
         v.rows.push(Row { kind: "input", title: "Bot name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateBot) } })
-        v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateGroup) } })
+        if !s.bots.is_empty() {
+            v.rows.push(Row { kind: "group", title: "Group name", field: "name", action: Action { op: .Some(relay.protocol.RowCommand.CreateGroup) } })
+        }
     } else if page == "memory" {
         memories(mut v, s)
+    } else if s.bots.is_empty() {
+        v.rows.push(Row { kind: "link", title: "Create your first bot", detail: "Choose a name and model to start chatting.", target: "new" })
     } else {
         chat(mut v, s, tid, req.chatGPTConnected)
     }

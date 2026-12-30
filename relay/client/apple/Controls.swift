@@ -1,6 +1,42 @@
 import XCTest
 
 final class Controls: XCTestCase {
+  #if os(iOS)
+    @MainActor func testEdgeBack() {
+      let app = XCUIApplication()
+      app.launchEnvironment["RELAY_CASE"] = "chat.media"
+      app.launch()
+      let chat = app.buttons["All conversations"]
+      XCTAssertTrue(chat.waitForExistence(timeout: 5))
+      func drag(_ start: CGFloat, _ end: CGFloat, toY: CGFloat = 0.45) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.45)).press(
+          forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: end, dy: toY)))
+      }
+      drag(0.01, 0.30, toY: 0.8)
+      XCTAssertTrue(chat.exists)
+      let composer = app.textFields.firstMatch
+      composer.tap()
+      composer.typeText("Keep draft")
+      let draft = composer.value as? String
+      drag(0.01, 0.10)
+      XCTAssertTrue(chat.exists)
+      drag(0.3, 0.9)
+      XCTAssertTrue(chat.exists)
+      drag(0.01, 0.8)
+      let inbox = app.textFields["chat.search"]
+      guard inbox.waitForExistence(timeout: 3) else { return XCTFail(app.debugDescription) }
+      drag(0.01, 0.8)
+      XCTAssertTrue(inbox.exists)
+      app.buttons["New conversation"].tap()
+      XCTAssertTrue(app.buttons["Back"].waitForExistence(timeout: 3))
+      drag(0.01, 0.8)
+      XCTAssertTrue(inbox.waitForExistence(timeout: 3))
+      app.buttons.matching(NSPredicate(format: "label CONTAINS 'Keep draft'")).firstMatch.tap()
+      XCTAssertTrue(chat.waitForExistence(timeout: 3))
+      XCTAssertEqual(composer.value as? String, draft)
+    }
+  #endif
+
   @MainActor func testRenderedActions() throws {
     let url = Bundle(for: Self.self).url(forResource: "controls", withExtension: "json")!
     let cases = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: [String: Any]]

@@ -59,12 +59,31 @@ priv fn workspace_claim(a: i32) -> i32 needs { Values, Clock, Entropy, Sockets, 
         ws_run_commit(mut edit, i.to_i32(), .Revoked)
         return 1
     }
+    let .Some(b) = edit.records.bots.find_index { bot => bot.id == bot_id } else { return host_error("Missing bot") }
+    let room = ws_thread(edit.records, thread)
+    let private_dm = relay.domain.private_thread(room)
+    let addressed = if private_dm { room.name.clone() } else { edit.records.bots[b].name.clone() }
+    if delegation_prompt(field(message, "text"), addressed) is .Some(prompt) {
+        // Do not move history, grants or file bytes across the actor boundary.
+        let allowed = member && thread == bot_id && private_dm
+            && field(message, "author") == "user" && saved <= 1 && get(message, "attachment") <= 1
+        let input = obj()
+        put(input, "delegate", flag(allowed))
+        put(input, "explicit", flag(prompt.explicit))
+        put(input, "names", host_json(prompt.names))
+        setstr(input, "prompt", prompt.task)
+        setstr(input, "bot", edit.records.bots[b].name)
+        setstr(input, "model", edit.records.bots[b].model)
+        edit.runs[i].memoryIds = .None
+        edit.runs[i].text = .Some("")
+        ws_run_commit(mut edit, i.to_i32(), .Start)
+        return input
+    }
     edit.runs[i].memoryIds = .Some(context.grants.clone())
     let source = history_source(move history_messages(messages), member, thread, origin, context.grants, .None)
     let .Some(rows) = history_rows(source, history_names(edit.records)) else { return host_error("Cannot cover history") }
     edit.runs[i].text = .Some("")
     ws_run_commit(mut edit, i.to_i32(), .Start)
-    let .Some(b) = edit.records.bots.find_index { bot => bot.id == bot_id } else { return host_error("Missing bot") }
     let bot = edit.records.bots[b]
     // Group membership does not confer private tool grants.
     let tools = if thread == bot_id { ws_tools(bot_id, mcp_records<McpConnection>("mcp:connection:")) } else { Vec.new<ClaimTool>() }

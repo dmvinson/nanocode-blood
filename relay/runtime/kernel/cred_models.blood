@@ -1,0 +1,77 @@
+namespace relay.kernel
+
+// Only expose models supported by the selected inference transport. In
+// particular, Zen's public catalog also includes OpenCode-only free models,
+// media endpoints and models that require the Messages or Responses API.
+priv fn listed_model(account: Provider, item: std.json.Value) -> Option<relay.protocol.ModelChoice> {
+    match account {
+        .ChatGPT => { if string_field(item, "visibility") != "list" { return .None } },
+        .Claude => {
+            let lifecycle = string_field(item, "lifecycle")
+            if lifecycle != "" && lifecycle != "active" { return .None }
+        },
+        .Zen => {
+            let api = member(member(item, "api"), "chat-completions")
+            let tools = member(member(item, "capabilities"), "tools")
+            let input = member(member(member(item, "cost"), "text"), "input")
+            if string_field(item, "type") != "chat" || string_field(api, "base_url") != "https://opencode.ai/inference/openai/v1" ||
+                !(member(tools, "supported").as_bool() ?? false) || (member(input, "price").as_f64() ?? 0.0) <= 0.0 { return .None }
+        },
+    }
+    let id = string_field(item, if account == Provider.ChatGPT { "slug" } else { "id" })
+    let title = string_field(item, if account == Provider.Zen { "name" } else { "display_name" })
+    let provider = provider_id(account)
+    let raw = if account == Provider.ChatGPT { id.clone() } else { "$provider:$id" }
+    if raw.len() > 128 || id.contains(":") || relay.protocol.dispatch_model(raw) is .None { return .None }
+    .Some(relay.protocol.ModelChoice { provider: move provider, id: id.clone(),
+        title: if cred_nonblank(title) && title.len() <= 256 { move title } else { move id } })
+}
+
+priv fn cred_models(account: Provider) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Schedule, Streams } {
+    let session = get(ActorState.sync_local(), "session")
+    let provider = js(provider_id(account))
+    let key = if account == Provider.ChatGPT { credentials_access() } else { credentials_key(provider) }
+    let failed = "Model list unavailable"
+    if key <= 1 { return cred_error(503, failed) }
+    let url = match account {
+        .ChatGPT => "https://api.openai.com/v1/models",
+        .Claude => "https://api.anthropic.com/v1/models?limit=100",
+        .Zen => "https://opencode.ai/inference/v1/models",
+    }
+    let (_, headers) = provider_endpoint(account, text(key))
+    let init = obj()
+    let auth = host_json(headers)
+    setstr(auth, "accept", "application/json")
+    put(init, "headers", auth)
+    setstr(init, "method", "GET")
+    setstr(init, "redirect", "error")
+    put(init, "signal", Clock.sync_timeout(int(10000)))
+    let models: Vec<relay.protocol.ModelChoice> = []
+    let ids: Vec<str> = []
+    let next = url.clone()
+    for _ in 0..10 {
+        let response = Network.wait_fetch(js(next), init)
+        if response < 0 || !yes(Values.sync_prop(response, js("ok"))) { return cred_error(502, failed) }
+        let raw = limited_text(response, 4194304)
+        // A disconnect, replacement or fresh sign-in invalidates in-flight pages.
+        let current = if account == Provider.ChatGPT { yes(Values.sync_same(session, get(ActorState.sync_local(), "session"))) }
+            else { yes(Values.sync_same(key, credentials_key(provider))) }
+        if !current { return cred_error(409, failed) }
+        if raw <= 1 { return cred_error(502, failed) }
+        let .Some(page) = cred_decode<std.json.Value>(text(raw)) else { return cred_error(502, failed) }
+        let .List { items } = member(page, if account == Provider.ChatGPT { "models" } else { "data" }) else { return cred_error(502, failed) }
+        for index in 0..items.len() {
+            let .Some(model) = listed_model(account, items[index]) else { continue }
+            if ids.contains(model.id) { continue }
+            ids.push(model.id.clone())
+            models.push(move model)
+        }
+        if account != Provider.Claude || !(member(page, "has_more").as_bool() ?? false) { return cred_reply(models) }
+        let cursor = string_field(page, "last_id")
+        if cursor.is_empty() { break }
+        let params = obj()
+        setstr(params, "after_id", cursor)
+        next = "$url&${text(Values.sync_encodeForm(params))}"
+    }
+    cred_error(502, failed)
+}

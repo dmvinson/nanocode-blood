@@ -77,11 +77,12 @@ priv fn run_alarm() -> i32 needs { Values, Clock, Network, StorageRead, StorageW
             let input = rpc("WORKSPACES", "owner", "claim", [a])
             if input < 0 { return input }
             if !yes(input) || yes(kv("done")) { return Schedule.wait_alarm_delete() }
-            let .Generated { wire } = provider_stream(input, Streams.sync_signal(controller), a, 0) else { return Schedule.wait_alarm_delete() }
+            let .Generated { wire } = generate_reply(input, Streams.sync_signal(controller), a) else { return Schedule.wait_alarm_delete() }
             if yes(kv("done")) { return Schedule.wait_alarm_delete() }
             let record = graph.settle(pos, state, ProviderReceipt.Generated)
             let packed = atoms.pack(record)
             save("output", parse(wire))
+            drop_key("delegation")
             output = .Some(wire.clone())
             save("provider.receipt", js(std.enc.base64_str(packed.view_of(), std.enc.Base64.Standard)))
         } else if pos.port == "publish" {

@@ -148,6 +148,7 @@ priv fn cred_session(generation: i32) -> Option<CredSession> needs { Values } {
 }
 priv fn cred_clear() needs { Values, StorageWrite, ActorState } {
     if yes(ActorState.sync_isLocal()) { drop_key("local-session") }
+    drop_key("verifier")
     put(ActorState.sync_local(), "session", 0)
 }
 priv fn cred_save(generation: i32, session: CredSession) needs { Values, StorageWrite, ActorState } {
@@ -197,6 +198,12 @@ priv fn cred_refresh(generation: i32, mut session: CredSession) -> i32 needs { V
 priv fn credentials_access() -> i32 needs { Values, Clock, Identity, Network, StorageWrite, ActorState, Schedule, Streams } {
     let generation = get(ActorState.sync_local(), "session")
     let .Some(session) = cred_session(generation) else { return 1 }
+    // Only the device can receive a replacement. A background RPC must
+    // never spend the refresh token behind the Keychain's back.
+    if yes(get(generation, "device")) {
+        if session.verification is .Some(_) || session.grant.expires <= now() { return 1 }
+        return js(session.grant.access)
+    }
     if session.verification is .None && session.grant.expires > now() + 180000.0 { return js(session.grant.access) }
     let active = get(generation, "refreshing")
     if yes(active) { return Schedule.wait_settle(get(active, "promise")) }

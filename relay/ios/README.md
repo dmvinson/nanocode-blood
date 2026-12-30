@@ -29,12 +29,16 @@ Use an Access method that works in an embedded browser, such as email one-time P
 Some identity providers block embedded sign-in. Use a dedicated hostname with a
 Secure `CF_Authorization` cookie scoped to that host and `/`.
 
-Relay opens Cloudflare Access for `relay-private.dmvinson326.workers.dev` on first launch.
-Enter your email and the one-time PIN. After canceling or disconnecting, tap Sign in to retry.
-Check the browser hostname before entering credentials. When Access returns to the
-workspace root, Relay saves the workspace cookie in the device-only Keychain. It restores
-the session across launches until expiry, server rejection or Disconnect. It never saves
-the PIN. Add MCP servers in Settings → Connections. OAuth opens a system consent
+Set `workspace` and `accessTeam` together in `Workspace.swift` for your deployment.
+Relay opens Cloudflare Access on first launch. Check the browser hostname before
+entering your email and one-time PIN. Relay verifies owner access before showing drafts.
+It saves the workspace and team authorization cookies in the device Keychain, never
+the PIN. Only the isolated sign-in browser receives the team cookie. When the workspace
+cookie expires, Cloudflare can renew it if the team session and policy still allow it.
+Otherwise Cloudflare may require another sign-in. A failed network check keeps your
+login and drafts for retry. Sign out removes both cookies and clears drafts on this device.
+
+Add MCP servers in Settings → Connections. OAuth opens a system consent
 sheet and returns to Relay. Cloudflare Access may ask you to sign in again in
 that sheet because the app's Keychain session is separate from Safari's.
 

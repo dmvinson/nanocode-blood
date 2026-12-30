@@ -1,8 +1,12 @@
 import { clock } from './clock.mjs'
-import { context, simulation } from './simulation.mjs'
+import { context, legacyInbox, simulation } from './simulation.mjs'
 
 export function check(ok, invariant) {
   if (!ok) throw Object.assign(new Error(invariant), { code: 'INVARIANT' })
+}
+
+export function legacyHost(upstream, fault, trace, overrides, saved = { inbox: legacyInbox(), runs: new Map() }) {
+  return host(upstream, fault, trace, overrides, saved)
 }
 
 export function host(upstream, fault, trace, overrides = {}, saved) {

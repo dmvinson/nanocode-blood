@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { blood, inventory } from './inventory.mjs'
-import { check, host } from './world-host.mjs'
+import { check, legacyHost } from './world-host.mjs'
 import { rejects } from 'node:assert/strict'
 import { run, schedule } from './world.mjs'
 
@@ -18,7 +18,7 @@ check(masked.coverage.requested.includes('lostWriteReply') && !masked.coverage.e
 
 // Break each injector independently without changing the Blood request.
 for (const [name, change] of [['delay', { delayMs: 0 }], ['reorder', { reorder: false }]]) {
-  const broken = (upstream, inject, trace) => host(upstream, { ...inject, ...change }, trace)
+  const broken = (upstream, inject, trace) => legacyHost(upstream, { ...inject, ...change }, trace)
   await rejects(run(seed, [{ site: 'jitter', variant: 9 }], undefined, broken),
     { code: 'INVARIANT', message: `Missing fault witness: ${name}` })
 }

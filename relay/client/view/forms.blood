@@ -60,6 +60,7 @@ priv struct FormsFields {
 @derive(std.Json)
 priv struct FormsInput {
     event: FormsEvent, kind: str = "", action: Action = Action {},
+    query: str = "", listing: str = "", loading: bool = false,
     text: str = "", detail: str = "", amount: str = "", attachment: bool = false,
     provider: str = "", model: str = "", instructions: str = "",
     recipients: Vec<str> = Vec.new<str>(), recipient: str = "",
@@ -72,11 +73,21 @@ priv struct FormsInput {
 }
 
 @derive(std.Json)
+priv struct ModelChoice { id: str, title: str }
+
+@derive(std.Json)
 priv struct FormsResult {
     effect: FormsCapability = FormsCapability.None, notice: str = "", ready: bool = false,
     @std.Json(omit_empty: true) command: Option<Action> = Option.None,
     recipient: str = "", members: Vec<str> = Vec.new<str>(),
-    provider: str = "", model: str = "", required: bool = false, limit: u64 = 128,
+    provider: str = "", model: str = "",
+    @std.Json(omit_empty: true) submitID: Option<str> = .None,
+    @std.Json(omit_empty: true) choices: Vec<ModelChoice> = [],
+    @std.Json(omit_empty: true) modelsPath: str = "",
+    resolveTitle: bool = false,
+    @std.Json(omit_empty: true) source: str = "",
+    @std.Json(omit_empty: true) follow: str = "",
+    @std.Json(omit_empty: true) title: str = "",
     clear: bool = false, retire: bool = false, reset: bool = false, open: str = "",
 }
 
@@ -90,6 +101,57 @@ priv fn forms_model(provider: str, id: str) -> bool {
         if i == 0 || (b != 46u8 && b != 45u8 && b != 95u8) { return false }
     }
     true
+}
+
+// The empty ID follows the default; choosing that model explicitly pins its ID.
+priv fn model_choices(mut result: FormsResult, req: FormsInput) {
+    let provider = match result.provider { "" => "chatgpt", "zen:" => "zen", "anthropic:" => "anthropic", _ => { return } }
+    result.modelsPath = "/api/credential/models/$provider"
+    let listing: Option<Vec<relay.protocol.ModelChoice>> = try {
+        Option.Some(std.json.decode<Vec<relay.protocol.ModelChoice>>(req.listing)?)
+    } catch { std.json.Bad { .. } => Option.None }
+    let bundled = relay.protocol.model_catalog()
+    let options = match listing {
+        .Some(items) => { result.source = "Account models"; items },
+        .None => {
+            result.source = if req.loading { "Loading account models…" } else { "Offline suggestions · Access may vary" }
+            if req.loading { Vec.new<relay.protocol.ModelChoice>() } else { bundled.clone() }
+        },
+    }
+    let id = clientTrim(req.query)
+    let search = std.text.lower(id)
+    let custom = !id.is_empty() && forms_model(result.provider, id)
+    result.title = if result.model.is_empty() { "Choose model" } else { result.model.clone() }
+    let inherited = relay.protocol.default_model()
+    for item in bundled {
+        if item.provider != provider { continue }
+        if item.id == inherited { inherited = item.title.clone() }
+        if item.id == result.model { result.title = item.title.clone() }
+    }
+    let known = false
+    for option in options {
+        if option.provider != provider { continue }
+        if option.id == relay.protocol.default_model() { inherited = option.title.clone() }
+        if option.id == result.model { result.title = option.title.clone(); known = true }
+        if option.id == id { custom = false }
+        if std.text.lower(option.id).contains(search) || std.text.lower(option.title).contains(search) {
+            result.choices.push(ModelChoice { id: option.id.clone(), title: option.title.clone() })
+        }
+    }
+    if result.provider == "" {
+        if result.model.is_empty() { result.title = "$inherited · Default" }
+        if search.is_empty() { result.follow = inherited.clone() }
+    }
+    result.resolveTitle = !known && !result.model.is_empty() && req.listing.is_empty() && !req.loading
+    if !known && !result.model.is_empty() && std.text.lower(result.model).contains(search) {
+        result.choices.push(ModelChoice { id: result.model.clone(), title: "${result.title} · Current" })
+        if result.model == id { custom = false }
+    }
+    if custom { result.choices.push(ModelChoice { id: id.clone(), title: "Use custom ID: $id" }) }
+    if !search.is_empty() && result.choices.len() == 1 { result.submitID = .Some(result.choices[0].id.clone()) }
+    if result.choices.is_empty() && !req.loading {
+        result.notice = if search.is_empty() { "No compatible models listed. Enter a custom ID." } else { "No matches. Enter a model ID without spaces or a provider prefix." }
+    }
 }
 
 priv fn forms_step(req: FormsInput) -> FormsResult {
@@ -115,8 +177,7 @@ priv fn forms_step(req: FormsInput) -> FormsResult {
         let prefix = if req.model.starts_with("anthropic:") { "anthropic:" } else if req.model.starts_with("zen:") { "zen:" } else { "" }
         result.provider = if req.provider == "" { prefix.clone() } else { req.provider.clone() }
         result.model = req.model[prefix.len()..req.model.len()].clone()
-        result.required = result.provider != ""
-        if result.provider.len() <= 128 { result.limit = 128 - result.provider.len() }
+        model_choices(mut result, req)
         return move result
     }
     if req.recipients.contains(req.recipient) { result.recipient = req.recipient.clone() }

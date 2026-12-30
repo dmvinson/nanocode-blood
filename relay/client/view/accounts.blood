@@ -30,6 +30,7 @@ priv enum AccountsCapability {
 
 @derive(Copy, Eq, std.Json)
 priv enum AccountsEvent {
+    @std.Json(rename: "device") Device,
     @std.Json(rename: "restore") Restore,
     @std.Json(rename: "session") Session,
     @std.Json(rename: "workspace") Workspace,
@@ -61,7 +62,7 @@ priv enum AccountsAction {
 priv struct AccountInput {
     event: AccountsEvent, action: Option<AccountsAction>, provider: str = "", status: i32 = 0,
     apple: bool = false, connected: bool = false, zen: bool = false, anthropic: bool = false,
-    local: bool = false, editing: bool = false, present: bool = false, revoked: Option<bool>,
+    local: bool = false, recover: bool = false, editing: bool = false, present: bool = false, revoked: Option<bool>,
     secure: bool = false, trusted: bool = false, matches: bool = false, active: bool = false,
     popup: bool = false, offline: bool = false, get: bool = false, json: bool = false,
     now: i64 = 0, expires: Option<i64>, transport: str = "", auth: str = "",
@@ -84,21 +85,38 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
     let chatGPT = req.provider == ""
     let plan = AccountPlan { effect: AccountsCapability.Reject }
     match req.event {
+        .Device => {
+            if !req.apple { return move plan }
+            if req.status == 409 || req.signedOut { return AccountPlan { effect: AccountsCapability.Clear } }
+            if req.status == 0 && req.present {
+                return AccountPlan { effect: AccountsCapability.Request, path: "/api/credential/restore", method: "POST" }
+            }
+            if (req.status == 200 || req.status == 202) && req.present {
+                return AccountPlan { effect: AccountsCapability.Persist }
+            }
+            return AccountPlan { effect: AccountsCapability.Ignore }
+        },
         .Restore => {
-            if req.expires is .Some(end) && end <= req.now { return AccountPlan { effect: AccountsCapability.Clear } }
+            if req.offline { return AccountPlan { effect: AccountsCapability.Wait, message: "Can’t verify workspace access. Try again when connected and unlocked." } }
+            if req.expires is .Some(end) && end <= req.now { return AccountPlan { effect: AccountsCapability.Browser } }
             return AccountPlan { effect: if req.present { AccountsCapability.Resume } else { AccountsCapability.Browser } }
         },
         .Session => {
-            let denied = (req.status >= 300 && req.status < 400) || req.status == 401 ||
-                (req.status == 403 && (req.get || !req.json))
-            return AccountPlan { effect: if denied { AccountsCapability.Expire } else { AccountsCapability.Continue } }
+            if req.trusted && (req.status == 301 || req.status == 302 || req.status == 303 || req.status == 307 || req.status == 308) {
+                return AccountPlan { effect: AccountsCapability.Expire }
+            }
+            if req.status == 401 || (req.status == 403 && (req.active || req.get || !req.json)) {
+                if req.active { return AccountPlan { effect: AccountsCapability.Expire } }
+                return AccountPlan { effect: AccountsCapability.Request, path: "/api/credential", method: "GET" }
+            }
+            return AccountPlan { effect: AccountsCapability.Continue }
         },
         .Workspace => {
             match req.action {
                 .Some(.Start) => { plan.effect = AccountsCapability.Browser },
                 .Some(.Cancel) => { plan.effect = AccountsCapability.Idle },
                 .Some(.Logout) => { plan.effect = AccountsCapability.Discard; plan.path = "/cdn-cgi/access/logout" },
-                .Some(.Expire) => { plan.effect = AccountsCapability.Idle; plan.message = "Your session ended. Sign in again." },
+                .Some(.Expire) => { plan.effect = AccountsCapability.Browser },
                 .Some(.Finish) => {
                     plan.effect = if !req.active { AccountsCapability.Ignore } else if req.present { AccountsCapability.Persist } else { AccountsCapability.Idle }
                     if plan.effect == AccountsCapability.Idle {
@@ -133,7 +151,11 @@ priv fn accounts(req: AccountInput) -> AccountPlan {
             plan.edit = !chatGPT && req.editing
             plan.save = plan.edit && req.present
             plan.showDisconnect = req.connected && !plan.edit
-            if chatGPT { plan.retention = if req.local { "Your local host saves this login on disk." } else { "Sign in again if the workspace restarts." } }
+            if chatGPT { plan.retention = if req.local { "Your local host saves this login on disk." }
+                else if !req.apple { "Sign in again if the workspace restarts." }
+                else if req.connected { "" }
+                else if req.recover { "Open Relay on the iPhone or Mac where you signed in to ChatGPT." }
+                else { "Connect ChatGPT to sign in on this device." } }
             return move plan
         },
         .Credential => {

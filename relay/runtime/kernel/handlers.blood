@@ -31,7 +31,7 @@ pub fn handle_run() -> i32 needs { Values, Clock, Network, StorageRead, StorageW
 @export("relay_credentials_init")
 pub fn handle_init() -> i32 needs { Values, StorageRead, StorageWrite, ActorState } { credentials_init() }
 @export("relay_credentials_fetch")
-pub fn handle_credentials(request: i32) -> i32 needs { Values, Clock, Entropy, Network, StorageRead, StorageWrite, ActorState, Dispatch, Streams } { credentials_fetch(request) }
+pub fn handle_credentials(request: i32) -> i32 needs { Values, Clock, Entropy, Identity, Network, StorageRead, StorageWrite, ActorState, Dispatch, Schedule, Streams } { credentials_fetch(request) }
 @export("callback")
 pub fn handle_callback(body: i32) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Streams } { credentials_callback(body) }
 @export("relay_access")

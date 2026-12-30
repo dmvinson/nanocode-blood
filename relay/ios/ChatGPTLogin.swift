@@ -16,7 +16,17 @@ extension Model {
   fileprivate func credential(_ plan: [String: Any], body: [String: String]? = nil) async throws -> (Data, Int) {
     guard plan["effect"] as? String == "request", let path = plan["path"] as? String,
       let method = plan["method"] as? String else { throw URLError(.badURL) }
-    let (data, status) = try await request(path, method: method, command: body)
+    var command: [String: Any]? = body
+    #if RELAY_ACCESS
+      if method == "DELETE", path == "/api/credential", let result = try await access.removeChat(logout: false) {
+        return result
+      }
+      if path == "/api/credential/callback" { command?["device"] = true }
+    #endif
+    let (data, status) = try await request(path, method: method, command: command)
+    #if RELAY_ACCESS
+      if path == "/api/credential/callback", status == 200 { try access.acceptChat(data, status: 200) }
+    #endif
     return (data, status ?? 0)
   }
 }
@@ -80,6 +90,7 @@ private struct AccountSection: View {
   var body: some View {
     let plan = try? clientStep("accounts", ["event": "account", "apple": true, "provider": providerID,
       "connected": connected, "editing": editingKey, "local": model.credentials?.local == true,
+      "recover": model.credentials?.recover == true,
       "present": !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty])
     Section {
       LabeledContent(provider.rawValue, value: plan?["message"] as? String ?? "Unavailable")

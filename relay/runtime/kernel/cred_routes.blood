@@ -18,6 +18,7 @@ priv struct CredAuthorization {
 @derive(Copy, std.Json)
 priv struct CredStatus {
     connected: bool, @std.Json(omit_empty: true) expires: Option<f64>, local: bool, zen: bool, anthropic: bool,
+    @std.Json(omit_empty: true) recover: Option<bool>,
 }
 @derive(Copy, std.Json)
 priv struct CredConnection { connected: bool, @std.Json(omit_empty: true) revoked: Option<bool> = .None }
@@ -126,8 +127,58 @@ priv fn credentials_callback(body: i32) -> i32 needs { Values, Clock, Identity, 
         cred_clear()
         return cred_error(502, "Missing ChatGPT subscription grant")
     }
-    cred_save(obj(), CredSession { grant: move grant, verification: .None })
+    drop_key("verifier")
+    let generation = obj()
+    cred_save(generation, CredSession { grant: move grant, verification: .None })
+    if !yes(ActorState.sync_isLocal()) && (member(cred_value(body), "device").as_bool() ?? false) {
+        return cred_device_reply(generation, 200)
+    }
     cred_reply(CredConnection { connected: true })
+}
+
+@derive(std.Json)
+priv struct CredDeviceReply { snapshot: str }
+
+// Only a successful new callback or proof of possession can receive tokens.
+// The verifier authenticates the entire snapshot, including expiry and identity.
+priv fn cred_device_reply(generation: i32, status: i32) -> i32 needs { Values, StorageWrite, ActorState } {
+    let snapshot = field(generation, "snapshot")
+    let digest = Values.wait_sha256Url(js(snapshot))
+    if digest <= 1 { cred_clear(); return cred_error(503, "Session unavailable") }
+    put(generation, "device", int(1))
+    save("verifier", digest)
+    cred_reply(CredDeviceReply { snapshot: move snapshot }, status)
+}
+
+// The exclusive gate serializes verifier checks, rotation and disconnect.
+@export("relay_restore_device")
+pub fn restore_device(body: i32) -> i32 needs { Values, Clock, Identity, Network, StorageRead, StorageWrite, ActorState, Streams } {
+    let stale = "Session no longer current"
+    let snapshot = string_field(cred_value(body), "snapshot")
+    let verifier = kv("verifier")
+    if yes(ActorState.sync_isLocal()) || !is_string(verifier) || snapshot.is_empty() { return cred_error(409, stale) }
+    let digest = Values.wait_sha256Url(js(snapshot))
+    if digest <= 1 { return cred_error(503, "Session unavailable") }
+    if text(digest) != text(verifier) { return cred_error(409, stale) }
+    let .Some(session) = cred_decode<CredSession>(snapshot) else { return cred_error(409, stale) }
+    if member(cred_value(body), "disconnect").as_bool() ?? false {
+        cred_clear()
+        drop_key("pending")
+        return cred_reply(CredConnection { connected: false, revoked: .Some(cred_revoke(session.grant)) })
+    }
+    let generation = obj()
+    put(generation, "device", int(1))
+    cred_save(generation, session)
+    if session.verification is .None && session.grant.expires > now() + 180000.0 {
+        return cred_reply(CredConnection { connected: true })
+    }
+    let access = cred_refresh(generation, mut session)
+    if access > 1 { return cred_device_reply(generation, 200) }
+    if !yes(kv("verifier")) { return cred_error(409, stale) }
+    // A rotation succeeded but issuer keys were unavailable. Save the new
+    // grant on device before retrying verification, never replay the old one.
+    if field(generation, "snapshot") != snapshot { return cred_device_reply(generation, 202) }
+    cred_error(503, "Retry session recovery")
 }
 
 priv fn cred_valid_key(key: str) -> bool {
@@ -138,9 +189,14 @@ priv fn cred_valid_key(key: str) -> bool {
     true
 }
 
-priv enum CredentialRoute { Status, Save(str), Remove(str), Disconnect, Login, Callback, Missing }
+priv enum CredentialRoute { Status, Save(str), Remove(str), Disconnect, Login, Callback, Restore, Models(Provider), Missing }
 
 priv fn cred_route(path: str, method: str) -> CredentialRoute {
+    if method == "GET" {
+        if path == "/api/credential/models/chatgpt" { return .Models(.ChatGPT) }
+        if path == "/api/credential/models/zen" { return .Models(.Zen) }
+        if path == "/api/credential/models/anthropic" { return .Models(.Claude) }
+    }
     let provider = if path == "/api/credential/zen" { "zen" } else if path == "/api/credential/anthropic" { "anthropic" } else { "" }
     if !provider.is_empty() {
         if method == "DELETE" { return .Remove(provider) }
@@ -152,21 +208,28 @@ priv fn cred_route(path: str, method: str) -> CredentialRoute {
     }
     if method == "POST" && path == "/api/credential/login" { return .Login }
     if method == "POST" && path == "/api/credential/callback" { return .Callback }
+    if method == "POST" && path == "/api/credential/restore" { return .Restore }
     .Missing
 }
 
-priv fn cred_status() -> i32 needs { Values, StorageRead, ActorState } {
+priv fn cred_status() -> i32 needs { Values, Clock, StorageRead, ActorState } {
+    let device = yes(kv("verifier"))
     let expires: Option<f64> = match cred_session(get(ActorState.sync_local(), "session")) {
-        .Some(session) => .Some(session.grant.expires), .None => .None,
+        .Some(session) => if device && (session.verification is .Some(_) || session.grant.expires <= now()) {
+            Option.None
+        } else { Option.Some(session.grant.expires) },
+        .None => .None,
     }
     cred_reply(CredStatus { connected: expires is .Some(_), expires, local: yes(ActorState.sync_isLocal()),
+        recover: if device { Option.Some((expires ?? 0.0) <= now() + 180000.0) } else { Option.None },
         zen: yes(kv("key:zen")), anthropic: yes(kv("key:anthropic")) })
 }
 
-priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Network, StorageRead, StorageWrite, ActorState, Dispatch, Streams } {
+priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, Identity, Network, StorageRead, StorageWrite, ActorState, Dispatch, Schedule, Streams } {
     let path = field(Values.sync_url(Values.sync_prop(request, js("url"))), "pathname")
     let method = text(Values.sync_prop(request, js("method")))
     match cred_route(path, method) {
+        .Models(account) => cred_models(account),
         .Status => cred_status(),
         .Remove(provider) => { drop_key("key:${provider}"); cred_status() },
         .Save(provider) => {
@@ -188,6 +251,12 @@ priv fn credentials_fetch(request: i32) -> i32 needs { Values, Clock, Entropy, N
             cred_reply(CredConnection { connected: false, revoked: .Some(revoked && !rotating) })
         },
         .Login => cred_login(),
+        .Restore => {
+            let raw = limited_text(request, 65536)
+            if raw == 1 { return cred_error(413, "Request too large") }
+            if raw < 0 { return cred_error(400, "Invalid session") }
+            Dispatch.wait_exclusive(js("relay_restore_device"), parse(text(raw)))
+        },
         .Callback => {
             let data = Streams.wait_json(request)
             Dispatch.wait_exclusive(js("callback"), if data < 0 { 1 } else { data })

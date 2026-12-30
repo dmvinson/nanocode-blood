@@ -94,14 +94,14 @@
         <option value="anthropic:">Claude · Anthropic API billing</option>
       </select>
     </label>
-    <label>Model ID
-      <input name="model" autocomplete="off" spellcheck="false" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]*"
-        title="Enter a model ID without spaces or a provider prefix." />
-    </label>
+    <input name="model" type="hidden" />
+    <button type="button" class="modelRow" aria-haspopup="dialog">Model <span></span></button>
+    <dialog class="modelPicker" aria-label="Choose model">
+      <div class="bar"><strong></strong><button type="button">Cancel</button></div>
+      <input type="search" autofocus aria-label="Search or enter a model ID" placeholder="Search or enter a model ID" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <div class="choices"></div>
+    </dialog>
   </template>
-  <datalist id="chatgpt-models"><option value="gpt-6.3-astra"></option></datalist>
-  <datalist id="zen-models"><option value="glm-5.3"></option><option value="kimi-k3"></option></datalist>
-  <datalist id="anthropic-models"><option value="claude-sonnet-5-5"></option><option value="claude-haiku-5-5"></option></datalist>
   <template id="setup">
     <form class="setup" autocomplete="off">
       <h2>Connect a server</h2>

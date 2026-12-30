@@ -9,6 +9,7 @@
 #syncError:empty,
 #outbox:empty,
 #composer:empty,
+.firstBot aside,
 .library aside,
 .apps #back,
 main:not(.library) #back {
@@ -296,6 +297,19 @@ select {
 #outbox {
   padding: 0;
 }
+.firstBot:is(.chat, .inbox) #rows {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+}
+.firstBot .link[href='#new'] {
+  padding: 18px 24px;
+  gap: 24px;
+}
+.firstBot .link[href='#new']::after {
+  content: '＋';
+  font-size: 22px;
+}
 .pending {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -560,6 +574,36 @@ textarea {
 .setup button {
   margin-top: 8px;
 }
+.setup .modelRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid #333;
+  margin: 0;
+}
+.modelRow span {
+  color: #ccc;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.modelRow span::after { content: '  ›'; }
+.modelPicker {
+  width: min(440px, 94vw);
+  padding: 16px;
+  gap: 12px;
+}
+.modelPicker strong { font-size: 17px; letter-spacing: 0; }
+.modelPicker input[type='search'] { flex: none; }
+.modelPicker .choices { overflow: auto; }
+.modelPicker .choices p { margin: 12px 0 4px; padding: 0 14px; }
+.modelPicker .follow small { margin-left: 10px; color: #bbb; }
+.modelPicker button { margin: 0; }
+.modelPicker .choices button {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.modelPicker [aria-pressed='true'] { background: #303030; }
+.modelPicker [aria-pressed='true']::after { content: '✓'; float: right; }
 form.call {
   margin: 10px 0 22px;
   flex-wrap: wrap;
@@ -714,14 +758,14 @@ form:not(.compose) {
   }
   strong span,
   aside,
-  .inbox section {
+  .inbox:not(.firstBot) section {
     display: none;
   }
-  .inbox aside {
+  .inbox:not(.firstBot) aside {
     display: flex;
     width: 100%;
   }
-  main:not(.library) #back {
+  main:not(.library, .firstBot.chat, .firstBot.inbox) #back {
     display: block;
     padding: 6px;
   }

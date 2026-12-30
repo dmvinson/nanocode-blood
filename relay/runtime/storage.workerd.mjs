@@ -76,9 +76,13 @@ try {
       console.log('workerd: reopened Phase 14 rows and replayed queued send')
       continue
     }
-    const initial = await (await request()).json()
+    const fresh = await (await request()).json()
+    assert.deepEqual(fresh.bots, [])
+    assert.deepEqual(fresh.threads, [])
+    const initial = await (await request('', { type: 'bot.create', name: 'Guide' })).json()
+    const [bot] = initial.bots
     const before = await (await request('inspect')).json()
-    const command = { type: 'message.send', clientId: 'storage', threadId: 'scout', botId: 'scout', text: 'storage' }
+    const command = { type: 'message.send', clientId: 'storage', threadId: bot.id, botId: bot.id, text: 'storage' }
     const cut = await request(phase, command)
     assert.equal(cut.status, 503)
     const oversized = !['before', 'after'].includes(phase)

@@ -64,7 +64,16 @@ Each tool starts off for every bot. Only give Auto to trusted servers: the serve
 
 ## Accounts and conversation history
 
-Choose a [workspace account](provider/README.md) per bot. Each device authenticates separately to the workspace. Claude and Zen keys persist across Worker restarts. A managed ChatGPT session is shared only while the credential object stays in memory.
+Choose a [workspace account](provider/README.md) per bot. Each device authenticates separately to the workspace. Claude and Zen keys persist across Worker restarts. For ChatGPT, connect on an iPhone or Mac and reopen Relay there to restore the workspace after eviction. Browser-only sign-ins last until eviction.
+
+In a bot’s direct chat, try “Please spawn subagents using GLM-5.3 and Claude Sonnet 5.6 to compare the north and south trails for a first-time hiker.” Use one to four distinct names from the model picker. If a name like “Sonnet” could mean several models, Relay asks which ones you want before sending the task. For custom IDs, use this shortcut:
+
+```text
+/agents zen:glm-5.3 anthropic:claude-sonnet-5-5
+Compare the north and south trails for a first-time hiker.
+```
+
+Relay sends the task to the selected models in parallel. The bot’s configured model receives the task and labeled answers and posts one reply. Each call can incur charges. This mode excludes attachments, bot instructions, memories, prior messages and tools. It stops on failure without switching providers. If interrupted before the combined reply is saved, Retry runs the whole batch again.
 
 Relay sends the provider recent complete turns and hierarchical excerpts of earlier turns, within a 64 kB serialized history budget. The current prompt, attachment and shared facts are separate. Up to twelve history reads per turn can search, zoom or look up UTC dates. These reads require no MCP grant and operate only on authorized history. A nonmember receiving a reassigned prompt gets no history. Revoking a fact invalidates pending tool requests that depend on it. It cannot recall data a provider already received.
 
@@ -123,7 +132,7 @@ See `provider/fake-sim.mjs` for the complete restart and retry journey. `upstrea
 - `bun runtime/storage.sim.mjs 42` interrupts submit, generation, publication and cleanup. Abrupt loss reopens committed snapshots without draining pending work. Corruption cases use manual restoration. The generated bindings abort the actor on a synchronous KV write or delete error to roll back the current batch. `node runtime/storage.workerd.mjs` forces oversized SQLite writes at three points, verifies rollback and retries the same receipt. It also checks actor loss before commit and after sync. These checks do not simulate physical disk exhaustion. See [device outbox recovery](client/README.md#replay-abrupt-outbox-loss) for browser and simulator boundaries.
 - `bun runtime/histories.mjs --start 42 --steps 2048` interleaves three clients editing a fixture note, changing approval state, disconnecting and signing back in. Blood rejects shrink candidates that lose a prerequisite. Replay the resulting action list with `bun runtime/histories.mjs --replay history-42.json`.
 
-The campaign drives the Worker router, Workspace, Run, shared Blood forms, drafts, transport, sync and view, provider adapters, HTTP MCP and notification code. Three simulated clients keep independent snapshots and outboxes. The host controls clocks, IDs, alarms, copying storage, sockets, deadlines and outbound responses. It drains background work at checkpoints. External HTTP peers are synthetic. ChatGPT token acquisition and Cloudflare Access use substitutes here; `bun run simulate:providers` exercises signed sessions separately in local workerd. Production ChatGPT credentials still disappear on eviction. Signature bytes are outside replay equality.
+The campaign drives the Worker router, Workspace, Run, shared Blood forms, drafts, transport, sync and view, provider adapters, HTTP MCP and notification code. Three simulated clients keep independent snapshots and outboxes. The host controls clocks, IDs, alarms, copying storage, sockets, deadlines and outbound responses. It drains background work at checkpoints. External HTTP peers are synthetic. ChatGPT token acquisition and Cloudflare Access use substitutes here; `bun run simulate:providers` exercises signed sessions and device recovery separately in local workerd. Signature bytes are outside replay equality.
 
 The campaign samples one chat and approval journey. At scheduled steps it inspects durable rows independently of Tardigrade, checks intermediate transcript order and rejects stale reads that replace newer snapshots. It drains remaining alarms before checking convergence. It does not explore arbitrary instruction order, torn writes, live services, OS storage, browser layout or SwiftUI scheduling. Run the [client checks](client/README.md) and real boundary checks separately. `bun run check` includes the first 1,000 seeds. The nightly workflow adds ten rotating shards of 1,000.
 

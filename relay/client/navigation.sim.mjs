@@ -50,6 +50,7 @@ export function journey(step, view) {
     return next
   }
   go({ event: 'tab', target: 'apps' }, 'apps', 0)
+  assert.equal(step({ ...phone, event: 'back' }).changed, false)
   go({ event: 'open', target: 'connections' }, 'connections', 1)
   go({ event: 'link', target: 'inspect', key }, 'inspect', 2)
   assert.equal(go(tool, 'inspect', 3).section, 'apps')
@@ -62,8 +63,11 @@ export function journey(step, view) {
   go({ event: 'tab', target: 'chat' }, 'inbox', 0)
   go({ event: 'open', target: 'new' }, 'new', 1)
   assert.equal(go({ event: 'open', target: 'chat', key: 'group' }, 'chat', 0).thread, 'group')
+  assert.equal(go({ event: 'back' }, 'inbox', 0).thread, 'group')
+  assert.equal(step({ ...phone, event: 'back' }).changed, false)
   assert.equal(step({ event: 'back', platform: 'ios', current: { page: 'new' } }).route.page, 'inbox')
   go({ event: 'tab', target: 'settings' }, 'settings', 0)
+  assert.equal(step({ ...phone, event: 'back' }).changed, false)
   const connection = go({ event: 'open', target: 'connections' }, 'connections', 1)
   assert.equal(connection.section, 'settings')
   assert.ok(connection.clearNotice && connection.clearSearch)

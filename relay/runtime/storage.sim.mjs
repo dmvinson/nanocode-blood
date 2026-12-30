@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { host } from './world-host.mjs'
+import { host, legacyHost } from './world-host.mjs'
 import { project } from './schedules.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
 
@@ -55,7 +55,7 @@ async function simulate({ fault, site, run, after, op, resend }) {
   const upstream = syntheticUpstream('chatgpt', fault === 'BeforeOutput' ? [reply, reply] : [reply])
   const trace = []
   using scope = new DisposableStack()
-  let world = scope.use(host(upstream, {}, trace))
+  let world = scope.use(legacyHost(upstream, {}, trace))
   const request = (...args) => world.request(...args)
   const tick = () => world.tick()
   const restart = () => world.restart()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { exportPKCS8, generateKeyPair, jwtVerify } from 'jose'
-import { Workspace, context } from './simulation.mjs'
+import { Workspace, context, legacyInbox } from './simulation.mjs'
 
 const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true })
 const env = {
@@ -13,7 +13,7 @@ const token = 'aa'.repeat(32)
 const other = 'bb'.repeat(32)
 
 function workspace() {
-  const ctx = context()
+  const ctx = context(legacyInbox())
   const actor = new Workspace(ctx, env)
   const deliveries = []
   ctx.waitUntil = task => deliveries.push(task)

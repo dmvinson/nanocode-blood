@@ -37,24 +37,25 @@ priv fn owner_team(team: str) -> bool {
     !team.is_empty()
 }
 
-priv fn owner(request: i32, host: str) -> bool needs { Values, Identity, Environment } {
+priv fn owner(request: i32, host: str) -> Option<bool> needs { Values, Identity, Environment } {
     let team = env("ACCESS_TEAM")
     let audience = env("ACCESS_AUD")
     let email = env("OWNER_EMAIL")
     let local = env("LOCAL_TOKEN")
     if team.is_empty() && audience.is_empty() && email.is_empty() && !local.is_empty() && (host == "localhost" || host == "127.0.0.1") {
-        if header(request, "Authorization") == "Bearer $local" { return true }
+        if header(request, "Authorization") == "Bearer $local" { return .Some(true) }
         for cookie in header(request, "Cookie").split(";") {
-            if cookie.trim() == "relay_local=$local" { return true }
+            if cookie.trim() == "relay_local=$local" { return .Some(true) }
         }
-        return false
+        return .Some(false)
     }
     let jwt = header(request, "Cf-Access-Jwt-Assertion")
-    if jwt.is_empty() || audience.is_empty() || email.is_empty() || !owner_team(team) { return false }
+    if jwt.is_empty() || audience.is_empty() || email.is_empty() || !owner_team(team) { return .Some(false) }
     let issuer = "https://$team.cloudflareaccess.com"
     let options = host_json(VerifyOptions { issuer: issuer.clone(), audience: move audience, requiredClaims: ["exp", "sub"] })
     let claims = Identity.wait_jwt_verify(js(jwt), js("$issuer/cdn-cgi/access/certs"), options)
-    string_field(cred_value(claims), "email") == email
+    if claims == 0 { return .None }
+    .Some(string_field(cred_value(claims), "email") == email)
 }
 
 priv enum OwnerRoute { Assets, Credential, Workspace, Command, Reject(i32, str) }
@@ -80,7 +81,11 @@ priv fn owner_route(req: OwnerRequest) -> OwnerRoute {
 pub fn route(request: i32) -> i32 needs { Values, Clock, Identity, Environment, Dispatch } {
     let url = Values.sync_url(Values.sync_prop(request, js("url")))
     let start = now()
-    if !owner(request, field(url, "hostname")) { return problem(401, "Owner sign-in required") }
+    match owner(request, field(url, "hostname")) {
+        .None => { return problem(503, "Owner verification unavailable") },
+        .Some(false) => { return problem(401, "Owner sign-in required") },
+        .Some(true) => {},
+    }
     let elapsed = now() - start
     let req = OwnerRequest { path: field(url, "pathname"), origin: field(url, "origin"),
         method: text(Values.sync_prop(request, js("method"))), source: header(request, "Origin"), media: header(request, "Content-Type") }

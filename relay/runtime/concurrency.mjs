@@ -3,7 +3,7 @@ import { syntheticUpstream } from '../provider/upstream.mjs'
 import { submit } from '../client/commands.sim.mjs'
 import { project } from './schedules.mjs'
 import { peer } from './world.mjs'
-import { check, host } from './world-host.mjs'
+import { check, legacyHost } from './world-host.mjs'
 
 export function concurrentPlan(seed, actions) {
   if (actions !== undefined && (!Array.isArray(actions) || actions.length > 6 || actions.some(a => typeof a !== 'string'))) return null
@@ -25,7 +25,7 @@ export async function runConcurrent(seed, actions) {
   const upstream = syntheticUpstream('chatgpt', tool ? undefined : replies)
   const trace = []
   using scope = new DisposableStack()
-  let world = scope.use(host(upstream, {}, trace))
+  let world = scope.use(legacyHost(upstream, {}, trace))
   const request = (...args) => world.request(...args)
   const tick = () => world.tick()
   const phone = peer('phone', trace), desktop = peer('desktop', trace)

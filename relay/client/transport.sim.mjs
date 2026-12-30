@@ -38,7 +38,10 @@ export function journey(step, view) {
   expect({ event: 'response', current, status: 204, plan: syncDecision({ current, status: 204 }) }, { unchanged: true, feedback: 'recover' })
 
   const send = { command: true, op: 'message.send', client: true }
-  const start = expect({ event: 'begin', ...send }, { path: '/api/command', exclusive: true, chat: true })
+  const start = expect({ event: 'begin', ...send }, { path: '/api/command', exclusive: true, chat: true, checkCredential: false })
+  for (const op of ['message.send', 'run.retry', 'run.reassign', 'approval.decide', 'run.cancel']) {
+    expect({ event: 'begin', apple: true, ...send, op }, { checkCredential: op !== 'run.cancel' })
+  }
   expect({ event: 'begin', busy: start.exclusive, ...send }, { effect: 'stop', feedback: 'notice' })
   expect({ event: 'begin', busy: true, apple: true, ...send }, { exclusive: false, effect: 'request' })
   const receipt = { command: true, chat: true, clientId: 'pending' }

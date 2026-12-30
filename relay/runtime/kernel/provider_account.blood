@@ -148,7 +148,7 @@ priv fn provider_proposal(reply: ProviderReply, label: str, prior: Vec<str>) -> 
 priv enum ProviderRoute { InvalidResume, InvalidModel, Ready { account: Provider, model: str } }
 
 priv fn provider_route(mut turn: ProviderTurn, input: ProviderInput, grants: Vec<ProviderGrant>) -> ProviderRoute {
-    let model = if input.model.is_empty() { "gpt-6.3-astra" } else { input.model.clone() }
+    let model = if input.model.is_empty() { relay.protocol.default_model() } else { input.model.clone() }
     if input.continuation is .Some(saved) {
         turn = try { std.json.decode<ProviderTurn>(saved)? } catch { std.json.Bad { .. } => return .InvalidResume }
         let id = turn.pending ?? ""
@@ -164,12 +164,27 @@ priv fn provider_route(mut turn: ProviderTurn, input: ProviderInput, grants: Vec
         turn.model = .Some(model.clone())
         for i in 0..grants.len() { turn.aliases.push(grants[i].key.clone()) }
     }
+    provider_model(model)
+}
+
+priv fn provider_model(model: str) -> ProviderRoute {
     let .Some(route) = relay.protocol.dispatch_model(model) else { return .InvalidModel }
     let account = match route.provider {
         "zen" => Provider.Zen, "anthropic" => Provider.Claude, "chatgpt" => Provider.ChatGPT,
         _ => return .InvalidModel,
     }
     .Ready { account, model: route.model.clone() }
+}
+
+priv fn provider_token(account: Provider) -> i32 needs { Values, Dispatch } {
+    if account == Provider.ChatGPT { rpc("CREDENTIALS", "chatgpt", "accessToken", []) }
+    else { rpc("CREDENTIALS", "chatgpt", "apiKey", [js(provider_id(account))]) }
+}
+
+priv fn provider_inference(pending: Vec<tardigrade.PendingEffect>) -> Option<tardigrade.agent.ModelRequest> {
+    if pending.len() != 1 || pending[0].name != "model" { return .None }
+    try { .Some(atoms.unpack<tardigrade.agent.ModelRequest>(pending[0].payload.view_of())?) }
+        catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => .None }
 }
 
 priv fn provider_account(mut run: ProviderRun, input: ProviderInput) -> i32 needs { Values, Clock, Network, Environment, Dispatch, Streams } {
@@ -194,11 +209,8 @@ priv fn provider_account(mut run: ProviderRun, input: ProviderInput) -> i32 need
     while true {
         if yes(Streams.sync_aborted(run.signal)) { return host_error("Aborted") }
         let pending = graph.pending_effects()
-        if pending.len() != 1 || pending[0].name != "model" { return host_error("Unexpected agent effect") }
-        let inference = try { atoms.unpack<tardigrade.agent.ModelRequest>(pending[0].payload.view_of())? }
-            catch { atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => return host_error("Invalid model request") }
-        let token = if account == Provider.ChatGPT { rpc("CREDENTIALS", "chatgpt", "accessToken", []) }
-            else { rpc("CREDENTIALS", "chatgpt", "apiKey", [js(provider_id(account))]) }
+        let .Some(inference) = provider_inference(pending) else { return host_error("Invalid model request") }
+        let token = provider_token(account)
         if token < 0 { return token }
         if !yes(token) { return provider_reconnect(mut run, account) }
         let .Some(body) = provider_body(account, model, inference, messages, turn.history) else { return host_error("Claude request failed") }

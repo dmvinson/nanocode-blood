@@ -32,11 +32,12 @@ pub struct Records {
 
 pub fn initial_records(fixtures: bool) -> Records {
     let records = Records {
-        bots: [Bot { id: "scout", name: "Scout" }, Bot { id: "writer", name: "Writer" }],
-        threads: [Thread { id: "scout", name: "Scout", botIds: ["scout"] }, Thread { id: "writer", name: "Writer", botIds: ["writer"] }],
+        bots: [], threads: [],
         pack: [], camps: [], campId: "", expenses: [], note: "", memories: [], approvals: [],
     }
     if !fixtures { return move records }
+    records.bots = [Bot { id: "scout", name: "Scout" }, Bot { id: "writer", name: "Writer" }]
+    records.threads = [Thread { id: "scout", name: "Scout", botIds: ["scout"] }, Thread { id: "writer", name: "Writer", botIds: ["writer"] }]
     records.threads.push(Thread { id: "big-sur", name: "Big Sur", botIds: ["scout", "writer"] })
     records.camps = [Camp { id: "pfeiffer", name: "Pfeiffer Big Sur", cost: 90 },
         Camp { id: "kirk", name: "Kirk Creek", cost: 70 }, Camp { id: "fernwood", name: "Fernwood", cost: 150 }]

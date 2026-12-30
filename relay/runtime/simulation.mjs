@@ -8,6 +8,14 @@ mock.module('cloudflare:workers', () => ({
 export const { default: worker, Workspace, Run, RelayCredentials } = await import('./dist/worker.mjs')
 export const { simulation } = await import('./dist/simulation.mjs')
 
+// Pre-existing workspace for schedules that need both bots and real provider routing.
+export function legacyInbox() {
+  const bots = [{ id: 'scout', name: 'Scout' }, { id: 'writer', name: 'Writer' }]
+  const state = { revision: 0, bots, threads: bots.map(bot => ({ ...bot, botIds: [bot.id] })),
+    pack: [], camps: [], campId: '', expenses: [], note: '', memories: [], approvals: [], messageCount: 0, runCount: 0 }
+  return { data: new Map([['state', state]]), alarm: null }
+}
+
 export function context(snapshot) {
   let durable = snapshot ?? { data: new Map(), alarm: null }
   let cut, batch

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
-import { host } from './world-host.mjs'
+import { host, legacyHost } from './world-host.mjs'
 import { syntheticUpstream } from '../provider/upstream.mjs'
 import { load } from '../client/web/view.mjs'
 
@@ -29,7 +29,7 @@ async function schedule() {
     { hold: 'model', prompt: 'Trip', tool: 'Notes / post_note', id: 'post', args: '{"text":"Trip"}' },
     { callId: 'post', echo: true },
   ])
-  using world = host(upstream, {}, [])
+  using world = legacyHost(upstream, {}, [])
   const socket = await world.request('events', undefined, 101, { upgrade: 'websocket' })
   let index = 0
   async function step(name, action, status = 200, path = 'command') {
@@ -114,7 +114,7 @@ async function reopen(open, { rows, alarm }) {
 // Instrument just the measured request. Count ABI span lengths once per
 // crossing, not allocations inside the JS engine or suspended JSPI imports.
 async function profile(queued, command) {
-  using world = host({}, {}, [])
+  using world = legacyHost({}, {}, [])
   await world.request('state')
   for (let i = 0; i < queued; i++) await world.request('command', { ...send, clientId: `queue-${i}` })
   const stats = { queued, imports: 0, constructors: 0, materializations: 0, afterBroadcast: 0, toKernel: 0, fromKernel: 0,
@@ -184,7 +184,7 @@ async function attachmentReplay(open) {
   return fingerprint(accepted)
 }
 
-const attachmentState = await attachmentReplay(host)
+const attachmentState = await attachmentReplay(legacyHost)
 const current = await schedule()
 assert.deepEqual(await reopen(host, baseline.current), baseline.restored)
 assert.deepEqual(current, baseline.current)

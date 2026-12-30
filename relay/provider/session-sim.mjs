@@ -102,7 +102,7 @@ async function outboundService(req) {
       blocked.release.resolve()
       return new Response(null)
     }
-    if (req.url === `${access}/cdn-cgi/access/certs`) return gate.keys('one')
+    if (req.url === `${access}/cdn-cgi/access/certs`) return fault === 'access-keys' ? new Response(null, { status: 503 }) : gate.keys('one')
     if (req.url === `${issuer}/.well-known/jwks.json`) {
       if (fault === 'keys') return Response.json({}, { status: 503 })
       return siwc.keys(String(version))
@@ -169,7 +169,8 @@ async function request(path, method = 'GET', client = pick(clients), status = 20
   })
   const data = await response.json()
   if (ioError) throw ioError
-  assert.equal(response.status, status, `${method} ${path}: expected ${status}, received ${response.status}`)
+  if (data?.snapshot) assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.ok([status].flat().includes(response.status), `${method} ${path}: expected ${status}, received ${response.status}`)
   return data
 }
 async function login(registered = true) {
@@ -197,6 +198,9 @@ async function burst(expected, hold = false) {
 console.log(`session-sim seed=${seed} local=${local}`)
 try {
   await boot()
+  fault = 'access-keys'
+  await request('credential', 'GET', clients[0], 503)
+  fault = undefined
   if (local) {
     const foreign = await mf.dispatchFetch('http://other.test/api/credential', {
       headers: { 'x-forwarded-host': 'relay.test', 'cf-access-jwt-assertion': clients[0] },
@@ -309,6 +313,75 @@ try {
     await burst(null)
     await finish(await login(), 200)
     await burst(`access-${version}`)
+  }
+  if (!local) {
+    const restore = (snapshot, status = 200, client = clients[1], disconnect = false) =>
+      request('credential/restore', 'POST', client, status, { snapshot, disconnect })
+    const connect = async () => {
+      const url = await login()
+      const result = await finish({ url, device: true }, 200, clients[1])
+      assert.equal(typeof result.snapshot, 'string')
+      return result.snapshot
+    }
+    const restart = async () => {
+      await mf.dispose()
+      const saved = await boot()
+      assert.deepEqual(Object.keys(saved).sort(), ['device', 'key:anthropic', 'key:zen', 'registration', 'verifier'])
+      assert.match(saved.verifier, /^[A-Za-z0-9_-]{43}$/)
+      assert.doesNotMatch(JSON.stringify(saved), /access-|refresh-|id_token|verification/)
+      assert.deepEqual(await request('credential'), { ...accounts, connected: false, recover: true })
+    }
+    const initial = await connect()
+    await restart()
+    await restore(initial, 401, stranger)
+    await restore(initial + ' ', 409)
+    await burst(null)
+    const count = rotations
+    await restore(initial)
+    assert.deepEqual(await request('credential'), { ...accounts, connected: true, recover: false, expires: now + 600000 })
+    await burst(`access-${version}`)
+    assert.equal(rotations, count)
+    await advance(600)
+    assert.deepEqual(await request('credential'), { ...accounts, connected: false, recover: true })
+    await burst(null)
+    assert.equal(rotations, count)
+    fault = 'outage'
+    await restore(initial, 503)
+    fault = 'keys'
+    const pending = await restore(initial, 202)
+    fault = undefined
+    await restart()
+    await restore(initial, 409)
+    const rotated = await restore(pending.snapshot)
+    await burst(`access-${version}`)
+    assert.equal(rotations, count + 2)
+    await restart()
+    assert.deepEqual(await restore(rotated.snapshot, 200, clients[1], true), { connected: false, revoked: true })
+    await restore(rotated.snapshot, 409)
+    await burst(null)
+    const revoked = await connect()
+    await advance(600)
+    fault = 'revoked'
+    await restore(revoked, 409)
+    fault = undefined
+    await restore(revoked, 409)
+    await burst(null)
+    const staleDevice = await connect()
+    assert.equal((await request('credential', 'DELETE')).revoked, true)
+    await restore(staleDevice, 409)
+    const duplicate = await connect()
+    await advance(420)
+    const prior = rotations
+    const results = await Promise.all([1, 2].map(() => request('credential/restore', 'POST', clients[1],
+      [200, 409], { snapshot: duplicate })))
+    assert.equal(results.filter(r => r.snapshot).length, 1)
+    assert.equal(rotations, prior + 1)
+    // Lose the replacement response. The spent snapshot must not rotate again.
+    await restart()
+    await restore(duplicate, 409)
+    assert.equal(rotations, prior + 1)
+    assert.deepEqual(await finish(await login(), 200), { connected: true })
+    console.log('device: eviction, rotation, key outage, revocation and stale replay checked')
   }
   for (const name of ['zen', 'anthropic']) {
     await request(`credential/${name}`, 'DELETE', clients[2])

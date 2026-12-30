@@ -18,12 +18,26 @@ export function journey(step, view) {
   const saved = { event: 'restore', present: signedIn.effect === 'persist', expires: 500 }
   expect({ ...saved, now: 499 }, { effect: 'resume' })
   expect({ event: 'session', status: 403, json: true }, { effect: 'continue' })
-  for (const denied of [{ status: 302 }, { status: 401 }, { status: 403 }, { status: 403, json: true, get: true }]) {
-    const session = expect({ event: 'session', ...denied }, { effect: 'expire' })
-    expect({ event: 'workspace', action: session.effect }, { effect: 'idle', message: 'Your session ended. Sign in again.' })
+  for (const status of [304, 302, 503, 0]) expect({ event: 'session', status }, { effect: 'continue' })
+  for (const status of [401, 403]) {
+    expect({ event: 'session', status }, { effect: 'request', path: '/api/credential' })
+    expect({ event: 'session', status, active: true }, { effect: 'expire' })
   }
-  expect({ ...saved, now: 500 }, { effect: 'clear' })
+  expect({ event: 'session', status: 302, trusted: true }, { effect: 'expire' })
+  expect({ event: 'workspace', action: 'expire' }, { effect: 'browser' })
+  expect({ ...saved, now: 500 }, { effect: 'browser' })
+  expect({ ...saved, offline: true }, { effect: 'wait' })
   expect({ event: 'workspace', action: 'logout' }, { effect: 'discard' })
+
+  const device = { event: 'device', apple: true, present: true }
+  expect({ ...device, apple: false }, { effect: 'reject' })
+  expect(device, { effect: 'request', method: 'POST', path: '/api/credential/restore' })
+  expect({ ...device, status: 202 }, { effect: 'persist' })
+  expect({ ...device, status: 503 }, { effect: 'ignore' })
+  expect({ ...device, status: 200, present: false }, { effect: 'ignore' })
+  expect({ ...device, status: 200 }, { effect: 'persist' })
+  const revoked = expect({ ...device, status: 409 }, { effect: 'clear' })
+  expect({ ...device, status: 200, signedOut: true }, { effect: 'clear' })
 
   expect({ event: 'credential', action: 'check' }, { method: 'GET', path: '/api/credential' })
   expect({ event: 'settings', status: 404 }, { effect: 'hide', outcome: 'skipped' })
@@ -43,7 +57,13 @@ export function journey(step, view) {
     expect({ event: 'changed', provider, action: 'remove', status: 204 }, { connected: false })
   }
   expect({ event: 'credential', action: 'save', present: true }, { effect: 'reject' })
-  expect({ event: 'account', apple: true }, { label: '', showLogin: true })
+  const chat = { event: 'account', apple: true }
+  const fresh = { label: '', showLogin: true, retention: 'Connect ChatGPT to sign in on this device.' }
+  expect(chat, fresh)
+  expect({ ...chat, connected: true, recover: false }, { showDisconnect: true, retention: '' })
+  expect({ ...chat, connected: true, recover: true }, { showDisconnect: true, retention: '' })
+  expect({ ...chat, recover: true }, { showLogin: true, retention: 'Open Relay on the iPhone or Mac where you signed in to ChatGPT.' })
+  expect({ ...chat, connected: revoked.connected }, fresh)
   expect({ event: 'account', apple: true, listed: true }, { showLogin: false })
   expect({ event: 'account', apple: true, provider: 'zen' }, { showLogin: false })
   const begin = expect({ event: 'credential', action: 'login' }, { path: '/api/credential/login', delay: 600000 })

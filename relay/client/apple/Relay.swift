@@ -197,7 +197,7 @@ private struct Diagnostic: Decodable {
   }
   struct Credentials: Decodable {
     let connected, zen, anthropic: Bool
-    let local: Bool?
+    let local, recover: Bool?
   }
   var credentials: Credentials?
   var showingAccounts = false
@@ -230,6 +230,17 @@ private struct Diagnostic: Decodable {
       let path = check["path"] as? String, let (data, code) = try? await request(path) {
       input["status"] = code
       status = try? JSONDecoder().decode(Credentials.self, from: data)
+      #if RELAY_ACCESS
+        // A disconnected workspace may have revoked this device elsewhere.
+        // Let the verifier reject its stale copy before showing account state.
+        if code == 200, status?.recover == true || status?.connected == false, access.hasChat {
+          await access.recoverChat()
+          if let (updated, result) = try? await request(path) {
+            input["status"] = result
+            status = try? JSONDecoder().decode(Credentials.self, from: updated)
+          }
+        }
+      #endif
     }
     input["current"] = credentials?.connected
     input["cancelled"] = Task.isCancelled
@@ -249,7 +260,7 @@ private struct Diagnostic: Decodable {
   private(set) var busy = false
   var screen: Screen?
   var page = ProcessInfo.processInfo.environment["RELAY_PAGE"] ?? "chat"
-  var thread = "scout"
+  var thread = ""
   var connection = ""
   var tool = ""
   var drafts: [String: String] = [:] { didSet { saveDrafts() } }
@@ -435,6 +446,7 @@ private struct Diagnostic: Decodable {
       let relay_view = preview?.view ?? relay_view
     #endif
     screen = try project(data, using: relay_view)
+    thread = screen?.inbox.first(where: { $0.selected })?.key ?? ""
     rendered = true
   }
 
@@ -510,6 +522,9 @@ private struct Diagnostic: Decodable {
       return success == true
     }
     do {
+      #if RELAY_ACCESS
+        if begin["checkCredential"] as? Bool == true, access.hasChat { await refreshCredential() }
+      #endif
       let (data, code) = try await request(path, command: command)
       var decision = try decide(status: code ?? 0, command: command != nil, client: client)
       struct Authorization: Decodable { let authorizeUrl: URL }
@@ -563,7 +578,11 @@ private struct Diagnostic: Decodable {
       return true
     } catch {
       // A revision can confirm delivery before the corresponding POST times out.
-      let auth = (error as? URLError)?.code == .userAuthenticationRequired
+      #if RELAY_ACCESS
+        let auth = access.expired
+      #else
+        let auth = (error as? URLError)?.code == .userAuthenticationRequired
+      #endif
       guard let decision = try? decide(status: auth ? 401 : 0, command: command != nil, client: client),
         let plan = try? clientStep("transport", ["event": "failure", "apple": true, "signedOut": signedOut,
           "command": command != nil, "chat": chat, "plan": decision.transport, "message": error.localizedDescription,
@@ -711,17 +730,87 @@ struct BotModel {
 }
 
 private struct ModelFields: View {
+  let model: Model
   @Binding var selection: BotModel
+  @State private var choosing = false
+  @State private var query = ""
+  @State private var listing: String? = ""
+
+  private struct Catalog: Decodable {
+    struct Choice: Decodable, Identifiable { let id, title: String }
+    let title, notice, modelsPath, source: String
+    let resolveTitle: Bool?
+    let submitID, follow: String?
+    let choices: [Choice]?
+  }
+
+  private var catalog: Catalog? {
+    let request: [String: Any] = ["event": "model", "provider": selection.provider.prefix, "model": selection.id,
+      "query": query, "listing": listing ?? "", "loading": listing == nil]
+    return try? project(JSONSerialization.data(withJSONObject: request), using: relay_forms)
+  }
+
+  private func choose(_ id: String) {
+    selection.id = id
+    choosing = false
+  }
+
+  private func choice(_ id: String, _ title: String, detail: String? = nil) -> some View {
+    Button { choose(id) } label: {
+      HStack {
+        Text(title)
+        Spacer()
+        if let detail { Text(detail).foregroundStyle(.secondary) }
+        if id == selection.id { Image(systemName: "checkmark").foregroundStyle(.tint) }
+      }.contentShape(Rectangle())
+    }.buttonStyle(.plain).accessibilityAddTraits(id == selection.id ? .isSelected : [])
+  }
 
   var body: some View {
+    let models = catalog
     Picker("Provider", selection: $selection.provider) {
       ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-    }.onChange(of: selection.provider) { selection.id = "" }
-    TextField(selection.provider == .chatGPT ? "Workspace default" : "Model ID (required)", text: $selection.id)
-      .accessibilityLabel("Model ID").autocorrectionDisabled()
-      #if os(iOS)
-        .textInputAutocapitalization(.never)
+    }.onChange(of: selection.provider) { selection.id = ""; listing = "" }
+    Button { query = ""; listing = nil; choosing = true } label: {
+      HStack {
+        Text("Model")
+        Spacer()
+        Text(models?.title ?? selection.id).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+        Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+      }.contentShape(Rectangle())
+    }.buttonStyle(.plain).task(id: choosing) {
+      guard let models, choosing || models.resolveTitle == true else { return }
+      let provider = selection.provider
+      if provider == .chatGPT { await model.refreshCredential() }
+      guard !Task.isCancelled, provider == selection.provider else { return }
+      let reply = try? await model.request(models.modelsPath)
+      guard !Task.isCancelled, provider == selection.provider else { return }
+      if let (data, status) = reply, status == 200 { listing = String(decoding: data, as: UTF8.self) }
+      else { listing = "" }
+    }.sheet(isPresented: $choosing) {
+      NavigationStack {
+        List {
+          if let follow = models?.follow { Section { choice("", "Follow default", detail: follow) } }
+          Section(models?.source ?? "") {
+            ForEach(models?.choices ?? []) { item in choice(item.id, item.title) }
+            if let notice = models?.notice, !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
+          }
+          Text(selection.provider.billing).font(.footnote).foregroundStyle(.secondary)
+        }.navigationTitle(selection.provider.rawValue)
+          .searchable(text: $query, prompt: "Search or enter ID")
+          .onSubmit(of: .search) {
+            if let id = catalog?.submitID { choose(id) }
+          }
+          .autocorrectionDisabled()
+          #if os(iOS)
+            .textInputAutocapitalization(.never)
+          #endif
+          .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { choosing = false } } }
+      }
+      #if os(macOS)
+        .frame(minWidth: 480, minHeight: 320)
       #endif
+    }
     Text(selection.provider.billing).font(.footnote).foregroundStyle(.secondary)
   }
 }
@@ -842,7 +931,7 @@ struct Editor: View {
           }
         } else if creatingBot {
           Text("New bot").font(.headline)
-          ModelFields(selection: $selection).disabled(sending)
+          ModelFields(model: model, selection: $selection).disabled(sending)
         }
         if row.recipients.count > 1 {
           Menu {
@@ -913,7 +1002,7 @@ struct Editor: View {
   #else
   private var desktop: some View {
     VStack(alignment: .leading) {
-      if creatingBot { ModelFields(selection: $selection).disabled(sending) }
+      if creatingBot { ModelFields(model: model, selection: $selection).disabled(sending) }
       if row.kind == "group" {
         ForEach(model.screen?.bots ?? []) { bot in
           Toggle(
@@ -1328,7 +1417,7 @@ struct Widget: View {
             Text(row.title).fontWeight(.medium)
             if let preview { Text(preview).foregroundStyle(.secondary).lineLimit(2) }
             else if !row.detail.isEmpty {
-              Text(row.detail).foregroundStyle(.secondary).lineLimit(row.kind == "manage" ? 2 : 1)
+              Text(row.detail).foregroundStyle(.secondary).lineLimit(row.kind == "manage" || row.target == "new" ? 2 : 1)
             }
           }
           if !row.target.isEmpty {
@@ -1389,7 +1478,7 @@ private struct BotProfile: View {
         Section("Instructions") {
           TextEditor(text: $instructions).frame(minHeight: 140).accessibilityLabel("Instructions")
         }
-        Section("Model") { ModelFields(selection: $selection) }
+        Section("Model") { ModelFields(model: model, selection: $selection) }
         if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
       }.formStyle(.grouped).navigationTitle("Edit bot")
         .toolbar {
@@ -1566,6 +1655,13 @@ private struct BotProfile: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) { header }
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+          DragGesture().onEnded { drag in
+            let delta = drag.translation
+            guard drag.startLocation.x <= 24, delta.width >= 80, delta.width > abs(delta.height) * 2 else { return }
+            model.navigate(["event": "back"])
+          })
         .tint(.white)
         .sheet(item: $profile) { BotProfile(model: model, bot: $0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -1591,7 +1687,7 @@ private struct BotProfile: View {
         case "new":
           page {
             Rows(model: model, rows: screen.rows)
-            Text("Bot profiles").font(.headline)
+            if !screen.bots.isEmpty { Text("Bot profiles").font(.headline) }
             ForEach(screen.bots) { bot in
               Button { profile = bot } label: {
                 Label("Edit \(bot.name)", systemImage: "pencil").frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -1631,12 +1727,12 @@ private struct BotProfile: View {
     private var header: some View {
       VStack(spacing: 12) {
         switch model.page {
-        case "chat": identity
-        case "inbox", "apps", "settings":
+        case "chat" where !model.thread.isEmpty: identity
+        case "chat", "inbox", "apps", "settings":
           HStack {
             Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
             Spacer()
-            if model.page == "inbox" {
+            if model.page == "inbox" && !model.thread.isEmpty {
               Button { model.open("new") } label: { circle("square.and.pencil") }
                 .accessibilityLabel("New conversation")
             }
@@ -1651,7 +1747,7 @@ private struct BotProfile: View {
             }
           }
         }
-        if model.page == "inbox" {
+        if model.page == "inbox" && !model.thread.isEmpty {
           HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("Search chats and messages", text: $model.search,
@@ -1796,7 +1892,8 @@ private struct BotProfile: View {
 
     @ViewBuilder private func inbox(_ screen: Screen) -> some View {
       let (rooms, matches, _) = model.filtered(screen)
-      if rooms.isEmpty && !model.search.isEmpty { ContentUnavailableView.search(text: model.search) }
+      if screen.inbox.isEmpty { Rows(model: model, rows: screen.rows) }
+      else if rooms.isEmpty && !model.search.isEmpty { ContentUnavailableView.search(text: model.search) }
       LazyVStack(spacing: 2) {
         ForEach(rooms, id: \.key) { room in
           let members = room.recipients.compactMap { id in screen.bots.first { $0.id == id }?.name }
