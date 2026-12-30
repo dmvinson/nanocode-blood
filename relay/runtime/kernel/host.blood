@@ -19,7 +19,6 @@ extern service Values {
     fn set(obj: i32, key: [u8], value: i32) = "cf_set"
     fn remove(obj: i32, key: [u8]) = "cf_remove"
     fn sync_assign(a: i32, b: i32) -> i32 = "cf_sync_assign"
-    fn sync_base64Length(a: i32) -> i32 = "cf_sync_base64Length"
     fn sync_charCodeAt(a: i32, b: i32) -> i32 = "cf_sync_charCodeAt"
     fn sync_clone(a: i32) -> i32 = "cf_sync_clone"
     fn sync_date(a: i32) -> i32 = "cf_sync_date"

@@ -106,34 +106,22 @@ priv fn app_apply(state: i32, cmd: i32) -> i32 needs { Values, Entropy } {
     Values.sync_assign(state, parse(result))
 }
 
-priv fn hist_has(values: i32, id: str) -> bool needs { Values } {
-    for i in 0..Values.length(values) {
-        if text(Values.at(values, i)) == id { return true }
-    }
-    false
-}
+@derive(std.Json)
+priv struct ConversationContext { memories: Vec<str>, grants: Vec<str>, member: bool }
 
 priv fn context_for(state: i32, threadId: str, botId: str) -> i32 needs { Values } {
-    let context = obj()
-    let memories = arr()
-    let grants = arr()
-    put(context, "memories", memories)
-    put(context, "grants", grants)
-    put(context, "member", flag(false))
-    let threads = get(state, "threads")
-    for i in 0..Values.length(threads) {
-        let room = Values.at(threads, i)
-        if field(room, "id") == threadId && hist_has(get(room, "botIds"), botId) {
-            put(context, "member", flag(true))
-            let records = try { std.json.decode<relay.domain.Records>(json(app_records(state)))? } catch {
-                std.json.Bad { .. } => return host_error("Invalid plugin response")
+    let records = try { std.json.decode<relay.domain.Records>(json(app_records(state)))? } catch {
+        std.json.Bad { .. } => return host_error("Invalid plugin response")
+    }
+    let member = records.threads.any { room => room.id == threadId && room.botIds.contains(botId) }
+    let context = ConversationContext { memories: [], grants: [], member }
+    if member {
+        for fact in relay.domain.recall(records, threadId, botId) {
+            context.memories.push(fact.text.clone())
+            if !fact.grantId.is_empty() && !context.grants.contains(fact.grantId) {
+                context.grants.push(fact.grantId.clone())
             }
-            for fact in relay.domain.recall(records, threadId, botId) {
-                Values.push(memories, js(fact.text))
-                if !fact.grantId.is_empty() && !hist_has(grants, fact.grantId) { Values.push(grants, js(fact.grantId)) }
-            }
-            break
         }
     }
-    context
+    parse(std.json.encode(context))
 }

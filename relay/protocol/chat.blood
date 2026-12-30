@@ -3,6 +3,30 @@ namespace relay.protocol
 @derive(Copy, Eq)
 pub enum RunKind { Send, Retry, Cancel, Reassign }
 
+// The wire limit counts UTF-16 code units, including two per astral scalar.
+pub fn fits_message(value: str) -> bool {
+    fits_wire(value, 16000)
+}
+
+pub fn fits_wire(value: str, limit: u64) -> bool {
+    let units = 0u64
+    for c in value.chars() {
+        units += if c > 65535 { 2 } else { 1 }
+        if units > limit { return false }
+    }
+    true
+}
+
+// ECMAScript trim includes BOM and excludes NEXT LINE (U+0085).
+pub fn wire_blank(value: str) -> bool {
+    for c in value.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+            c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { continue }
+        return false
+    }
+    true
+}
+
 pub fn command_tag(tag: str) -> Option<RowCommand> {
     try { .Some(std.json.decode<RowCommand>(std.json.encode(tag))?) } catch {
         std.json.Bad { .. } => .None,

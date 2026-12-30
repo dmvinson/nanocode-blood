@@ -73,6 +73,8 @@ impl tardigrade.Effect<WsControl, u64> for WsDispatch {
 priv struct WsActor {
     graph: tardigrade.Graph,
     control: tardigrade.State<WsControl, WsCommit>,
+    revision: u64,
+    statuses: Vec<relay.domain.RunStatus>,
 }
 
 // Compact at each revision. The last event and the checkpoint preceding it
@@ -151,20 +153,31 @@ priv fn restore_workspace(initial: WsControl, stored: Option<str>) -> WsActor {
             graph.replay(saved.tail.view_of())
         }
     }
-    WsActor { graph: move graph, control }
+    let actor = WsActor { graph: move graph, control, revision: 0, statuses: [] }
+    ws_refresh(mut actor)
+    move actor
 }
 
-priv fn ws_control(actor: WsActor) -> Option<WsControl> {
+// Decode workspace.v1 only at restore and after graph.send. Decisions never
+// parse the status string written to a client-facing row.
+priv fn ws_refresh(mut actor: WsActor) {
     let value: Option<WsControl> = try { Option.Some(actor.graph.read(actor.control)?) } catch {
         atoms.ReadError.Malformed { .. } | atoms.ReadError.TooLarge { .. } => Option.None,
     }
     assert value is .Some(_)
-    move value
+    if value is .Some(control) {
+        actor.revision = control.revision
+        actor.statuses = []
+        for slot in control.slots { actor.statuses.push(slot_status(slot)) }
+    }
 }
 
-priv struct WsPlan {
-    image: WsImage, revision: u64, count: u64, writes: Vec<(u64, relay.domain.RunStatus)>,
+priv fn ws_status(actor: WsActor, index: i32) -> Option<relay.domain.RunStatus> {
+    if index < 0 { return .None }
+    .Some(actor.statuses[index.to_u64()])
 }
+
+priv struct WsPlan { image: WsImage, writes: Vec<u64> }
 
 // Derive the durable image and the rows it projects from one graph event.
 // A repair and several moves may touch one slot. Only its final state matters.
@@ -174,14 +187,11 @@ priv fn advance_workspace(mut actor: WsActor, updates: Vec<WsMove>, repairs: Vec
     let dirty = repairs.clone()
     for change in updates { dirty.push(change.index) }
     dirty.sort_by { a, b => a.cmp(b) }
-    let plan = WsPlan { image: move image, revision: 0, count: 0, writes: [] }
-    if ws_control(actor) is .Some(control) {
-        plan.revision = control.revision
-        plan.count = control.slots.len()
-        for n in 0..dirty.len() {
-            let i = dirty[n]
-            if n == 0 || i != dirty[n - 1] { plan.writes.push((i, slot_status(control.slots[i]))) }
-        }
+    ws_refresh(mut actor)
+    let plan = WsPlan { image: move image, writes: [] }
+    for n in 0..dirty.len() {
+        let i = dirty[n]
+        if n == 0 || i != dirty[n - 1] { plan.writes.push(i) }
     }
     move plan
 }

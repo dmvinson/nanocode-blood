@@ -115,6 +115,7 @@ test "run protocol: exhaustive conformance and recoverability" {
 // protocol and the original receipt. A replay may wake but never replace work.
 test "command effects across receipts, membership and invocation locks" {
     let kinds: [relay.protocol.RunKind; 4] = [.Send, .Retry, .Cancel, .Reassign]
+    let actions: [relay.domain.WsAction; 4] = [.Submit, .Retry, .Cancel, .Reassign]
     let states = protocol_states()
     let checked: u64 = 0
     for op in 0..4 {
@@ -127,20 +128,34 @@ test "command effects across receipts, membership and invocation locks" {
                         members.push("a")
                         if scope == 0 { members.push("b") }
                         let thread = if scope == 2 { "a" } else { "group" }
-                        let command = relay.domain.RunCommand { kind: kinds[op], status: states[source],
-                            members, botId: "b", threadId: thread.clone(), originalThread: thread,
-                            invoking: lock == 1, units: 4, blank: false, clientId: "client", runId: "run",
-                            receiptId: if key == 0 { "" } else if key == 4 { "other" } else { "run" },
-                            receiptBot: if key == 1 || key == 3 { "b" } else { "" }, samePayload: key != 3,
-                            attempt: "old", fresh: "new", ledger: "first", step: .Some(3) }
+                        let room = relay.domain.Thread { id: thread.clone(), name: "Room", botIds: members }
+                        let prompt = relay.domain.Prompt { threadId: thread, text: "Trip", file: .None }
+                        let command: relay.domain.RunCommand = match kinds[op] {
+                            .Send => .Send { clientId: "client", botId: "b", prompt: .Some(prompt.clone()) },
+                            .Retry => .Retry { clientId: "client", runId: "run" },
+                            .Cancel => .Cancel, .Reassign => .Reassign("b"),
+                        }
+                        let origin: relay.domain.RunSource = if key != 0 {
+                            let receipt = relay.domain.Receipt { runId: if key == 4 { "other" } else { "run" },
+                                botId: if key == 1 || key == 3 { "b" } else { "" } }
+                            if key == 3 { prompt.text = "Changed" }
+                            .Recorded(receipt, if key == 1 || key == 3 { .Some(move prompt) } else { .None })
+                        } else if op == 0 {
+                            .New(relay.domain.Assignment { id: "run", messageId: "prompt", attempt: "new", step: .None })
+                        } else {
+                            .Existing { prior: relay.domain.Assignment { id: "run", messageId: "prompt", attempt: "old",
+                                ledger: "first", step: .Some(3) }, invoking: lock == 1, fresh: "new" }
+                        }
+                        let state = relay.domain.RunState { room, status: states[source], source: origin }
                         let replay = (op == 0 && key == 1) || (op == 1 && key == 2)
                         let active = (source == 1 || source == 2) && lock == 0
                         let commit = key == 0 && ((op == 0 && scope == 0) || (op == 1 && (source == 4 || source == 5)) ||
                             (op == 2 && active) || (op == 3 && active && scope != 1))
-                        match relay.domain.decide(command) {
+                        match relay.domain.decide(state, command) {
                             .Reject(_) => { assert !commit && !replay },
                             .Replay(r) => { assert replay && r.wake == (source == 1) && r.replay == "run" },
                             .Commit(change) => {
+                                assert change.action == actions[op]
                                 assert commit && change.wake == (op != 2) && change.clearResume == (op == 3)
                                 assert change.patch.status == (if op == 2 { relay.domain.RunStatus.Cancelled } else { relay.domain.RunStatus.Queued })
                                 assert change.stop.is_empty() == (op == 0)

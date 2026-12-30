@@ -1,17 +1,33 @@
 namespace relay.domain
 
-pub fn run_action(kind: relay.protocol.RunKind) -> WsAction {
-    match kind { .Send => .Submit, .Retry => .Retry, .Cancel => .Cancel, .Reassign => .Reassign }
+@derive(Eq)
+pub struct Upload { name: str, mime: str, data: str }
+@derive(Eq)
+pub struct Prompt { threadId: str, text: str, file: Option<Upload> }
+
+pub enum RunCommand {
+    Send { clientId: str, botId: str, prompt: Option<Prompt> },
+    Retry { clientId: str, runId: str }, Cancel, Reassign(str),
 }
 
-// The host reads one run, one receipt and one thread. Text, binary data and
-// provider checkpoints stay in storage; equality is exact, not a digest.
-pub struct RunCommand {
-    kind: relay.protocol.RunKind, runId: str = "", botId: str = "", threadId: str = "", members: Vec<str>,
-    units: i32 = -1, blank: bool = true, attached: bool = false, validFile: bool = true,
-    receiptId: str = "", receiptBot: str = "", originalThread: str = "", samePayload: bool = false,
-    status: Option<RunStatus>, invoking: bool, attempt: str = "", ledger: str = "", step: Option<u64>,
-    clientId: str = "", messageId: str = "", fresh: str = "",
+// Only a new run allocates a message. A receipt never carries fresh IDs or
+// a live assignment, and a retry receipt has no original message to compare.
+pub enum RunSource {
+    New(Assignment), Recorded(Receipt, Option<Prompt>),
+    Existing { prior: Assignment, invoking: bool, fresh: str },
+}
+pub struct RunState { room: Thread, status: Option<RunStatus>, source: RunSource }
+
+priv fn valid_upload(upload: Option<Upload>) -> bool {
+    let .Some(file) = upload else { return true }
+    if relay.protocol.wire_blank(file.name) || file.data.len() > 174764 ||
+        (file.mime != "image/jpeg" && file.mime != "image/png" && file.mime != "text/plain") { return false }
+    if !relay.protocol.fits_wire(file.name, 255) { return false }
+    let bytes = std.buf.new<u8>()
+    let _ = try { std.enc.base64_decode(std.bytes.of_str(file.data).view_of(), std.enc.Base64.Standard, mut bytes)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    bytes.len() > 0 && bytes.len() <= 131072 && std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard) == file.data
 }
 
 pub struct Rejection { status: i32, error: str }
@@ -34,7 +50,7 @@ pub struct Assignment {
 @derive(std.Json)
 pub struct Receipt { runId: str, @std.Json(omit_empty: true) botId: str = "" }
 pub struct Change {
-    patch: RunPatch, assignment: Assignment, receipt: Option<Receipt>,
+    action: WsAction, patch: RunPatch, assignment: Assignment, receipt: Option<Receipt>,
     wake: bool, stop: str = "", clearResume: bool = false,
 }
 
@@ -44,55 +60,63 @@ priv fn reject(status: i32, error: str) -> Decision {
     .Reject(Rejection { status, error: error.clone() })
 }
 
-pub fn decide(c: RunCommand) -> Decision {
-    let send = c.kind == .Send
-    let retry = c.kind == .Retry
-    if !c.receiptId.is_empty() {
+pub fn decide(state: RunState, command: RunCommand) -> Decision {
+    if state.source is .Recorded(receipt, original) {
         // The original recipient, not today's assignment, owns the receipt.
-        let same = if retry { c.receiptBot.is_empty() && c.receiptId == c.runId }
-            else { send && !c.receiptBot.is_empty() && c.receiptBot == c.botId &&
-                c.originalThread == c.threadId && c.validFile && c.samePayload }
+        let same = match command {
+            .Retry { runId, .. } => receipt.botId.is_empty() && receipt.runId == runId,
+            .Send { botId, prompt, .. } => !receipt.botId.is_empty() && receipt.botId == botId &&
+                prompt == original && prompt is .Some(body) && body.threadId == state.room.id && valid_upload(body.file),
+            .Cancel | .Reassign(_) => false,
+        }
         if !same { return reject(409, "clientId already used") }
-        return .Replay(Replay { replay: c.receiptId.clone(), wake: c.status == .Some(.Queued) })
+        return .Replay(Replay { replay: receipt.runId.clone(), wake: state.status == .Some(.Queued) })
     }
-    let assignment = Assignment { id: c.runId.clone(), messageId: c.messageId.clone(), attempt: c.fresh.clone(), step: .None }
-    if send {
-        if !c.members.contains(c.botId) || c.units < 0 || c.units > 16000 || (c.blank && !c.attached) || !c.validFile {
+    if command is .Send { clientId, botId, prompt } {
+        let .Some(body) = prompt else { return reject(400, "Invalid message or recipient") }
+        let .New(assignment) = state.source else { return reject(409, "Invalid run transition") }
+        let valid = valid_upload(body.file) && (body.file is .Some(_) || !relay.protocol.wire_blank(body.text))
+        if !valid || !relay.protocol.fits_message(body.text) || state.room.id != body.threadId || !state.room.botIds.contains(botId) {
             return reject(400, "Invalid message or recipient")
         }
-        let receipt: Option<Receipt> = if c.clientId.is_empty() { .None } else {
-            .Some(Receipt { runId: c.runId.clone(), botId: c.botId.clone() })
+        let receipt: Option<Receipt> = if clientId.is_empty() { .None } else {
+            .Some(Receipt { runId: assignment.id.clone(), botId: botId.clone() })
         }
-        return .Commit(Change { patch: RunPatch { status: .Queued, botId: c.botId.clone(),
-            id: c.runId.clone(), messageId: c.messageId.clone(), threadId: c.threadId.clone() },
-            wake: true, assignment, receipt })
+        return .Commit(Change { action: .Submit, patch: RunPatch { status: .Queued, botId: botId.clone(),
+            id: assignment.id.clone(), messageId: assignment.messageId.clone(), threadId: body.threadId.clone() },
+            wake: true, assignment: assignment.clone(), receipt })
     }
-    if c.status is .None { return reject(404, "Unknown run") }
-    let change = c.kind == .Reassign
-    let dest = match transition(c.status, run_action(c.kind), true) {
+    let .Existing { prior, invoking, fresh } = state.source else { return reject(404, "Unknown run") }
+    if state.status is .None { return reject(404, "Unknown run") }
+    let action: WsAction = match command {
+        .Retry { .. } => .Retry, .Reassign(_) => .Reassign, .Cancel => .Cancel,
+        .Send { .. } => return reject(409, "Invalid run transition"),
+    }
+    let dest = match transition(state.status, action, true) {
         .Some(status) => status,
         .None => { return reject(409, "Invalid run transition") },
     }
-    if !retry && c.invoking { return reject(409, "Tool request in progress") }
-    if change {
-        if c.botId.is_empty() { return reject(400, "Unknown bot") }
-        let dm = c.members.len() == 1 && c.members[0] == c.threadId
-        if !dm && !c.members.contains(c.botId) { return reject(403, "Not a group member") }
-    }
+    if action != .Retry && invoking { return reject(409, "Tool request in progress") }
+    let assignment = Assignment { id: prior.id.clone(), messageId: prior.messageId.clone(), attempt: fresh.clone(), step: .None }
     if dest == .Cancelled {
-        assignment.attempt = c.attempt.clone()
-        return .Commit(Change { patch: RunPatch { status: dest },
-            wake: false, stop: c.attempt.clone(), assignment, receipt: .None })
+        assignment.attempt = prior.attempt.clone()
+        return .Commit(Change { action, patch: RunPatch { status: dest },
+            wake: false, stop: prior.attempt.clone(), assignment, receipt: .None })
     }
     // A replacement gets a fresh attempt but retains the invocation ledger.
-    assignment.ledger = if c.ledger.is_empty() { c.attempt.clone() } else { c.ledger.clone() }
-    assignment.step = if change { .Some(0) } else { c.step }
+    assignment.ledger = if prior.ledger.is_empty() { prior.attempt.clone() } else { prior.ledger.clone() }
     let patch = RunPatch { status: dest }
     let receipt: Option<Receipt> = .None
-    if retry {
-        patch.retryClientId = c.clientId.clone()
-        receipt = .Some(Receipt { runId: c.runId.clone() })
-    } else { patch.botId = c.botId.clone() }
-    .Commit(Change { patch, wake: true,
-        stop: c.attempt.clone(), clearResume: change, assignment, receipt })
+    if command is .Retry { clientId, .. } {
+        assignment.step = prior.step
+        patch.retryClientId = clientId.clone()
+        receipt = .Some(Receipt { runId: prior.id.clone() })
+    } else if command is .Reassign(bot) {
+        if bot.is_empty() { return reject(400, "Unknown bot") }
+        if !private_thread(state.room) && !state.room.botIds.contains(bot) { return reject(403, "Not a group member") }
+        assignment.step = .Some(0)
+        patch.botId = bot.clone()
+    }
+    .Commit(Change { action, patch, wake: true,
+        stop: prior.attempt.clone(), clearResume: action == .Reassign, assignment, receipt })
 }

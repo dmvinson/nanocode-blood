@@ -19,6 +19,15 @@ priv struct NativeControl { title: str, @std.Json(raw: true) action: str }
 @derive(std.Json)
 priv struct NativeScreen { rows: Vec<NativeControl> }
 
+priv fn submitted_prompt(sent: Submitted) -> relay.domain.Prompt {
+    relay.domain.Prompt { threadId: sent.threadId.clone(), text: sent.text.clone(), file: .None }
+}
+
+priv fn submit(state: relay.domain.RunState, sent: Submitted) -> relay.domain.Decision {
+    assert sent.tag == .Send
+    relay.domain.decide(state, .Send { clientId: sent.clientId.clone(), botId: sent.botId.clone(), prompt: .Some(submitted_prompt(sent)) })
+}
+
 priv fn tap(snapshot: str, page: str, title: str) -> str {
     let screen = relay.view.view_json("{\"state\":$snapshot,\"page\":\"$page\",\"thread\":\"scout\"}")
     let controls = try { std.json.decode<NativeScreen>(screen)? } catch { std.json.Bad { .. } => return "" }
@@ -48,17 +57,14 @@ priv fn restart_after(actor: WsActor, action: relay.domain.WsAction, attempt: st
     let live = actor.clone()
     let plan = advance_workspace(mut live, [WsMove { index: 0, action, attempt: attempt.clone() }])
     let restored = restore_workspace(WsControl { revision: 0, slots: [] }, .Some(ws_encode(plan.image)))
-    assert plan.count == 1 && plan.writes.len() == 1 && plan.writes[0].0 == 0
-    if ws_control(restored) is .Some(control) {
-        assert plan.revision == control.revision && plan.writes[0].1 == slot_status(control.slots[0])
-    }
+    assert plan.writes.len() == 1 && plan.writes[0] == 0
+    assert live.revision == restored.revision && live.statuses == restored.statuses
     move restored
 }
 
-priv fn native_status(actor: WsActor, revision: u64) -> relay.domain.RunStatus needs { std.test.Asserts } {
-    let .Some(control) = ws_control(actor) else { std.test.fail_msg("missing workspace"); return .Failed }
-    assert control.revision == revision && control.slots.len() == 1
-    slot_status(control.slots[0])
+priv fn native_status(actor: WsActor, revision: u64) -> relay.domain.RunStatus {
+    assert actor.revision == revision && actor.statuses.len() == 1
+    actor.statuses[0]
 }
 
 test "two devices resume a conversation after lost delivery" (seed: u64, mut tape: std.Tape) {
@@ -75,14 +81,12 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     assert queue.send == id && queue.outbox.len() == 1
     let .Some(sent) = queue.command else { std.test.fail_msg("missing wire command"); return }
     assert std.json.encode(sent) == intent
-    let .Some(kind) = relay.protocol.run_kind(cmd.tag) else { std.test.fail_msg("invalid command"); return }
-    let facts = relay.domain.RunCommand { kind, clientId: queue.send.clone(), threadId: cmd.threadId.clone(),
-        botId: cmd.botId.clone(), members: ["scout"], units: cmd.text.len().to_i32(), blank: cmd.text.is_empty(),
-        runId: "run", messageId: "prompt", fresh: "first", status: .None, step: .None, invoking: false }
-    let .Commit(change) = relay.domain.decide(facts) else { std.test.fail_msg("send rejected"); return }
+    let facts = relay.domain.RunState { room: relay.domain.Thread { id: "scout", name: "Scout", botIds: ["scout"] },
+        status: .None, source: .New(relay.domain.Assignment { id: "run", messageId: "prompt", attempt: "first", step: .None }) }
+    let .Commit(change) = submit(facts, sent) else { std.test.fail_msg("send rejected"); return }
     let .Some(receipt) = change.receipt else { std.test.fail_msg("missing receipt"); return }
     let initial = restore_workspace(WsControl { revision: 0, slots: [] }, .None)
-    let actor = restart_after(initial, relay.domain.run_action(kind), change.assignment.attempt)
+    let actor = restart_after(initial, change.action, change.assignment.attempt)
     assert native_status(actor, 1) == .Queued
     assert actor.graph.pending_effects()[0].pos.port == "first"
 
@@ -98,12 +102,13 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     assert std.json.encode(resent) == intent
     let early = tape.bool()
     if !early { actor = restart_after(actor, .Start) }
-    facts.receiptId = receipt.runId.clone()
-    facts.receiptBot = receipt.botId.clone()
-    facts.originalThread = change.patch.threadId.clone()
-    facts.samePayload = restored.outbox[0].text == cmd.text
+    facts.source = .Recorded(receipt.clone(), .Some(submitted_prompt(sent)))
     facts.status = .Some(native_status(actor, if early { 1 } else { 2 }))
-    let .Replay(replay) = relay.domain.decide(facts) else { std.test.fail_msg("duplicate commit"); return }
+    let conflict = resent.clone()
+    conflict.text.push("!")
+    let .Reject(reason) = submit(facts, conflict) else { std.test.fail_msg("accepted changed redelivery"); return }
+    assert reason.status == 409
+    let .Replay(replay) = submit(facts, resent) else { std.test.fail_msg("duplicate commit"); return }
     assert replay.wake == early && replay.replay == change.assignment.id
     if early { actor = restart_after(actor, .Start) }
     assert native_status(actor, 2) == .Running
@@ -114,11 +119,12 @@ test "two devices resume a conversation after lost delivery" (seed: u64, mut tap
     let running = native_snapshot(2, row, sent)
     let cancel = std.json.decode<DeviceReply>(tap(running, "chat", "Cancel"))?
     let .Some(cancelKind) = relay.protocol.run_kind(cancel.command.tag) else { std.test.fail_msg("missing cancellation"); return }
-    let stop = relay.domain.RunCommand { kind: cancelKind, runId: cancel.command.runId.clone(), members: [],
-        status: .Some(native_status(actor, 2)), invoking: false, attempt: change.assignment.attempt.clone(), step: .None }
-    let .Commit(cancelled) = relay.domain.decide(stop) else { std.test.fail_msg("cancel rejected"); return }
+    assert cancelKind == .Cancel && cancel.command.runId == change.assignment.id
+    facts.status = .Some(native_status(actor, 2))
+    facts.source = .Existing { prior: change.assignment.clone(), invoking: false, fresh: "" }
+    let .Commit(cancelled) = relay.domain.decide(facts, .Cancel) else { std.test.fail_msg("cancel rejected"); return }
     assert cancelled.stop == "first" && cancelled.assignment.id == change.assignment.id
-    let stopped = restart_after(actor, relay.domain.run_action(cancelKind))
+    let stopped = restart_after(actor, cancelled.action)
     assert native_status(stopped, 3) == .Cancelled && stopped.graph.pending_effects().is_empty()
     assert relay.domain.publish(.Some(native_status(stopped, 3)), true, false, false, false) is .Stale
 

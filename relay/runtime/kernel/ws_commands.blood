@@ -7,16 +7,34 @@ priv fn ws_status_name(status: relay.domain.RunStatus) -> str {
     }
 }
 
-priv fn ws_attachment(file: i32) -> bool needs { Values } {
-    if file == 0 { return true }
-    let name = get(file, "name")
-    let kind = field(file, "type")
-    let data = get(file, "data")
-    if !is_string(name) || Values.length(name) > 255 || !yes(Values.sync_trim(name)) ||
-        (kind != "image/jpeg" && kind != "image/png" && kind != "text/plain") ||
-        !is_string(data) || Values.length(data) > 174764 { return false }
-    let size = num(Values.sync_base64Length(data))
-    size > 0 && size <= 131072
+priv fn ws_thread(state: i32, id: str) -> relay.domain.Thread needs { Values } {
+    let room = ws_find(get(state, "threads"), id)
+    relay.domain.Thread { id: field(room, "id"), name: field(room, "name"), botIds: text_list(get(room, "botIds")) }
+}
+
+// Stored file bytes live outside the transcript. Bound copies at the ABI;
+// admission and exact payload comparison run in the domain on both engines.
+priv fn ws_prompt(row: i32, originalFor: i32 = 0) -> Option<relay.domain.Prompt> needs { Values, StorageRead } {
+    let body = get(row, "text")
+    if !is_string(body) || Values.length(body) > 16000 { return .None }
+    let file = get(row, "attachment")
+    let prompt = relay.domain.Prompt { threadId: field(row, "threadId"), text: text(body), file: .None }
+    if file != 0 {
+        let name = get(file, "name")
+        let mime = get(file, "type")
+        let data = if originalFor == 0 { get(file, "data") } else { kv("file:${field(row, "id")}") }
+        if !is_string(name) || Values.length(name) > 255 || !is_string(mime) || !is_string(data) || Values.length(data) > 174764 { return .None }
+        prompt.file = .Some(relay.domain.Upload { name: text(name), mime: text(mime), data: text(data) })
+    }
+    // TextEncoder maps lone UTF-16 surrogates to U+FFFD. In that case only
+    // the wire strings can distinguish two otherwise identical prompts.
+    if originalFor != 0 {
+        for pair in [(body, get(originalFor, "text")), (get(file, "name"), get(get(originalFor, "attachment"), "name"))] {
+            if pair.0 > 1 && pair.1 > 1 && (!yes(Values.sync_wellFormed(pair.0)) || !yes(Values.sync_wellFormed(pair.1))) &&
+                !yes(Values.sync_same(pair.0, pair.1)) { return .None }
+        }
+    }
+    .Some(move prompt)
 }
 
 priv fn ws_message(state: i32, id: str, thread: i32, author: i32, body: i32) -> i32 needs { Values, Clock } {
@@ -30,35 +48,31 @@ priv fn ws_message(state: i32, id: str, thread: i32, author: i32, body: i32) -> 
     message
 }
 
-priv fn ws_plan(state: i32, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, task: i32, prior: i32) -> relay.domain.Decision needs { Values, Entropy, StorageRead } {
+priv fn ws_plan(edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, index: i32, prior: i32) -> relay.domain.Decision needs { Values, Entropy, StorageRead } {
+    let state = edit.state
     let send = kind == .Send
-    let create = send && receipt == 0
-    let client = if send || kind == .Retry { field(cmd, "clientId") } else { "" }
-    let thread = ws_find(get(state, "threads"), field(if send { cmd } else { task }, "threadId"))
+    let room = ws_thread(state, field(if send { cmd } else { Values.at(get(state, "runs"), index) }, "threadId"))
     let bot = if send || kind == .Reassign { ws_find(get(state, "bots"), field(cmd, "botId")) } else { 0 }
-    let members = text_list(get(thread, "botIds"))
-    let original = if send && receipt > 1 { ws_find(get(state, "messages"), client, "clientId") } else { 0 }
-    let file = if send { get(cmd, "attachment") } else { 0 }
-    let old = get(original, "attachment")
-    let body = if send { get(cmd, "text") } else { 0 }
-    let string_body = is_string(body)
-    let original_id = field(original, "id")
-    let same = original > 1 && yes(Values.sync_same(get(original, "text"), body)) &&
-        yes(Values.sync_same(get(old, "name"), get(file, "name"))) && yes(Values.sync_same(get(old, "type"), get(file, "type"))) &&
-        (!yes(old) || yes(Values.sync_same(kv("file:$original_id"), get(file, "data"))))
-    let id = if create { uuid() } else if receipt > 1 && !send && field(cmd, "runId") == field(receipt, "runId") {
-        field(receipt, "runId")
-    } else { field(prior, "id") }
-    let message = if create { uuid() } else { field(prior, "messageId") }
-    let fresh = if receipt == 0 && kind != .Cancel { uuid() } else { "" }
-    let step = get(prior, "step")
-    relay.domain.decide(relay.domain.RunCommand { kind, clientId: client, members, threadId: field(thread, "id"), botId: field(bot, "id"),
-        units: if string_body { Values.length(body) } else { -1 }, blank: !string_body || !yes(Values.sync_trim(body)),
-        attached: yes(file), validFile: ws_attachment(file), receiptId: field(receipt, "runId"),
-        receiptBot: field(receipt, "botId"), originalThread: field(original, "threadId"), samePayload: same,
-        status: read_status<relay.domain.RunStatus>(task), invoking: prior > 1 && yes(kv("invoking:$id")), attempt: field(prior, "attempt"),
-        ledger: field(prior, "ledger"), step: if step > 1 { .Some(num(step).to_u64()) } else { .None },
-        runId: id, messageId: message, fresh })
+    let command: relay.domain.RunCommand = match kind {
+        .Send => .Send { clientId: field(cmd, "clientId"), botId: field(bot, "id"), prompt: ws_prompt(cmd) },
+        .Retry => .Retry { clientId: field(cmd, "clientId"), runId: field(cmd, "runId") },
+        .Cancel => .Cancel, .Reassign => .Reassign(field(bot, "id")),
+    }
+    let source: relay.domain.RunSource = if receipt > 1 {
+        let original: Option<relay.domain.Prompt> = if send {
+            ws_prompt(ws_find(get(state, "messages"), field(cmd, "clientId"), "clientId"), cmd)
+        } else { .None }
+        .Recorded(relay.domain.Receipt { runId: field(receipt, "runId"), botId: field(receipt, "botId") }, move original)
+    } else if send {
+        .New(relay.domain.Assignment { id: uuid(), messageId: uuid(), attempt: uuid(), step: .None })
+    } else {
+        let id = field(prior, "id")
+        let step = get(prior, "step")
+        let assignment = relay.domain.Assignment { id: id.clone(), messageId: field(prior, "messageId"),
+            attempt: field(prior, "attempt"), ledger: field(prior, "ledger"), step: if step > 1 { .Some(num(step).to_u64()) } else { .None } }
+        .Existing { prior: move assignment, invoking: prior > 1 && yes(kv("invoking:$id")), fresh: if kind == .Cancel { "" } else { uuid() } }
+    }
+    relay.domain.decide(relay.domain.RunState { room, status: ws_status(edit.actor, index), source }, command)
 }
 
 priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, receipt: i32, request: i32, started: f64) -> i32 needs { Values, Clock, Entropy, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule } {
@@ -71,7 +85,7 @@ priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, rece
     let task = if index < 0 { 0 } else { Values.at(runs, index) }
     if receipt != 0 && task <= 1 { return problem(409, "clientId already used") }
     let prior = if task > 1 && receipt == 0 { kv(id) } else { 0 }
-    match ws_plan(state, cmd, kind, receipt, task, prior) {
+    match ws_plan(edit, cmd, kind, receipt, index, prior) {
         .Reject(reason) => problem(reason.status, reason.error),
         .Replay(replay) => {
             let a = obj()
@@ -115,7 +129,7 @@ priv fn ws_run(mut edit: Workspace, cmd: i32, kind: relay.protocol.RunKind, rece
             if auth > 1 { record("auth", "ok", a, Values.numeric(auth), started) }
             record(stage, ws_status_name(change.patch.status), a)
             if change.patch.status == .Cancelled { checkpoint() }
-            ws_run_commit(mut edit, index, relay.domain.run_action(kind), change.assignment.attempt)
+            ws_run_commit(mut edit, index, change.action, change.assignment.attempt)
             ws_reply(state, change.wake, change.stop)
         },
     }
@@ -147,10 +161,9 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
     }
     let wake = false
     if tag == .Read {
-        let thread = ws_find(get(state, "threads"), field(cmd, "threadId"))
-        let ids = get(thread, "botIds")
-        if thread <= 1 || Values.length(ids) != 1 || field(thread, "id") != text(Values.at(ids, 0)) { return problem(403, "Select a private conversation") }
-        let id = get(thread, "id")
+        let thread = ws_thread(state, field(cmd, "threadId"))
+        if !relay.domain.private_thread(thread) { return problem(403, "Select a private conversation") }
+        let id = js(thread.id)
         let _ = ws_message(state, uuid(), id, id, js("Things: 2 pending Big Sur tasks."))
     } else {
         let result = app_apply(state, cmd)
@@ -167,7 +180,7 @@ priv fn ws_command(request: i32, started: f64) -> i32 needs { Values, Clock, Ent
             let memory = field(cmd, "memoryId")
             if kind == "memory.revoke" {
                 mcp_invalidate(text(bot), memory)
-                wake = ws_find(get(state, "runs"), "waiting", "status") > 1
+                wake = edit.actor.statuses.contains(.Waiting)
             }
             let fact = ws_find(get(state, "memories"), memory)
             let name = field(ws_find(get(state, "bots"), field(fact, "botId")), "name")

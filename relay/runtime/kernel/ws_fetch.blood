@@ -43,7 +43,8 @@ priv fn ws_bots(state: i32) -> i32 needs { Values } {
 priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, Clock, Entropy, Network, Sockets, StorageRead, StorageWrite, ActorState, Environment, Dispatch, Schedule, Streams } {
     let cmd = Streams.wait_json(request)
     if cmd <= 1 || text(Values.sync_typeof(get(cmd, "type"))) != "string" { return problem(400, "Invalid command") }
-    let state = workspace_state().state
+    let edit = workspace_state()
+    let state = edit.state
     let deciding = field(cmd, "type") == "decide"
     let id = field(cmd, "requestId")
     let local = ActorState.sync_local()
@@ -51,9 +52,8 @@ priv fn ws_mcp(request: i32, origin: str, started: f64) -> i32 needs { Values, C
         if yes(get(local, "deciding:$id")) { return problem(400, "Decision in progress") }
         put(local, "deciding:$id", flag(true))
         let runs = get(state, "runs")
-        for i in 0..Values.length(runs).to_u64() {
-            let task = Values.at(runs, i.to_i32())
-            if field(task, "status") != "waiting" || field(task, "requestId") != id { continue }
+        for i in 0..edit.actor.statuses.len() {
+            if edit.actor.statuses[i] != .Waiting || field(Values.at(runs, i.to_i32()), "requestId") != id { continue }
             // Retry only the wakeup. A decision can perform a non-repeatable write.
             for attempt in 0..3 {
                 if Schedule.wait_alarm_set(Clock.sync_now()) >= 0 { break }

@@ -12,10 +12,10 @@ priv fn workspace_alarm() -> i32 needs { Values, Clock, Entropy, Sockets, Storag
     let requests: i32 = 0
     let resumed = Vec.new<WsMove>()
     let deciding = false
-    for i in 0..Values.length(runs).to_u64() {
-        let task = Values.at(runs, i.to_i32())
-        let id = field(task, "id")
-        if read_status<relay.domain.RunStatus>(task) == .Some(.Waiting) {
+    for i in 0..edit.actor.statuses.len() {
+        if edit.actor.statuses[i] == .Waiting {
+            let task = Values.at(runs, i.to_i32())
+            let id = field(task, "id")
             if requests == 0 { requests = get(mcp_snapshot(), "requests") }
             let request = ws_find(requests, field(task, "requestId"))
             if request == 0 { continue }

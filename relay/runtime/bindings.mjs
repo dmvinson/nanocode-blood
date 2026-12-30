@@ -124,10 +124,6 @@ const mappings = {
     ),
   ),
   utf8Length: prop(call('encode', 'a'), 'length'),
-  base64Length: block(
-    bind('raw', call('atob', 'a')),
-    result(choose(op('===', call('btoa', 'raw'), 'a'), 'raw.length', unary('-', 1))),
-  ),
   decode64: method(
     construct('TextDecoder', literal('utf-8'), obj({ fatal: true })),
     'decode',

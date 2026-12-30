@@ -7,7 +7,11 @@ priv struct Bot {
     @std.Json(omit_empty: true) model: str = "",
 }
 @derive(std.Json)
-priv struct Thread { id: str, name: str, botIds: Vec<str> }
+pub struct Thread { id: str, name: str, botIds: Vec<str> }
+
+pub fn private_thread(room: Thread) -> bool {
+    room.botIds.len() == 1 && room.botIds[0] == room.id
+}
 @derive(std.Json)
 priv struct Item { id: str, label: str, done: bool = false }
 @derive(std.Json)

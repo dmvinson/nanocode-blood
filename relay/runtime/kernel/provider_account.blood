@@ -75,7 +75,7 @@ priv fn provider_proposal(reply: ProviderReply, label: str, prior: Vec<str>) -> 
         }
         .Text { .. } => return .Answer,
     }
-    if provider_blank(call.id) { return .Reject { message: move invalid } }
+    if relay.protocol.wire_blank(call.id) { return .Reject { message: move invalid } }
     if prior.contains(call.id) { return .Reject { message: "Duplicate call ID" } }
     .Invoke { call: move call }
 }

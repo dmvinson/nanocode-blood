@@ -44,17 +44,14 @@ priv fn ws_current_header(state: i32, image: i32, local: i32) -> bool needs { Va
     if yes(Values.sync_same(image, get(local, "checkedImage"))) &&
         yes(Values.sync_same(revision, get(local, "checkedRevision"))) &&
         yes(Values.sync_same(count, get(local, "checkedRuns"))) { return true }
-    if ws_control(ws_open(state, image)) is .Some(control) {
-        // A previous Worker may have advanced the rows without the graph.
-        if control.revision.to_f64() != Values.numeric(revision) { return false }
-        assert control.slots.len().to_f64() == Values.numeric(count)
-        for slot in control.slots { let _ = slot_status(slot) }
-        put(local, "checkedImage", image)
-        put(local, "checkedRevision", revision)
-        put(local, "checkedRuns", count)
-        return true
-    }
-    false
+    let actor = ws_open(state, image)
+    // A previous Worker may have advanced the rows without the graph.
+    if actor.revision.to_f64() != Values.numeric(revision) { return false }
+    assert actor.statuses.len().to_f64() == Values.numeric(count)
+    put(local, "checkedImage", image)
+    put(local, "checkedRevision", revision)
+    put(local, "checkedRuns", count)
+    true
 }
 
 @derive(Copy)
@@ -97,29 +94,23 @@ priv fn ws_load(head: WsHeader) -> Workspace needs { Values, Sockets, StorageRea
     }
     let runs = get(state, "runs")
     let edit = Workspace { state, actor: ws_open(state, head.image), imageSize: Values.length(head.image), messages, repairs: [] }
-    if ws_control(edit.actor) is .Some(control) {
-        // A pre-graph writer may have advanced the rows during a rollback.
-        let newer = control.revision < Values.numeric(get(state, "revision")).to_u64()
-        if newer { edit.actor = ws_open(state, 0) } else {
-            assert control.slots.len() == Values.length(runs).to_u64()
-            put(state, "revision", Values.number(control.revision.to_f64()))
+    // A pre-graph writer may have advanced the rows during a rollback.
+    if edit.actor.revision < Values.numeric(get(state, "revision")).to_u64() { edit.actor = ws_open(state, 0) }
+    assert edit.actor.statuses.len() == Values.length(runs).to_u64()
+    put(state, "revision", Values.number(edit.actor.revision.to_f64()))
+    for i in 0..edit.actor.statuses.len() {
+        let task = Values.at(runs, i.to_i32())
+        let repair = inline
+        if get(task, "messageId") <= 1 {
+            put(task, "messageId", get(kv(field(task, "id")), "messageId"))
+            repair = true
         }
-        for i in 0..Values.length(runs).to_u64() {
-            let task = Values.at(runs, i.to_i32())
-            let repair = inline
-            if get(task, "messageId") <= 1 {
-                put(task, "messageId", get(kv(field(task, "id")), "messageId"))
-                repair = true
-            }
-            if !newer {
-                let status = js(ws_status_name(slot_status(control.slots[i])))
-                if !yes(Values.sync_same(get(task, "status"), status)) {
-                    put(task, "status", status)
-                    repair = true
-                }
-            }
-            if repair { edit.repairs.push(i) }
+        let status = js(ws_status_name(edit.actor.statuses[i]))
+        if !yes(Values.sync_same(get(task, "status"), status)) {
+            put(task, "status", status)
+            repair = true
         }
+        if repair { edit.repairs.push(i) }
     }
     if head.layout != 0 {
         ws_commit(mut edit)
@@ -132,8 +123,8 @@ priv fn ws_load(head: WsHeader) -> Workspace needs { Values, Sockets, StorageRea
 priv fn ws_store(mut edit: Workspace, plan: WsPlan) needs { Values, Sockets, StorageWrite } {
     let state = edit.state
     let runs = get(state, "runs")
-    assert plan.count == Values.length(runs).to_u64()
-    put(state, "revision", Values.number(plan.revision.to_f64()))
+    assert edit.actor.statuses.len() == Values.length(runs).to_u64()
+    put(state, "revision", Values.number(edit.actor.revision.to_f64()))
     edit.imageSize = ws_save_image(edit.imageSize, js(ws_encode(plan.image)))
     let records = Values.sync_assign(obj(), state)
     Values.remove(records, "messages")
@@ -142,15 +133,14 @@ priv fn ws_store(mut edit: Workspace, plan: WsPlan) needs { Values, Sockets, Sto
     let count = Values.length(messages)
     for i in edit.messages..count.to_u64() { save("message:$i", Values.at(messages, i.to_i32())) }
     edit.messages = count.to_u64()
-    for write in plan.writes {
-        let (i, status) = write
+    for i in plan.writes {
         let task = Values.at(runs, i.to_i32())
-        setstr(task, "status", ws_status_name(status))
+        setstr(task, "status", ws_status_name(edit.actor.statuses[i]))
         save("run:$i", task)
     }
     edit.repairs = []
     put(records, "messageCount", int(count))
-    put(records, "runCount", int(plan.count.to_i32()))
+    put(records, "runCount", int(edit.actor.statuses.len().to_i32()))
     save("state", records)
     let _ = Sockets.sync_socket_broadcast(ws_revision(state))
 }

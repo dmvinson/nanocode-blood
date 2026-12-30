@@ -57,16 +57,6 @@ priv fn frame_present(value: std.json.Value) -> bool {
     }
 }
 
-// Phase 14 used ECMAScript trim(), which includes BOM and Unicode spaces.
-priv fn provider_blank(value: str) -> bool {
-    for c in value.chars() {
-        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
-            c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { continue }
-        return false
-    }
-    true
-}
-
 priv fn incomplete_status(item: std.json.Value) -> bool {
     let status = member(item, "status")
     frame_present(status) && (status.as_str() ?? "") != "completed"
@@ -136,7 +126,7 @@ priv fn provider_claude(mut reply: ProviderReply, event: std.json.Value, mut del
             .Other => {}
             .Text => {
                 if stopping {
-                    if !provider_blank(reply.partial) { reply.output.push(.Text { content: reply.partial.clone() }) }
+                    if !relay.protocol.wire_blank(reply.partial) { reply.output.push(.Text { content: reply.partial.clone() }) }
                 } else {
                     if string_field(delta, "type") != "text_delta" { return .Invalid }
                     let .Some(part) = member(delta, "text").as_str() else { return .Invalid }
@@ -217,7 +207,7 @@ priv fn provider_zen(mut reply: ProviderReply, event: std.json.Value, mut deltas
     if finish.is_null() { return .More }
     let reason = finish.as_str() ?? ""
     if reply.calling {
-        if reason != "tool_calls" || provider_blank(reply.id) || provider_blank(reply.name) { return .Invalid }
+        if reason != "tool_calls" || relay.protocol.wire_blank(reply.id) || relay.protocol.wire_blank(reply.name) { return .Invalid }
         let _ = try { std.json.decode<std.json.Value>(reply.args)? } catch { std.json.Bad { .. } => return .Invalid }
         reply.output.push(.Call { id: .Str(reply.id.clone()), name: .Str(reply.name.clone()), args: reply.args.clone() })
     } else {

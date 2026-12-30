@@ -167,6 +167,22 @@ async function profile(queued, command) {
   } finally { WebAssembly.Instance = Instance }
 }
 
+async function attachmentReplay(open) {
+  using world = open({}, {}, [])
+  const attachment = { name: 'plan.txt', type: 'text/plain', data: 'YQ==' }
+  const command = { ...send, attachment, text: '😀'.repeat(8000) }
+  await world.request('command', { ...command, text: command.text + 'x' }, 400)
+  await world.request('command', { ...command, attachment: { ...attachment, data: 'YR==' } }, 400)
+  const accepted = await world.request('command', command)
+  assert.equal(accepted.runs.length, 1)
+  await world.restart()
+  assert.deepEqual(await world.request('command', command), accepted)
+  await world.request('command', { ...command, attachment: { ...attachment, data: 'Yg==' } }, 409)
+  assert.deepEqual(await world.request('state'), accepted)
+  return fingerprint(accepted)
+}
+
+const attachmentState = await attachmentReplay(host)
 const current = await schedule()
 assert.deepEqual(await reopen(host, baseline.current), baseline.restored)
 assert.deepEqual(current, baseline.current)
@@ -175,6 +191,7 @@ console.log(`Phase 14: ${baseline.steps.length} observations, queued workspace r
 if (previousRoot) {
   const previous = await import(resolve(previousRoot, 'world-host.mjs'))
   assert.notEqual(previous.host, host)
+  assert.equal(await attachmentReplay(previous.host), attachmentState)
   assert.deepEqual(await reopen(previous.host, current), baseline.restored)
   console.log('Phase 14 Worker reopened current workspace; both clients rendered matching projections')
 }
